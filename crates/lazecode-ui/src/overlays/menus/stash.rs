@@ -2,6 +2,12 @@
 
 use super::prelude::*;
 
+/// Rename is only meaningful when the selected shelf owns at least one
+/// file; an empty shelf row must keep the action disabled.
+pub fn shelf_rename_enabled(paths: &[String]) -> bool {
+    !paths.is_empty()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_stash_entry_menu(
     ui: &mut Ui,
@@ -395,7 +401,7 @@ pub(super) fn draw_shelf_context_menu(
             crate::tr!(model, "Rename…", "重命名…").to_string(),
             4,
             false,
-            paths.is_empty(),
+            shelf_rename_enabled(&paths),
         ));
         items.push((
             crate::tr!(model, "Delete…", "删除…").to_string(),

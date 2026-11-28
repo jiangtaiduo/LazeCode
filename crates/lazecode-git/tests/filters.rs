@@ -380,3 +380,77 @@ fn touching_filtered_files_keeps_status_clean() {
             .collect::<Vec<_>>()
     );
 }
+
+// ---- audit #9 / #11 ----
+
+#[test]
+fn unspecified_text_attribute_respects_core_autocrlf() {
+    let dir = init();
+    let root = dir.path();
+    git(root, &["config", "core.autocrlf", "true"]);
+    std::fs::write(root.join("a.txt"), "one\r\ntwo\r\n").unwrap();
+    lazecode_git::stage(root, &["a.txt".into()]).unwrap();
+    lazecode_git::commit(root, "base", false).unwrap();
+
+    assert_eq!(git(root, &["cat-file", "-p", "HEAD:a.txt"]), "one\ntwo");
+
+    git(root, &["checkout", "-qb", "empty"]);
+    git(root, &["rm", "-q", "a.txt"]);
+    git(root, &["commit", "-qm", "empty"]);
+    lazecode_git::checkout_branch(root, "main").unwrap();
+    assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"one\r\ntwo\r\n");
+}
+
+#[test]
+fn lfs_clean_refuses_a_symlinked_temporary_directory() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+    lazecode_git::stage(root, &[".gitattributes".into()]).unwrap();
+
+    let outside = tempfile::tempdir().unwrap();
+    let temp_root = root.join(".git/lfs/objects/tmp");
+    std::fs::create_dir_all(temp_root.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &temp_root).unwrap();
+
+    let source = root.join("source.bin");
+    std::fs::write(&source, vec![7u8; 4096]).unwrap();
+    let error = lazecode_git::filter::clean_file(root, "big.bin", &source)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("symlink"), "{error}");
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn lfs_smudge_refuses_a_symlinked_parent_and_leaves_no_temporary_files() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+    lazecode_git::stage(root, &[".gitattributes".into()]).unwrap();
+    let source = root.join("source.bin");
+    let content = vec![7u8; 4096];
+    std::fs::write(&source, &content).unwrap();
+    let pointer = lazecode_git::filter::clean_file(root, "big.bin", &source).unwrap();
+    assert!(pointer.starts_with(b"version "));
+    assert_eq!(
+        std::fs::read_dir(root.join(".git/lfs/objects/tmp"))
+            .unwrap()
+            .count(),
+        0,
+        "temporary files must be removed after publishing an object"
+    );
+
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+    let error = lazecode_git::filter::smudge_lfs_to_file(
+        root,
+        "big.bin",
+        &pointer,
+        &root.join("link/out.bin"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("symlink"), "{error}");
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}

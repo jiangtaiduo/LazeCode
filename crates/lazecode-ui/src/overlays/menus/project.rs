@@ -462,6 +462,7 @@ pub(super) fn draw_worktree_menu(
                         );
                     }
                     // Remove control (linked worktrees only).
+                    let mut remove_clicked = false;
                     if !worktree.is_main {
                         let remove_rect = Rect::from_center_size(
                             Pos2::new(row.right() - 14.0, row.center().y),
@@ -483,11 +484,12 @@ pub(super) fn draw_worktree_menu(
                         } else {
                             paint_icon(ui.painter(), remove_rect.shrink(4.0), Icon::Trash, p.text3);
                         }
-                        if remove_response.clicked() {
+                        remove_clicked = remove_response.clicked();
+                        if remove_clicked {
                             remove = Some(worktree.name.clone());
                         }
                     }
-                    if response.clicked() {
+                    if response.clicked() && !remove_clicked {
                         switch_to = Some(worktree.name.clone());
                     }
                 }

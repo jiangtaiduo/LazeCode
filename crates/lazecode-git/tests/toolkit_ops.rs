@@ -768,3 +768,183 @@ fn unstash_sequence_creates_branch_restores_index_and_pops() {
     );
     assert_eq!(git(root, &["show", ":b.txt"]), "beta staged");
 }
+
+#[test]
+fn diff_normalizes_crlf_and_ident_worktree_bytes() {
+    let dir = repo();
+    let root = dir.path();
+    std::fs::write(root.join(".gitattributes"), "a.txt text ident\n").unwrap();
+    std::fs::write(root.join("a.txt"), "$Id$\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "attributes"]);
+
+    // The worktree carries both an expanded ident and CRLF line endings;
+    // neither is a real change once the clean filter runs.
+    std::fs::write(root.join("a.txt"), "$Id: 0123456789abcdef $\r\n").unwrap();
+    let diff = lazecode_git::file_diff(root, "a.txt").unwrap();
+    assert_eq!(diff.old_text, "$Id$\n");
+    assert_eq!(diff.new_text, "$Id$\n", "diff must use cleaned worktree bytes");
+    assert!(diff.diff.hunks.is_empty(), "{:?}", diff.diff);
+    assert!(
+        lazecode_git::snapshot(root)
+            .unwrap()
+            .changes
+            .iter()
+            .all(|change| change.path != "a.txt")
+    );
+    let first = lazecode_git::diff_ref_worktree(root, "HEAD", "").unwrap();
+    assert!(first.path.is_empty(), "CRLF-only change must not be a diff candidate");
+}
+
+#[test]
+fn diff_lfs_file_uses_canonical_pointer_on_both_sides() {
+    let dir = repo();
+    let root = dir.path();
+    std::fs::write(root.join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
+    std::fs::write(root.join("big.bin"), vec![7u8; 2048]).unwrap();
+    lazecode_git::stage(root, &[".gitattributes".into(), "big.bin".into()]).unwrap();
+    git(root, &["commit", "-q", "-m", "lfs base"]);
+
+    let diff = lazecode_git::file_diff(root, "big.bin").unwrap();
+    assert!(diff.old_text.contains("oid sha256:"), "{}", diff.old_text);
+    assert_eq!(diff.new_text, diff.old_text);
+    assert!(diff.diff.hunks.is_empty());
+}
+
+#[test]
+fn stash_apply_lock_failure_leaves_worktree_untouched() {
+    let dir = repo();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+    stash_push(root, Some("locked apply"), false, false).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
+
+    let lock_path = root.join(".git/index.lock");
+    std::fs::write(&lock_path, "").unwrap();
+    let error = stash_apply_with(
+        root,
+        "stash@{0}",
+        &StashApplyOptions {
+            paths: None,
+            reinstate_index: true,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("lock"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "one\n",
+        "worktree must not be written before index.lock is acquired"
+    );
+    std::fs::remove_file(&lock_path).unwrap();
+    assert_eq!(stash_list(root).unwrap().len(), 1);
+}
+
+#[test]
+fn stash_push_cleanup_failure_does_not_publish_stash() {
+    let dir = repo();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+    let lock_path = root.join(".git/index.lock");
+    std::fs::write(&lock_path, "").unwrap();
+
+    let error = stash_push(root, Some("must not survive"), false, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("local changes were restored"), "{error}");
+    assert!(stash_list(root).unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+    std::fs::remove_file(&lock_path).unwrap();
+}
+
+#[test]
+fn shelf_save_rolls_back_when_retract_fails() {
+    let dir = repo();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+    let lock_path = root.join(".git/index.lock");
+    std::fs::write(&lock_path, "").unwrap();
+
+    let error = shelf_save(root, "blocked").unwrap_err().to_string();
+    assert!(error.contains("rolled back"), "{error}");
+    assert!(!root.join(".git/lazecode-shelves/blocked.patch").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+    std::fs::remove_file(&lock_path).unwrap();
+}
+
+#[test]
+fn stash_drop_rejects_stale_ref_target() {
+    let dir = repo();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+    stash_push(root, Some("first"), false, false).unwrap();
+    std::fs::write(root.join("a.txt"), "one\nthree\n").unwrap();
+    stash_push(root, Some("second"), false, false).unwrap();
+    assert_eq!(stash_list(root).unwrap().len(), 2);
+
+    // Simulate a concurrent writer that moved refs/stash without updating
+    // the reflog; dropping must not silently keep going.
+    let head = git(root, &["rev-parse", "HEAD"]);
+    std::fs::write(root.join(".git/refs/stash"), format!("{head}\n")).unwrap();
+    let error = stash_drop(root, "stash@{0}").unwrap_err().to_string();
+    assert!(error.contains("disagree") || error.contains("concurrently"), "{error}");
+    assert_eq!(stash_list(root).unwrap().len(), 2);
+}
+
+#[test]
+fn stash_apply_reports_unsafe_lfs_path_instead_of_writing_pointer_text() {
+    let dir = repo();
+    let root = dir.path();
+    std::fs::write(root.join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
+    let base_pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 3\n",
+        "00".repeat(32)
+    );
+    std::fs::write(root.join("a.bin"), &base_pointer).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "lfs base"]);
+
+    let objects = root.join(".git/lfs/objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    std::os::unix::fs::symlink("/tmp", objects.join("aa")).unwrap();
+    let unsafe_pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:aa{}\nsize 3\n",
+        "b".repeat(62)
+    );
+    std::fs::write(root.join("a.bin"), &unsafe_pointer).unwrap();
+    git(root, &["stash", "push", "-q", "-m", "unsafe lfs"]);
+    assert_eq!(std::fs::read_to_string(root.join("a.bin")).unwrap(), base_pointer);
+
+    let error = stash_apply(root, "stash@{0}").unwrap_err().to_string();
+    assert!(error.contains("unsafe LFS") || error.contains("escape"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.bin")).unwrap(),
+        base_pointer,
+        "unsafe pointer text must never be written as a normal file"
+    );
+}
+
+#[test]
+fn diff_ref_worktree_selects_first_real_change_among_many_candidates() {
+    let dir = repo();
+    let root = dir.path();
+    for i in 0..80 {
+        std::fs::write(root.join(format!("f{i:03}.txt")), "same\n").unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "many files"]);
+
+    // Every file touched by HEAD is clean; the only real difference is a
+    // dirty file inherited from the parent commit.
+    std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+    let diff = lazecode_git::diff_ref_worktree(root, "HEAD", "").unwrap();
+    assert_eq!(diff.path, "a.txt");
+    assert_eq!(diff.new_text, "one\ntwo\n");
+}

@@ -254,7 +254,7 @@ pub(crate) fn collect_changes(
             (None, _) => workdir.join(path).symlink_metadata().is_ok(),
             // Diverges on both sides: compare the disk file against HEAD.
             (Some(head), Some(_)) => {
-                net_differs_from_head(repo, workdir, path, head.oid, head.mode)?
+                net_differs_from_head(repo, workdir, path, head.oid, head.mode, filters)?
             }
         };
         if net_dirty {
@@ -269,7 +269,7 @@ pub(crate) fn collect_changes(
         // Deleted in the index only: hidden while the disk file still matches
         // HEAD (the deletion never reached the worktree).
         if !index_map.contains_key(path)
-            && net_differs_from_head(repo, workdir, path, head.oid, head.mode)?
+            && net_differs_from_head(repo, workdir, path, head.oid, head.mode, filters)?
         {
             add(path.clone(), Some(ChangeKind::Deleted), None, false);
         }
@@ -414,9 +414,20 @@ fn worktree_status(
     if stat_matches {
         return Ok(WorktreeStatus::Clean);
     }
-    if index_stat.size != 0 && meta.len() != index_stat.size as u64 {
-        return Ok(WorktreeStatus::Modified);
+
+    if filters.filter_driver(path)?.as_deref() == Some("lfs") {
+        let recorded = match blob_bytes(repo, index_oid) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(WorktreeStatus::Modified),
+        };
+        let canonical = filters.inspect_clean_file(path, &abs)?;
+        return Ok(if canonical == recorded {
+            WorktreeStatus::Clean
+        } else {
+            WorktreeStatus::Modified
+        });
     }
+
     let bytes = match std::fs::read(&abs) {
         Ok(bytes) => bytes,
         Err(_) => return Ok(WorktreeStatus::Modified),
@@ -429,12 +440,8 @@ fn worktree_status(
         return Ok(WorktreeStatus::Clean);
     }
     // A stat miss only says the cache is stale. Compare canonical bytes so a
-    // mere touch of a CRLF/ident/LFS file does not masquerade as a change.
-    let canonical = if filters.filter_driver(path)?.as_deref() == Some("lfs") {
-        filters.clean_file(path, &abs)?
-    } else {
-        filters.clean(path, bytes)?
-    };
+    // mere touch of a CRLF/ident file does not masquerade as a change.
+    let canonical = filters.inspect_clean(path, bytes)?;
     Ok(if canonical == recorded {
         WorktreeStatus::Clean
     } else {
@@ -458,6 +465,7 @@ fn net_differs_from_head(
     path: &str,
     head_oid: ObjectId,
     head_mode: u32,
+    filters: &mut crate::filter::FilterContext<'_>,
 ) -> Result<bool> {
     let abs = workdir.join(path);
     let Ok(meta) = std::fs::symlink_metadata(&abs) else {
@@ -491,8 +499,17 @@ fn net_differs_from_head(
         let recorded = String::from_utf8_lossy(&blob_bytes(repo, head_oid)?).into_owned();
         return Ok(current != recorded);
     }
+    let recorded = blob_bytes(repo, head_oid)?;
+    if filters.filter_driver(path)?.as_deref() == Some("lfs") {
+        let canonical = filters.inspect_clean_file(path, &abs)?;
+        return Ok(canonical != recorded);
+    }
     let bytes = std::fs::read(&abs)?;
-    Ok(bytes != blob_bytes(repo, head_oid)?)
+    if bytes == recorded {
+        return Ok(false);
+    }
+    let canonical = filters.inspect_clean(path, bytes)?;
+    Ok(canonical != recorded)
 }
 
 fn blob_bytes_capped(repo: &gix::Repository, oid: gix::hash::ObjectId) -> Option<Vec<u8>> {
@@ -520,18 +537,18 @@ fn file_sides(
             .ok()
             .map(|target| target.to_string_lossy().into_owned().into_bytes())
             .unwrap_or_default(),
+        Ok(metadata)
+            if metadata.is_file() && filters.filter_driver(path)?.as_deref() == Some("lfs") =>
+        {
+            filters.inspect_clean_file(path, &worktree)?
+        }
         Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_STAT_BYTES as u64 => {
             let data = std::fs::read(&worktree).unwrap_or_default();
             if data == old {
                 data
             } else {
-                filters.clean(path, data)?
+                filters.inspect_clean(path, data)?
             }
-        }
-        Ok(metadata)
-            if metadata.is_file() && filters.filter_driver(path)?.as_deref() == Some("lfs") =>
-        {
-            filters.clean_file(path, &worktree)?
         }
         _ => Vec::new(),
     };

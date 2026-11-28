@@ -58,7 +58,8 @@ pub(super) fn draw_changelist_header_menu(
     let mut menu_ctx_holder: Option<ChangeMenuCtx> = None;
     if !paths.is_empty() {
         change_menu_sep(&mut items);
-        let (file_items, menu_ctx) = change_menu_items(model, project, &paths);
+        let lists = rt.changelists(project.active_root());
+        let (file_items, menu_ctx) = change_menu_items(model, project, &paths, &lists);
         items.extend(file_items);
         menu_ctx_holder = Some(menu_ctx);
     } else {
@@ -95,8 +96,7 @@ pub(super) fn draw_changelist_header_menu(
             101 => {
                 // 删除前确认（稳定版语义）：移入默认列表 or 回滚丢弃。
                 if let Some(project) = model.projects.get(project_idx) {
-                    let lists = lazecode_git::Changelists::open(project.active_root());
-                    let count = lists.files_of(name).len();
+                    let count = rt.changelists(project.active_root()).files_of(name).len();
                     rt.dialog = DialogState::DeleteChangelist {
                         name: name.to_string(),
                         count,
@@ -173,10 +173,10 @@ fn change_menu_items(
     model: &AppModel,
     project: &lazecode_core::ProjectState,
     paths: &[String],
+    lists: &lazecode_git::Changelists,
 ) -> (Vec<ChangeMenuItem>, ChangeMenuCtx) {
     let single = paths.len() == 1;
     let first = paths.first().cloned().unwrap_or_default();
-    let lists = lazecode_git::Changelists::open(project.active_root());
     let all_lists: Vec<String> = lists.lists().to_vec();
     let untracked: std::collections::HashSet<String> = project
         .active_git()
@@ -525,15 +525,9 @@ fn apply_change_menu_action(
         }
         2 => {
             if ctx.conflicts.iter().any(|entry| entry.path == ctx.first) {
-                if let Ok(content) = lazecode_git::merge_file_content(&ctx.project_root, &ctx.first)
-                {
-                    rt.dialog = DialogState::ConflictResolve {
-                        path: ctx.first.clone(),
-                        ours: content.ours,
-                        theirs: content.theirs,
-                        worktree: content.worktree,
-                    };
-                }
+                model.queue(Command::LoadConflictContent {
+                    path: ctx.first.clone(),
+                });
             }
         }
         3 => {
@@ -676,8 +670,7 @@ fn apply_change_menu_action(
         37 => {
             let project = &model.projects[project_idx];
             let head_id = project
-                .git
-                .as_ref()
+                .active_git()
                 .and_then(|git| git.head.as_ref())
                 .map(|head| head.id.as_str());
             let head_row = head_id.and_then(|id| project.log.iter().find(|commit| commit.id == id));
@@ -1002,7 +995,8 @@ pub(super) fn draw_change_file_menu(
     if paths.is_empty() {
         return;
     }
-    let (items, ctx) = change_menu_items(model, project, &paths);
+    let lists = rt.changelists(project.active_root());
+    let (items, ctx) = change_menu_items(model, project, &paths, &lists);
 
     let height = items.len() as f32 * MENU_ROW_H + 8.0;
     let width = menu_width(

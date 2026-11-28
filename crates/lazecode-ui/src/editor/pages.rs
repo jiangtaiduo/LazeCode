@@ -143,18 +143,31 @@ pub(super) fn draw_image_tab(
 ) {
     ui.painter().rect_filled(rect, 0.0, p.editor);
 
-    let file_size_str = std::fs::metadata(&img.path)
-        .map(|m| {
-            let bytes = m.len();
-            if bytes >= 1024 * 1024 {
-                format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
-            } else if bytes >= 1024 {
-                format!("{:.1} KB", bytes as f64 / 1024.0)
-            } else {
-                format!("{} B", bytes)
-            }
-        })
-        .unwrap_or_default();
+    let (cached_size_str, cached_dims_str) = match rt.image_meta_cache.get(&img.path) {
+        Some(cached) => (cached.0.clone(), cached.1.clone()),
+        None => {
+            let size_str = std::fs::metadata(&img.path)
+                .map(|m| {
+                    let bytes = m.len();
+                    if bytes >= 1024 * 1024 {
+                        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+                    } else if bytes >= 1024 {
+                        format!("{:.1} KB", bytes as f64 / 1024.0)
+                    } else {
+                        format!("{} B", bytes)
+                    }
+                })
+                .unwrap_or_default();
+            let dims_str = image::image_dimensions(&img.path)
+                .ok()
+                .map(|(w, h)| format!("{} × {} px", w, h))
+                .unwrap_or_default();
+            rt.image_meta_cache
+                .insert(img.path.clone(), (size_str.clone(), dims_str.clone()));
+            (size_str, dims_str)
+        }
+    };
+    let file_size_str = cached_size_str;
 
     let bottom_h = 26.0;
     let canvas_rect =
@@ -172,12 +185,8 @@ pub(super) fn draw_image_tab(
     let (dims_str, texture, uri, image_error, loading) = if is_gif {
         // The GIF loader animates frames; its cache is flushed whenever the set
         // of GIF tabs changes.
-        let dims = image::image_dimensions(&img.path)
-            .ok()
-            .map(|(w, h)| format!("{} × {} px", w, h))
-            .unwrap_or_default();
         (
-            dims,
+            cached_dims_str,
             None,
             Some(format!("file://{}", img.path.display())),
             None,
@@ -199,19 +208,9 @@ pub(super) fn draw_image_tab(
                     false,
                 )
             }
-            crate::image_cache::ImageLoad::Loading => {
-                let dims = image::image_dimensions(&img.path)
-                    .ok()
-                    .map(|(w, h)| format!("{} × {} px", w, h))
-                    .unwrap_or_default();
-                (dims, None, None, None, true)
-            }
+            crate::image_cache::ImageLoad::Loading => (cached_dims_str, None, None, None, true),
             crate::image_cache::ImageLoad::Failed(err) => {
-                let dims = image::image_dimensions(&img.path)
-                    .ok()
-                    .map(|(w, h)| format!("{} × {} px", w, h))
-                    .unwrap_or_default();
-                (dims, None, None, Some(err), false)
+                (cached_dims_str, None, None, Some(err), false)
             }
         }
     };

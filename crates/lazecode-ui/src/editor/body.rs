@@ -28,14 +28,31 @@ pub(super) fn draw_file(
     };
 
     if is_md && md_mode == lazecode_core::MarkdownViewMode::Preview {
-        let Some(tab) = model.projects[index].tab_by_id(tab_id) else {
-            return;
+        let revision = {
+            let Some(tab) = model.projects[index].tab_by_id(tab_id) else {
+                return;
+            };
+            let TabKind::File(file) = &tab.kind else {
+                return;
+            };
+            let rev = file.doc.revision;
+            if rt
+                .md_text_cache
+                .as_ref()
+                .is_none_or(|(id, r, _)| *id != tab_id || *r != rev)
+            {
+                rt.md_text_cache = Some((tab_id, rev, file.doc.rope.to_string()));
+            }
+            rev
         };
-        let TabKind::File(file) = &tab.kind else {
-            return;
-        };
-        let text = file.doc.rope.to_string();
+        let _ = revision;
+        let text = rt
+            .md_text_cache
+            .take()
+            .map(|(_, _, text)| text)
+            .unwrap_or_default();
         draw_markdown_view(ui, rt, p, theme, rect, &text, tab_id);
+        rt.md_text_cache = Some((tab_id, revision, text));
         return;
     }
 
@@ -56,14 +73,30 @@ pub(super) fn draw_file(
             ui, model, rt, theme, left_rect, index, tab_id, annotate, &blame,
         );
 
-        let Some(tab) = model.projects[index].tab_by_id(tab_id) else {
-            return;
+        let revision = {
+            let Some(tab) = model.projects[index].tab_by_id(tab_id) else {
+                return;
+            };
+            let TabKind::File(file) = &tab.kind else {
+                return;
+            };
+            let rev = file.doc.revision;
+            if rt
+                .md_text_cache
+                .as_ref()
+                .is_none_or(|(id, r, _)| *id != tab_id || *r != rev)
+            {
+                rt.md_text_cache = Some((tab_id, rev, file.doc.rope.to_string()));
+            }
+            rev
         };
-        let TabKind::File(file) = &tab.kind else {
-            return;
-        };
-        let text = file.doc.rope.to_string();
+        let text = rt
+            .md_text_cache
+            .take()
+            .map(|(_, _, text)| text)
+            .unwrap_or_default();
         draw_markdown_view(ui, rt, p, theme, right_rect, &text, tab_id);
+        rt.md_text_cache = Some((tab_id, revision, text));
         return;
     }
 
@@ -722,7 +755,7 @@ pub(super) fn draw_minimap(
         // 长文件：Minimap 随编辑器滚动同步平滑滚动（Monaco 滚动映射）
         let max_minimap_scroll = minimap_content_h - rect.height();
         let m_scroll = scroll_ratio * max_minimap_scroll;
-        let s_h = (visible_lines * MINIMAP_LINE_H).clamp(20.0, rect.height());
+        let s_h = (visible_lines * MINIMAP_LINE_H).clamp(20.0, rect.height().max(20.0));
         let s_top = rect.top() + doc.scroll_line * MINIMAP_LINE_H - m_scroll;
         let s_top = s_top.clamp(rect.top(), (rect.bottom() - s_h).max(rect.top()));
         (m_scroll, s_top, s_h)

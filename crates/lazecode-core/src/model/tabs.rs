@@ -10,6 +10,17 @@ use crate::settings::Settings;
 
 use super::*;
 
+/// Session-local directory for read-only revision snapshots.
+pub fn revision_snapshot_dir() -> PathBuf {
+    std::env::temp_dir().join("lazecode-revisions")
+}
+
+/// True for a temporary snapshot path, which is meaningless after a restart:
+/// its `read_only`/title metadata is session state and must not be persisted.
+pub fn is_revision_snapshot_path(path: &Path) -> bool {
+    path.starts_with(revision_snapshot_dir())
+}
+
 impl ProjectState {
     pub fn tab_by_id(&self, id: u64) -> Option<&Tab> {
         self.tabs.iter().find(|tab| tab.id == id)
@@ -139,7 +150,7 @@ impl ProjectState {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "version".to_string());
-        let dir = std::env::temp_dir().join("lazecode-revisions");
+        let dir = revision_snapshot_dir();
         std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
         let file = dir.join(format!("{hash:016x}-{name}"));
         if !file.is_file() {

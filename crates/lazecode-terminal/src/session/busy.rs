@@ -143,7 +143,7 @@ pub(super) fn process_table() -> Vec<ProcessRow> {
         let got = unsafe {
             libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
         };
-        if got != size {
+        if got != size || info.e_tdev == 0 {
             continue;
         }
         let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), PIDPATH_MAX as u32) };

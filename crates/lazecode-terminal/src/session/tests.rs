@@ -1548,4 +1548,179 @@ fn scrolled_viewport_keeps_its_distance_when_cold_rows_are_evicted() {
         first.contains("row-38") || first.contains("row-39"),
         "viewport should show recent history, not the oldest retained row: {first:?}"
     );
+
+
+}
+#[test]
+fn grapheme_cells_keep_bold_and_inverse_attributes() {
+    let session = echo_session(5);
+    let mut snap = Snapshot::default();
+    await_echo(&session, &mut snap);
+    // `e` + combining acute is stored as a grapheme cell with style bits in
+    // the style table; the grapheme branch must merge those bits into attrs.
+    session.write(b"\x1b[1;7me\xcc\x81");
+    let found = wait_until(
+        || {
+            session.snapshot_into(&mut snap);
+            (0..snap.rows).any(|row| {
+                (0..snap.cols).any(|col| {
+                    let cell = snap.cell(row, col);
+                    cell.ch == 'e' && cell.text.is_some()
+                })
+            })
+        },
+        std::time::Duration::from_secs(5),
+    );
+    assert!(found, "grapheme cell never appeared: {:?}", session.history_stats());
+    let cell = (0..snap.rows)
+        .flat_map(|row| (0..snap.cols).map(move |col| (row, col)))
+        .filter_map(|(row, col)| {
+            let cell = snap.cell(row, col);
+            (cell.ch == 'e' && cell.text.is_some()).then(|| cell.clone())
+        })
+        .next()
+        .expect("grapheme cell");
+    assert!(
+        cell.text.as_deref().is_some_and(|text| text.contains('\u{301}')),
+        "combining mark missing from cell text"
+    );
+    assert!(
+        cell.attrs & ATTR_BOLD != 0 && cell.attrs & ATTR_INVERSE != 0,
+        "grapheme lost style attrs: {:#b}",
+        cell.attrs
+    );
+}
+
+#[test]
+fn invalid_regex_literal_fallback_keeps_smart_case_in_hot_and_cold() {
+    let options = SpawnOptions {
+        cwd: std::env::temp_dir(),
+        cols: 60,
+        rows: 6,
+        command: Some(
+            "printf 'MIXED-LITERAL[\\n'; for i in $(seq 1 700); do echo cold-row-$i; done; \
+             printf 'mixed-literal[\\nMIXED-LITERAL[\\n'; sleep 20"
+                .to_string(),
+        ),
+        scrollback: 16,
+        cold_lines: 10_000,
+        cold_bytes: 8 << 20,
+        ..Default::default()
+    };
+    let session = spawn(options).expect("spawn");
+    let mut snap = Snapshot::default();
+    assert!(
+        wait_until(
+            || {
+                session.snapshot_into(&mut snap);
+                snap.cold_lines > 200 && session.search("MIXED-LITERAL[").len() >= 2
+            },
+            std::time::Duration::from_secs(15)
+        ),
+        "cold tier did not fill: {:?}",
+        session.history_stats()
+    );
+    let hot = snap.hot_history_size as i32;
+    let sensitive = session.search("MIXED-LITERAL[");
+    assert_eq!(sensitive.len(), 2, "uppercase literal must stay case-sensitive: {sensitive:?}");
+    assert!(
+        sensitive.iter().any(|hit| hit.line < -hot),
+        "uppercase literal must also match in cold history: {sensitive:?} (hot={hot})"
+    );
+    let folded = session.search("mixed-literal[");
+    assert_eq!(folded.len(), 3, "lowercase literal must fold case in both tiers: {folded:?}");
+}
+
+#[test]
+fn clear_scrollback_in_alt_keeps_main_epoch_and_resumes_cold_archiving() {
+    let session = spawn(SpawnOptions {
+        cwd: std::env::temp_dir(),
+        cols: 40,
+        rows: 6,
+        command: Some("stty raw -echo; cat".to_string()),
+        scrollback: 16,
+        cold_bytes: 8 << 20,
+        ..Default::default()
+    })
+    .expect("spawn");
+    let mut snap = Snapshot::default();
+    await_echo(&session, &mut snap);
+
+    let mut main_rows = String::new();
+    for line in 1..=300 {
+        main_rows.push_str(&format!("pre-{line}\r\n"));
+    }
+    session.write(main_rows.as_bytes());
+    assert!(
+        wait_until(
+            || {
+                session.snapshot_into(&mut snap);
+                session.history_stats().cold_lines > 100
+            },
+            std::time::Duration::from_secs(15)
+        ),
+        "main history never reached the cold tier: {:?}",
+        session.history_stats()
+    );
+
+    session.write(b"\x1b[?1049h");
+    assert!(
+        wait_until(
+            || session.modes().alt_screen,
+            std::time::Duration::from_secs(5)
+        ),
+        "alt screen was not entered"
+    );
+    session.write(b"ALT-MARKER\r\n");
+    assert!(
+        wait_until(
+            || !session.search("ALT-MARKER").is_empty(),
+            std::time::Duration::from_secs(5)
+        ),
+        "alt screen output missing"
+    );
+    session.clear_scrollback();
+    assert_eq!(session.history_stats().cold_lines, 0);
+
+    session.write(b"\x1b[?1049l");
+    assert!(
+        wait_until(
+            || !session.modes().alt_screen,
+            std::time::Duration::from_secs(5)
+        ),
+        "alt screen was not left"
+    );
+    let mut fresh_rows = String::new();
+    for line in 301..=800 {
+        fresh_rows.push_str(&format!("post-{line}\r\n"));
+    }
+    session.write(fresh_rows.as_bytes());
+    let mut cold_hit = None;
+    assert!(
+        wait_until(
+            || {
+                session.snapshot_into(&mut snap);
+                let hot = snap.hot_history_size as i32;
+                cold_hit = session
+                    .search("post-400")
+                    .into_iter()
+                    .find(|hit| hit.line < -hot);
+                cold_hit.is_some()
+            },
+            std::time::Duration::from_secs(15)
+        ),
+        "main screen stopped archiving after the alt clear: {:?}",
+        session.history_stats()
+    );
+    session.scroll_to_line(cold_hit.expect("cold hit").line);
+    session.snapshot_into(&mut snap);
+    let landed = snapshot_text(&snap);
+    assert!(
+        landed.lines().next().unwrap_or("").starts_with("post-400"),
+        "cold row ids must stay in the main grid's space: {landed:?}"
+    );
+    assert!(
+        session.search("pre-100").is_empty(),
+        "cleared cold rows must not reappear"
+    );
 }

@@ -127,8 +127,16 @@ impl SyntaxHighlighter {
         if self.cache.len() > line_count {
             self.cache.truncate(line_count);
         }
-        // Find the last line before `first` whose post-state is cached.
-        let mut start_line = first;
+        // A fully cached viewport needs no parsing at all: the editor asks
+        // for the same visible lines on every frame.
+        if self.cache[first..=last].iter().all(Option::is_some) {
+            return;
+        }
+        // Resume at the first missing line, rewinding only when no cached
+        // parser state exists immediately before it.
+        let mut start_line = (first..=last)
+            .find(|&line| self.cache[line].is_none())
+            .unwrap_or(first);
         while start_line > 0 && self.cache[start_line - 1].is_none() {
             start_line -= 1;
         }
@@ -495,5 +503,48 @@ mod tests {
                 assert!(span.end <= 9, "span {:?}", span);
             }
         }
+    }
+
+    fn poison_line(highlighter: &mut SyntaxHighlighter, line: usize) {
+        let spans = &mut highlighter.cache[line].as_mut().unwrap().spans;
+        *spans = vec![HighlightSpan {
+            start: 0,
+            end: 1,
+            kind: TokenKind::Attribute,
+        }];
+    }
+
+    fn is_poisoned(highlighter: &SyntaxHighlighter, line: usize) -> bool {
+        highlighter
+            .spans(line)
+            .iter()
+            .any(|span| span.kind == TokenKind::Attribute)
+    }
+
+    #[test]
+    fn ensure_returns_immediately_when_every_visible_line_is_cached() {
+        let rope = Rope::from_str("fn a() {}\nfn b() {}\n");
+        let mut highlighter = SyntaxHighlighter::new(std::path::Path::new("main.rs"));
+        highlighter.ensure(&rope, 0, 1);
+        poison_line(&mut highlighter, 0);
+        poison_line(&mut highlighter, 1);
+
+        highlighter.ensure(&rope, 0, 1);
+        assert!(is_poisoned(&highlighter, 0), "line 0 was re-parsed");
+        assert!(is_poisoned(&highlighter, 1), "line 1 was re-parsed");
+    }
+
+    #[test]
+    fn ensure_resumes_at_the_first_missing_line() {
+        let rope = Rope::from_str("fn a() {}\nfn b() {}\n");
+        let mut highlighter = SyntaxHighlighter::new(std::path::Path::new("main.rs"));
+        highlighter.ensure(&rope, 0, 1);
+        poison_line(&mut highlighter, 0);
+        highlighter.invalidate_from(1);
+
+        highlighter.ensure(&rope, 0, 1);
+        assert!(is_poisoned(&highlighter, 0), "cached line 0 was re-parsed");
+        assert!(!is_poisoned(&highlighter, 1), "missing line 1 was not parsed");
+        assert!(highlighter.cache[1].is_some());
     }
 }

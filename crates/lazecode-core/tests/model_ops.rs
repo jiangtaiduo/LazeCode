@@ -1,10 +1,49 @@
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 
 use lazecode_core::{
     AppModel, PaneSplit, PanelTab, ProjectState, Settings, SidebarView, TabKind, UiState,
-    MAX_PANES_PER_TAB,
+    WorkspaceFile, MAX_PANES_PER_TAB,
 };
+use lazecode_core::revision_snapshot_dir;
 use std::collections::HashSet;
+
+/// Env vars are process-global; hold one lock for every test that points the
+/// config directory at its own fixture, and restore the previous value on any
+/// exit path (including a panic).
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvGuard {
+    key: &'static str,
+    previous: Option<OsString>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &Path) -> Self {
+        let lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self {
+            key,
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
 
 fn model() -> AppModel {
     AppModel {
@@ -1209,7 +1248,7 @@ fn renaming_retargets_relative_tree_navigation_state() {
     let config = dir.path().join("config");
     std::fs::create_dir(&config).unwrap();
     // Retarget persists the workspace; keep that write inside the fixture.
-    std::env::set_var("LAZECODE_CONFIG_DIR", &config);
+    let _config_guard = EnvGuard::set("LAZECODE_CONFIG_DIR", &config);
 
     let root = dir.path().join("project");
     let old_dir = root.join("old");
@@ -1253,6 +1292,226 @@ fn renaming_retargets_relative_tree_navigation_state() {
         model.ui.locate_flash.as_ref().map(|(path, _)| path),
         Some(&new_rel)
     );
+}
 
-    std::env::remove_var("LAZECODE_CONFIG_DIR");
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn saving_workspace_syncs_the_active_checkout_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let _guard = EnvGuard::set("LAZECODE_CONFIG_DIR", &config);
+    let root = dir.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let settings = Settings::default();
+    let project = ProjectState::open(root.clone(), &settings, None).unwrap();
+    let project_root = project.root.clone();
+    let main_path = project.active_worktree().path.clone();
+    let mut model = model();
+    model.add_loaded_project(project);
+
+    // The frame boundary has not run: the UI still points at a worktree that
+    // is no longer active, while the active checkout has its own saved view.
+    model.ui.worktree_views.insert(
+        main_path.clone(),
+        lazecode_core::model::WorktreeViewState {
+            sidebar_visible: false,
+            panel_tab: PanelTab::Git,
+            ..Default::default()
+        },
+    );
+    model.ui.view_target = Some(PathBuf::from("/stale/checkout"));
+    assert!(model.ui.sidebar_visible);
+
+    model.save_workspace();
+
+    let saved = WorkspaceFile::load();
+    let views = saved.worktree_views.get(&project_root).expect("project views");
+    let view = views.get("main").expect("main checkout view");
+    assert!(
+        !view.sidebar_visible,
+        "the active checkout's layout must be saved, not the stale view"
+    );
+    assert_eq!(view.panel_tab, PanelTab::Git);
+}
+
+#[test]
+fn an_active_image_tab_survives_a_workspace_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let _guard = EnvGuard::set("LAZECODE_CONFIG_DIR", &config);
+    let root = dir.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    let image = root.join("picture.png");
+    std::fs::write(&image, b"not a real png").unwrap();
+    let image = image.canonicalize().unwrap();
+
+    let settings = Settings::default();
+    let mut project = ProjectState::open(root.clone(), &settings, None).unwrap();
+    project.open_file(image.clone(), &settings).unwrap();
+    assert!(matches!(
+        &project.tab_by_id(project.active_tab.unwrap()).unwrap().kind,
+        TabKind::Image(_)
+    ));
+    let mut model = model();
+    model.add_loaded_project(project);
+    model.save_workspace();
+
+    let restored = AppModel::new(Settings::default(), None);
+    let project = restored.active_project().expect("restored project");
+    let active = project
+        .tab_by_id(project.active_tab.expect("active tab"))
+        .expect("active tab exists");
+    match &active.kind {
+        TabKind::Image(tab) => assert_eq!(tab.path, image),
+        _other => panic!("the active image tab must be restored"),
+    }
+}
+
+#[test]
+fn revision_snapshot_paths_are_not_persisted_in_the_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let _guard = EnvGuard::set("LAZECODE_CONFIG_DIR", &config);
+    let root = dir.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("note.txt");
+    std::fs::write(&source, "worktree text\n").unwrap();
+    let source = source.canonicalize().unwrap();
+
+    let settings = Settings::default();
+    let mut project = ProjectState::open(root, &settings, None).unwrap();
+    project.open_file(source.clone(), &settings).unwrap();
+    let snapshot = project
+        .open_revision_snapshot(&source, &b"snapshot text"[..], "note.txt (HEAD)".into(), &settings)
+        .unwrap();
+    let snapshot_path = match &project.tab_by_id(snapshot).unwrap().kind {
+        TabKind::File(file) => file.doc.path.clone(),
+        _other => panic!("text snapshot must open a file tab"),
+    };
+    assert!(snapshot_path.starts_with(revision_snapshot_dir()));
+    let mut model = model();
+    model.add_loaded_project(project);
+    model.save_workspace();
+    let _ = std::fs::remove_file(&snapshot_path);
+
+    let saved = WorkspaceFile::load();
+    let tabs = saved.open_tabs.get(&model.projects[0].root).expect("tabs");
+    assert_eq!(tabs, &vec![source.clone()], "a temp snapshot has no meaning after restart");
+    assert_ne!(
+        saved.active_tabs.get(&model.projects[0].root),
+        Some(&snapshot_path)
+    );
+}
+
+#[test]
+fn ref_directory_keys_are_separate_from_section_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "Tester"]);
+    git(&root, &["config", "user.email", "tester@example.com"]);
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+    git(&root, &["branch", "Local/feature"]);
+
+    let project = ProjectState::open(root, &Settings::default(), None).unwrap();
+    assert!(
+        project.ref_dirs_expanded.contains("Local"),
+        "section keys keep their plain display name"
+    );
+    assert!(
+        project.ref_dirs_expanded.contains("dir:Local"),
+        "a directory prefix must use the namespaced key"
+    );
+    assert!(
+        !project.ref_dirs_expanded.contains("Local/feature"),
+        "the raw directory path must not double as a section key"
+    );
+}
+
+#[test]
+fn renaming_a_file_retargets_the_change_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let old_dir = root.join("old");
+    let new_dir = root.join("new");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::write(old_dir.join("note.txt"), "hello\n").unwrap();
+
+    let settings = Settings::default();
+    let mut project = ProjectState::open(root, &settings, None).unwrap();
+    project.change_anchor = Some("old/note.txt".into());
+    std::fs::rename(&old_dir, &new_dir).unwrap();
+    assert!(project.retarget_path(&old_dir, &new_dir));
+    assert_eq!(project.change_anchor.as_deref(), Some("new/note.txt"));
+}
+
+#[test]
+fn single_file_consoles_use_home_for_new_split_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("standalone.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let settings = Settings::default();
+    let home = dirs::home_dir().expect("home directory");
+    let mut project = ProjectState::open(file, &settings, None).unwrap();
+
+    let initial = project.active_worktree().active_terminal.unwrap();
+    assert_eq!(project.term_by_id(initial).unwrap().session.cwd, home);
+    let split = project
+        .split_terminal(initial, PaneSplit::Row, &settings, None)
+        .unwrap();
+    assert_eq!(
+        project.term_by_id(split).unwrap().session.cwd,
+        home,
+        "splitting a single-file console must not use the virtual checkout"
+    );
+    project.restart_terminal(initial, &settings, None).unwrap();
+    assert_eq!(project.term_by_id(initial).unwrap().session.cwd, home);
+}
+
+#[test]
+fn legacy_favorites_survive_startup_without_a_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let _guard = EnvGuard::set("LAZECODE_CONFIG_DIR", &config);
+    let workspace = WorkspaceFile {
+        favorite_branches: vec!["main".into()],
+        ..Default::default()
+    };
+    std::fs::write(config.join("workspace.toml"), toml::to_string(&workspace).unwrap()).unwrap();
+
+    let mut model = AppModel::new(Settings::default(), None);
+    assert!(
+        model.favorite_branches.contains("main"),
+        "a favourite without a restored checkout must not be discarded"
+    );
+
+    let root = dir.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let project = ProjectState::open(root.clone(), &Settings::default(), None).unwrap();
+    model.add_loaded_project(project);
+    assert!(
+        model.is_favorite_branch(&root, "main"),
+        "the first project must inherit the legacy favourite"
+    );
+    assert!(!model.favorite_branches.contains("main"));
 }

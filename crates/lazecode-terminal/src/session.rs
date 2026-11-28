@@ -749,16 +749,20 @@ fn spool_scrollback(
         term.grid.update_history(spool.hot_cap);
         term.grid.update_history(spool.hot_cap + spool.slack);
     }
-    // `evicted + history` (the first screen row's id) is unchanged by
-    // shrinking, so this counts only lines pushed into history; a scrolled-back
-    // viewport follows that growth to stay pinned. Cold-tier evictions remove
-    // lines from the same window, so they cancel the growth out.
-    let total_after = term.grid.lines_evicted() + term.history_size() as u64;
+    let hot_after = term.history_size();
+    let total_after = term.grid.lines_evicted() + hot_after as u64;
     let offset = view_offset.load(Ordering::Relaxed);
     if offset > 0 && total_after > total_before {
+        let span = spool
+            .store
+            .as_ref()
+            .and_then(|store| store.first_id())
+            .map(|first| total_after.saturating_sub(first) as usize)
+            .unwrap_or(hot_after);
         let next = offset
             .saturating_add((total_after - total_before) as usize)
-            .saturating_sub(dropped);
+            .saturating_sub(dropped)
+            .min(span);
         view_offset.store(next, Ordering::Relaxed);
     }
 }
@@ -1072,6 +1076,7 @@ impl Session {
             // position back.
             let view = self.shared.view_offset.load(Ordering::Relaxed);
             let hot_before = term.history_size();
+            let total_before = term.grid.lines_evicted() + hot_before as u64;
             let pinned = view.min(hot_before);
             let current = term.grid.display_offset();
             if pinned != current {
@@ -1081,8 +1086,14 @@ impl Session {
             // Content signature of a rewrap-stable row at or below the
             // viewport top, so the rewrapped grid can be re-anchored on the
             // content the user was reading.
-            let mut cells = Vec::with_capacity(term.grid.columns());
-            let mut text = Vec::with_capacity(term.grid.columns());
+            let (mut cells, mut text) = if pinned > 0 {
+                (
+                    Vec::with_capacity(term.grid.columns()),
+                    Vec::with_capacity(term.grid.columns()),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let anchor = if pinned > 0 {
                 viewport_anchor(&term, pinned, hot_before, &mut cells, &mut text)
             } else {
@@ -1125,6 +1136,10 @@ impl Session {
             if stabilized != pinned {
                 self.store_view_offset(view - pinned + stabilized);
             }
+            let mut spool = self.spool.lock();
+            if term.history_size() > spool.hot_cap {
+                spool_scrollback(&mut term, &mut spool, &self.shared.view_offset, total_before);
+            }
             // Re-render everything once the grid is reflowed.
             *self.dirty_rows.lock() = Vec::new();
             term.mark_fully_damaged();
@@ -1154,12 +1169,17 @@ impl Session {
         let grid = &term.grid;
         let cols = grid.columns();
         let rows = grid.screen_lines();
+        let in_alt = term.mode().contains(RioMode::ALT_SCREEN);
         let hot = term.history_size();
         let hot_base = grid.lines_evicted() + hot as u64;
         let mut spool = self.spool.lock();
-        let (cold_lines, first_cold) = match spool.store.as_ref() {
-            Some(store) => (store.len(), store.first_id()),
-            None => (0, None),
+        let (cold_lines, first_cold) = if in_alt {
+            (0, None)
+        } else {
+            match spool.store.as_ref() {
+                Some(store) => (store.len(), store.first_id()),
+                None => (0, None),
+            }
         };
         let total_history = match first_cold {
             Some(first) => hot_base.saturating_sub(first) as usize,
@@ -1256,13 +1276,12 @@ impl Session {
 
     /// Total addressable history (hot grid + disk spool).
     fn history_span(&self) -> usize {
-        let (hot_base, hot) = {
-            let term = self.term.lock();
-            (
-                term.grid.lines_evicted() + term.history_size() as u64,
-                term.history_size(),
-            )
-        };
+        let term = self.term.lock();
+        let hot = term.history_size();
+        if term.mode().contains(RioMode::ALT_SCREEN) {
+            return hot;
+        }
+        let hot_base = term.grid.lines_evicted() + hot as u64;
         let spool = self.spool.lock();
         spool
             .store
@@ -1355,14 +1374,18 @@ impl Session {
 
     /// Scrollback occupancy across the hot grid and the cold spool.
     pub fn history_stats(&self) -> HistoryStats {
-        let (hot_base, hot) = {
-            let term = self.term.lock();
-            (
-                term.grid.lines_evicted() + term.history_size() as u64,
-                term.history_size(),
-            )
-        };
+        let term = self.term.lock();
+        let in_alt = term.mode().contains(RioMode::ALT_SCREEN);
+        let hot = term.history_size();
+        let hot_base = term.grid.lines_evicted() + hot as u64;
         let spool = self.spool.lock();
+        if in_alt {
+            return HistoryStats {
+                hot_lines: hot,
+                total_lines: hot,
+                ..Default::default()
+            };
+        }
         match spool.store.as_ref() {
             Some(store) => HistoryStats {
                 hot_lines: hot,
@@ -1393,26 +1416,24 @@ impl Session {
 
     /// Drop hot and cold scrollback (used by the "clear history" command and
     /// verified by the close path, which removes the spool file).
+    ///
     pub fn clear_scrollback(&self) {
-        let (evicted, in_alt) = {
+        {
             let mut term = self.term.lock();
+            let mut spool = self.spool.lock();
             term.grid.clear_history();
-            (
-                term.grid.lines_evicted(),
-                term.mode().contains(RioMode::ALT_SCREEN),
-            )
-        };
-        let mut spool = self.spool.lock();
-        if let Some(store) = spool.store.as_mut() {
-            store.clear();
+            let evicted = term.grid.lines_evicted();
+            let in_alt = term.mode().contains(RioMode::ALT_SCREEN);
+            if let Some(store) = spool.store.as_mut() {
+                store.clear();
+            }
+            spool.main = ScreenEpoch {
+                spooled_through: evicted,
+                last_evicted: evicted,
+            };
+            spool.alt = ScreenEpoch::default();
+            spool.in_alt = in_alt;
         }
-        spool.main = ScreenEpoch {
-            spooled_through: evicted,
-            last_evicted: evicted,
-        };
-        spool.alt = ScreenEpoch::default();
-        spool.in_alt = in_alt;
-        drop(spool);
         self.shared.view_offset.store(0, Ordering::Relaxed);
         self.shared.notify();
     }
@@ -1455,34 +1476,32 @@ impl Session {
         let was_running = self.shared.running.swap(false, Ordering::SeqCst);
         self.reader_cancel.store(true, Ordering::SeqCst);
         let mut groups = Vec::new();
-        if was_running {
-            if let Some(pgid) = self.pgid.filter(|pgid| *pgid > 1) {
-                groups.push(pgid);
-            }
-            if let Some(pgid) = self
-                .master
-                .lock()
-                .as_ref()
-                .and_then(|master| master.process_group_leader())
-                .filter(|pgid| *pgid > 1)
-            {
-                groups.push(pgid);
-            }
-            groups.sort_unstable();
-            groups.dedup();
-            // Polite first: a shell writes its history and jobs on SIGHUP, and
-            // a SIGKILL right behind it leaves no chance to run that handler.
+        if let Some(pgid) = self.pgid.filter(|pgid| *pgid > 1) {
+            groups.push(pgid);
+        }
+        if let Some(pgid) = self
+            .master
+            .lock()
+            .as_ref()
+            .and_then(|master| master.process_group_leader())
+            .filter(|pgid| *pgid > 1)
+        {
+            groups.push(pgid);
+        }
+        groups.sort_unstable();
+        groups.dedup();
+        if !groups.is_empty() {
+            // Polite first: give the shell a window to handle SIGHUP and save history.
             for pgid in &groups {
                 unsafe {
                     libc::kill(-*pgid, libc::SIGHUP);
                 }
             }
-            let _ = self.killer.lock().kill();
         }
         // Closing the master forces a terminal hangup for processes that
-        // ignored the signals above; the reader has its own cancellation flag.
+        // ignored SIGHUP; the reader has its own cancellation flag.
         let _ = self.master.lock().take();
-        if was_running && !groups.is_empty() {
+        if !groups.is_empty() && (was_running || groups.iter().any(|pgid| group_is_alive(*pgid))) {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
             while std::time::Instant::now() < deadline
                 && groups.iter().any(|pgid| group_is_alive(*pgid))
@@ -1495,6 +1514,7 @@ impl Session {
                 }
             }
         }
+        let _ = self.killer.lock().kill();
         self.shared.notify();
     }
 

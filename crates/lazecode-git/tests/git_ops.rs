@@ -868,3 +868,186 @@ fn stage_holds_the_index_lock_across_read_modify_write() {
         staged
     );
 }
+
+// ---- audit #1 / #59 / #64 / #12 / #58 ----
+
+use std::ffi::OsString;
+use std::time::{Duration, Instant};
+
+struct EnvGuard {
+    key: &'static str,
+    previous: Option<OsString>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+#[test]
+fn fast_forward_pull_refuses_to_overwrite_tracked_changes() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    lazecode_git::stage(root, &["a.txt".into()]).unwrap();
+    lazecode_git::commit(root, "base", false).unwrap();
+
+    let bare = tempfile::tempdir().unwrap();
+    git(bare.path(), &["init", "-q", "--bare", "-b", "main"]);
+    git(root, &["remote", "add", "origin", bare.path().to_str().unwrap()]);
+    git(root, &["push", "-q", "-u", "origin", "main"]);
+
+    let clone_dir = tempfile::tempdir().unwrap();
+    let clone_root = clone_dir.path().join("work");
+    git(
+        clone_dir.path(),
+        &["clone", "-q", bare.path().to_str().unwrap(), "work"],
+    );
+    std::fs::write(clone_root.join("b.txt"), "from upstream\n").unwrap();
+    git(&clone_root, &["add", "."]);
+    git(&clone_root, &["commit", "-qm", "upstream"]);
+    git(&clone_root, &["push", "-q", "origin", "main"]);
+
+    std::fs::write(root.join("a.txt"), "local edit\n").unwrap();
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let error = lazecode_git::pull(root, lazecode_git::PullMode::FastForwardOnly)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uncommitted"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "local edit\n"
+    );
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+    assert!(!root.join("b.txt").exists());
+
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    lazecode_git::pull(root, lazecode_git::PullMode::FastForwardOnly).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.txt")).unwrap(),
+        "from upstream\n"
+    );
+}
+
+#[test]
+fn remote_names_are_validated_before_git_sees_them() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "base\n").unwrap();
+    lazecode_git::stage(root, &["a.txt".into()]).unwrap();
+    lazecode_git::commit(root, "base", false).unwrap();
+    let error = lazecode_git::remote_add(root, "evil\tname", "/tmp/unused.git")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unsuitable remote name"), "{error}");
+    assert!(lazecode_git::remote_list(root)
+        .unwrap()
+        .iter()
+        .all(|remote| remote.name != "evil\tname"));
+
+    // The name comes from config on the pull path, so it must be checked
+    // there instead of being handed to `git fetch` as an option.
+    git(root, &["config", "branch.main.remote", "-oops"]);
+    git(root, &["config", "branch.main.merge", "refs/heads/main"]);
+    let error = lazecode_git::pull(root, lazecode_git::PullMode::FastForwardOnly)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unsuitable remote name"), "{error}");
+}
+
+
+#[test]
+fn hung_network_command_is_killed_by_the_watchdog() {
+    let _timeout = EnvGuard::set("LAZECODE_GIT_NETWORK_TIMEOUT_SECS", "1");
+
+    let dir = init();
+    let root = dir.path();
+    // Repo-scoped protocol permission: a process-wide `GIT_ALLOW_PROTOCOL`
+    // would also restrict every other test's local push/fetch in parallel.
+    git(root, &["config", "protocol.ext.allow", "always"]);
+    std::fs::write(root.join("a.txt"), "base\n").unwrap();
+    lazecode_git::stage(root, &["a.txt".into()]).unwrap();
+    lazecode_git::commit(root, "base", false).unwrap();
+    // The ext helper sleeps forever without answering the fetch handshake;
+    // only the watchdog can end this call.
+    git(root, &["remote", "add", "origin", "ext::/bin/sleep 30"]);
+    git(root, &["config", "branch.main.remote", "origin"]);
+    git(root, &["config", "branch.main.merge", "refs/heads/main"]);
+
+    let start = Instant::now();
+    let error = lazecode_git::pull(root, lazecode_git::PullMode::Merge)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("timed out"), "{error}");
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "the whole process group must be killed, not just git: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn apply_patch_cannot_write_inside_git_metadata() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    lazecode_git::stage(root, &["a.txt".into()]).unwrap();
+    lazecode_git::commit(root, "base", false).unwrap();
+    let before = std::fs::read_to_string(root.join(".git/config")).unwrap();
+
+    for path in [".git/config", ".GIT/config", "alias/config"] {
+        if path == "alias/config" {
+            // A symlinked alias must not bypass the git-dir check either.
+            std::os::unix::fs::symlink(root.join(".git"), root.join("alias")).unwrap();
+        }
+        let patch = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-[core]\n+[core]\n"
+        );
+        assert!(
+            lazecode_git::apply_patch(root, &patch, false, false).is_err(),
+            "patch must not write {path}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/config")).unwrap(),
+            before,
+            "{path} changed repository metadata"
+        );
+    }
+}
+
+#[test]
+fn rollback_without_an_index_does_not_leave_a_stale_lock() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "committed\n").unwrap();
+    lazecode_git::stage(root, &["a.txt".into()]).unwrap();
+    lazecode_git::commit(root, "base", false).unwrap();
+    let head = git(root, &["rev-parse", "HEAD"]);
+
+    std::fs::remove_file(root.join(".git/index")).unwrap();
+    // A directory where the tracked file should be makes materialisation
+    // fail after the lock is held and the (absent) index is snapshotted.
+    std::fs::remove_file(root.join("a.txt")).unwrap();
+    std::fs::create_dir(root.join("a.txt")).unwrap();
+    std::fs::write(root.join("a.txt/untracked"), "keep me\n").unwrap();
+
+    assert!(lazecode_git::reset(root, &head, lazecode_git::ResetMode::Hard).is_err());
+    assert!(!root.join(".git/index").exists());
+    assert!(!root.join(".git/index.lock").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt/untracked")).unwrap(),
+        "keep me\n"
+    );
+}

@@ -5,7 +5,7 @@ use super::*;
 /// Read a manifest from HTTP/HTTPS, a `file://` URL or a filesystem path,
 /// refusing bodies larger than `max_bytes`.
 pub fn read_limited(location: &str, max_bytes: u64) -> Result<Vec<u8>, UpdateError> {
-    let (mut reader, _length) = open_source(location)?;
+    let (mut reader, _length) = open_source_with_timeout(location, HTTP_TIMEOUT)?;
     let mut data = Vec::new();
     reader
         .by_ref()
@@ -19,6 +19,13 @@ pub fn read_limited(location: &str, max_bytes: u64) -> Result<Vec<u8>, UpdateErr
 }
 
 pub(super) fn open_source(location: &str) -> Result<(Box<dyn Read>, Option<u64>), UpdateError> {
+    open_source_with_timeout(location, Duration::from_secs(600))
+}
+
+fn open_source_with_timeout(
+    location: &str,
+    total_timeout: Duration,
+) -> Result<(Box<dyn Read>, Option<u64>), UpdateError> {
     let location = location.trim();
     if location.is_empty() {
         return Err(UpdateError::EndpointMissing);
@@ -34,7 +41,8 @@ pub(super) fn open_source(location: &str) -> Result<(Box<dyn Read>, Option<u64>)
         )));
     }
     let client = reqwest::blocking::Client::builder()
-        .timeout(HTTP_TIMEOUT)
+        .connect_timeout(HTTP_TIMEOUT)
+        .timeout(total_timeout)
         .user_agent(concat!("LazeCode/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|err| UpdateError::Http(err.to_string()))?;

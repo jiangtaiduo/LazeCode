@@ -96,9 +96,7 @@ pub(super) fn draw_details(
         Align2::LEFT_CENTER,
     );
     // 展开全部目录路径（禁用判定：无目录时 Expand/Collapse 置灰）。
-    let all_rows =
-        crate::compare::flatten_file_tree(details_files, &std::collections::HashSet::new());
-    let has_dirs = all_rows.iter().any(|row| row.is_dir);
+    let has_dirs = details_files.iter().any(|file| file.path.contains('/'));
     let mut rx = head.right() - 4.0;
     let diff_rect = Rect::from_min_size(
         Pos2::new(rx - 20.0, head.center().y - 10.0),
@@ -117,6 +115,7 @@ pub(super) fn draw_details(
     let diff_enabled = selected_file.is_some() || !selected.is_empty() || select_all;
     if cb_icon_btn(
         ui,
+        theme,
         diff_rect,
         ("cb-diff", side_index),
         Icon::Diff,
@@ -127,12 +126,15 @@ pub(super) fn draw_details(
     }
     if cb_icon_btn(
         ui,
+        theme,
         collapse_rect,
         ("cb-collapse", side_index),
         Icon::CollapseAll,
         false,
         has_dirs,
     ) {
+        let all_rows =
+            crate::compare::flatten_file_tree(details_files, &std::collections::HashSet::new());
         collapse_all_click = Some(
             all_rows
                 .iter()
@@ -144,6 +146,7 @@ pub(super) fn draw_details(
     }
     if cb_icon_btn(
         ui,
+        theme,
         expand_rect,
         ("cb-expand", side_index),
         Icon::ExpandAll,
@@ -217,7 +220,7 @@ pub(super) fn draw_details(
                             draw_chevron(
                                 ui.painter(),
                                 Pos2::new(row.left() + 11.0, row.center().y),
-                                root_collapsed,
+                                !root_collapsed,
                                 p.text3,
                             );
                             paint_icon(

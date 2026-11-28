@@ -106,6 +106,39 @@ pub fn require_clean(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Paths owned by the pre-operation state: the original HEAD tree plus every
+/// index entry. Rewrites move HEAD before materialising their result, so the
+/// untracked-overwrite guard must use this explicit snapshot instead of the
+/// current HEAD.
+fn tracked_paths(repo: &gix::Repository, head_tree: ObjectId) -> Result<BTreeSet<String>> {
+    let mut paths: BTreeSet<String> = tree_map(repo, head_tree)?.into_keys().collect();
+    let index = open_conflicted_index(repo)?;
+    for entry in index.entries() {
+        paths.insert(entry.path(&index).to_string());
+    }
+    Ok(paths)
+}
+
+/// Keeps the pre-conflict worktree and index alive until the caller has
+/// written the sequencer state that owns the conflict.
+struct ConflictRollback {
+    backup: CheckoutBackup,
+    old_index: Option<Vec<u8>>,
+}
+
+impl ConflictRollback {
+    fn rollback(self, repo: &gix::Repository) {
+        if let Err(error) = self.backup.restore() {
+            log::error!("conflict checkout rollback failed: {error}");
+        }
+        restore_index(repo, self.old_index);
+    }
+
+    fn discard(self) {
+        self.backup.discard();
+    }
+}
+
 fn validated_hash(hash: &str) -> Result<&str> {
     let hash = hash.trim();
     let valid = (7..=40).contains(&hash.len()) && hash.chars().all(|c| c.is_ascii_hexdigit());
@@ -124,7 +157,9 @@ pub fn merge(root: &Path, ref_name: &str) -> Result<String> {
     let workdir = workdir(&repo)?;
     let target = repo
         .rev_parse_single(gix::bstr::BStr::new(ref_name))?
-        .detach();
+        .object()?
+        .peel_to_kind(gix::object::Kind::Commit)?
+        .id;
     let head = repo.head_id()?.detach();
     let base = repo.merge_base(head, target)?.map(|id| id.detach());
     if base == Some(head) {
@@ -151,6 +186,8 @@ pub fn merge(root: &Path, ref_name: &str) -> Result<String> {
     let unresolved = outcome.tree_merge.has_unresolved_conflicts(how);
     let message = format!("Merge branch '{ref_name}'");
 
+    let tracked = tracked_paths(&repo, tree_of(&repo, head)?)?;
+    ensure_no_untracked_overwrite(&workdir, &merged, |path| tracked.contains(path))?;
     for path in merged.keys().chain(head_map.keys()) {
         safe_worktree_join(&workdir, path)?;
     }
@@ -198,18 +235,25 @@ pub fn merge(root: &Path, ref_name: &str) -> Result<String> {
 
     if unresolved {
         let git_dir = repo.git_dir();
-        lazecode_fs::file::write_atomic(
-            &git_dir.join("MERGE_HEAD"),
-            format!("{target}\n").as_bytes(),
-        )?;
-        lazecode_fs::file::write_atomic(
-            &git_dir.join("ORIG_HEAD"),
-            format!("{head}\n").as_bytes(),
-        )?;
-        lazecode_fs::file::write_atomic(
-            &git_dir.join("MERGE_MSG"),
-            format!("{message}\n").as_bytes(),
-        )?;
+        if let Err(err) = (|| -> Result<()> {
+            lazecode_fs::file::write_atomic(
+                &git_dir.join("MERGE_HEAD"),
+                format!("{target}\n").as_bytes(),
+            )?;
+            lazecode_fs::file::write_atomic(
+                &git_dir.join("ORIG_HEAD"),
+                format!("{head}\n").as_bytes(),
+            )?;
+            lazecode_fs::file::write_atomic(
+                &git_dir.join("MERGE_MSG"),
+                format!("{message}\n").as_bytes(),
+            )?;
+            Ok(())
+        })() {
+            rollback_merge(&repo, &backup, &old_index, head);
+            return Err(err);
+        }
+        backup.discard();
         return Err(anyhow!("merge conflict: resolve the unmerged files"));
     }
 
@@ -325,8 +369,15 @@ impl RebaseMeta {
         Ok(())
     }
 
-    fn clear(&self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+    fn clear(&self) -> Result<()> {
+        match std::fs::remove_dir_all(&self.dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(anyhow!(
+                "cannot clear rebase state {}: {error}",
+                self.dir.display()
+            )),
+        }
     }
 }
 
@@ -434,6 +485,9 @@ fn rebase_replay(root: &Path, repo: &gix::Repository, meta: &RebaseMeta) -> Resu
     };
     let how = gix::merge::tree::TreatAsUnresolved::git();
     let mut current = meta.current;
+    // Original HEAD/index, not the moving rebase HEAD, owns the paths that
+    // may safely be overwritten by materialised trees.
+    let tracked = tracked_paths(repo, tree_of(repo, meta.orig_head)?)?;
     for (position, commit_id) in meta.todo.iter().enumerate() {
         let commit = repo.find_commit(*commit_id)?;
         let parent_tree = parent_tree_of(repo, &commit)?;
@@ -449,15 +503,28 @@ fn rebase_replay(root: &Path, repo: &gix::Repository, meta: &RebaseMeta) -> Resu
         if outcome.has_unresolved_conflicts(how) {
             let tree_id = outcome.tree.write()?.detach();
             let base_map = tree_map(repo, current_tree)?;
-            detach_head(repo, current)?;
-            write_conflict_state(repo, &base_map, tree_id, &outcome.conflicts)?;
+            // Materialise first, then persist the state and only then detach
+            // HEAD. A failure in between must not leave a detached HEAD with
+            // neither a rebase state nor the original worktree.
+            let rollback =
+                write_conflict_state(repo, &base_map, tree_id, &outcome.conflicts, &tracked)?;
             let stopped = RebaseMeta {
                 stopped: Some(*commit_id),
                 current,
                 todo: meta.todo[position + 1..].to_vec(),
                 ..meta.clone()
             };
-            stopped.save()?;
+            if let Err(error) = stopped.save().and_then(|()| detach_head(repo, current)) {
+                if let Some(name) = &meta.head_name {
+                    if let Err(attach_error) = attach_head(repo, name) {
+                        log::error!("rebase HEAD rollback failed: {attach_error}");
+                    }
+                }
+                rollback.rollback(repo);
+                let _ = meta.clear();
+                return Err(error);
+            }
+            rollback.discard();
             return Err(anyhow!("rebase conflict: resolve the unmerged files"));
         }
         let tree = outcome.tree.write()?.detach();
@@ -471,12 +538,12 @@ fn rebase_replay(root: &Path, repo: &gix::Repository, meta: &RebaseMeta) -> Resu
             .id()
             .detach();
     }
+    reset_with_tracked(root, &current.to_string(), ResetMode::Hard, &tracked)?;
     if let Some(name) = &meta.head_name {
         move_reference(repo, name, current)?;
         attach_head(repo, name)?;
     }
-    reset(root, &current.to_string(), ResetMode::Hard)?;
-    meta.clear();
+    meta.clear()?;
     Ok("rebased".to_string())
 }
 
@@ -530,22 +597,31 @@ pub fn rebase_abort(root: &Path) -> Result<String> {
     let Some(meta) = RebaseMeta::load(&repo)? else {
         return run(root, &["rebase", "--abort"]).map(|_| "rebase aborted".to_string());
     };
-    reset(root, &meta.orig_head.to_string(), ResetMode::Hard)?;
+    let tracked = tracked_paths(&repo, tree_of(&repo, meta.orig_head)?)?;
+    reset_with_tracked(
+        root,
+        &meta.orig_head.to_string(),
+        ResetMode::Hard,
+        &tracked,
+    )?;
     if let Some(name) = &meta.head_name {
         attach_head(&repo, name)?;
     }
-    meta.clear();
+    meta.clear()?;
     Ok("rebase aborted".to_string())
 }
 
 pub fn rebase_skip(root: &Path) -> Result<String> {
     let repo = discover(root)?;
-    let Some(meta) = RebaseMeta::load(&repo)? else {
+    let Some(mut meta) = RebaseMeta::load(&repo)? else {
         return run(root, &["rebase", "--skip"]).map(|_| "rebase skipped".to_string());
     };
+    let tracked = tracked_paths(&repo, tree_of(&repo, meta.orig_head)?)?;
     // Discard the stopped commit: restore the tree of the last replayed commit
     // so the conflict markers and stages are gone, then continue with the todo.
-    reset(root, &meta.current.to_string(), ResetMode::Hard)?;
+    reset_with_tracked(root, &meta.current.to_string(), ResetMode::Hard, &tracked)?;
+    meta.stopped = None;
+    meta.save()?;
     rebase_replay(root, &repo, &meta)
 }
 
@@ -653,7 +729,8 @@ fn write_conflict_state(
     base_map: &TreeMap,
     merged_tree: ObjectId,
     conflicts: &[gix::merge::tree::Conflict],
-) -> Result<()> {
+    tracked: &BTreeSet<String>,
+) -> Result<ConflictRollback> {
     let workdir = workdir(repo)?;
     let merged = tree_map(repo, merged_tree)?;
     // A conflicted rebase can stop before the worktree was moved to the last
@@ -661,9 +738,13 @@ fn write_conflict_state(
     // when deciding which paths to delete.
     let index = open_conflicted_index(repo)?;
     let mut old_paths: BTreeSet<String> = base_map.keys().cloned().collect();
+    let mut owned: BTreeSet<String> = tracked.clone();
     for entry in index.entries() {
-        old_paths.insert(entry.path(&index).to_string());
+        let path = entry.path(&index).to_string();
+        old_paths.insert(path.clone());
+        owned.insert(path);
     }
+    ensure_no_untracked_overwrite(&workdir, &merged, |path| owned.contains(path))?;
     for path in merged.keys().chain(old_paths.iter()) {
         safe_worktree_join(&workdir, path)?;
     }
@@ -702,14 +783,15 @@ fn write_conflict_state(
         Ok(())
     })();
     if let Err(error) = result {
-        if let Err(restore_error) = backup.restore() {
-            log::error!("conflict checkout rollback failed: {restore_error}");
+        ConflictRollback {
+            backup,
+            old_index,
         }
-        restore_index(repo, old_index);
+        .rollback(repo);
         return Err(error);
     }
-    backup.discard();
-    Ok(())
+    // The caller owns the rollback until the sequencer state is durable.
+    Ok(ConflictRollback { backup, old_index })
 }
 
 /// Commit whatever the user staged after resolving a cherry-pick/revert
@@ -881,9 +963,16 @@ fn replay_commit(root: &Path, hash: &str, kind: ReplayKind) -> Result<String> {
 
     if unresolved {
         let base_map = tree_map(&repo, head_tree)?;
-        write_conflict_state(&repo, &base_map, tree_id, &outcome.conflicts)?;
-        write_git_file(&repo, kind.marker(), &format!("{picked}\n"))?;
-        write_git_file(&repo, "MERGE_MSG", &message)?;
+        let tracked = tracked_paths(&repo, head_tree)?;
+        let rollback =
+            write_conflict_state(&repo, &base_map, tree_id, &outcome.conflicts, &tracked)?;
+        if let Err(error) = write_git_file(&repo, kind.marker(), &format!("{picked}\n"))
+            .and_then(|()| write_git_file(&repo, "MERGE_MSG", &message))
+        {
+            rollback.rollback(&repo);
+            return Err(error);
+        }
+        rollback.discard();
         return Err(anyhow!(
             "{} conflict: resolve the unmerged files",
             kind.op()
@@ -915,6 +1004,18 @@ pub enum ResetMode {
 }
 
 pub fn reset(root: &Path, target: &str, mode: ResetMode) -> Result<String> {
+    reset_with_tracked(root, target, mode, &BTreeSet::new())
+}
+
+/// Hard-reset guard with an explicit set of pre-operation tracked paths.
+/// Rebase moves HEAD before its final reset, so callers pass the original
+/// HEAD/index snapshot here.
+fn reset_with_tracked(
+    root: &Path,
+    target: &str,
+    mode: ResetMode,
+    extra_tracked: &BTreeSet<String>,
+) -> Result<String> {
     let target_name = if target.trim().is_empty() {
         "HEAD"
     } else {
@@ -973,7 +1074,9 @@ pub fn reset(root: &Path, target: &str, mode: ResetMode) -> Result<String> {
             // only present as an untracked file in a target tree.
             let head_map = head_tree_map(&repo)?;
             ensure_no_untracked_overwrite(&workdir, &target_map, |path| {
-                old_paths.contains(path) || head_map.contains_key(path)
+                old_paths.contains(path)
+                    || head_map.contains_key(path)
+                    || extra_tracked.contains(path)
             })?;
             for path in target_map.keys().chain(old_paths.iter()) {
                 safe_worktree_join(&workdir, path)?;
@@ -1155,16 +1258,22 @@ pub fn squash_commits(root: &Path, hashes: &[String], message: Option<&str>) -> 
         anyhow::bail!("squash selection must be the newest contiguous commits on this branch");
     }
 
+    let orig_head = run(root, &["rev-parse", "HEAD"])?;
     // The tree after a soft reset to `oldest^` is exactly the folded tree.
     reset(root, &base_target, ResetMode::Soft)?;
-    let subject = message.map(str::to_string).unwrap_or_else(|| {
-        run(root, &["log", "-1", "--format=%s", &oldest])
-            .unwrap_or_else(|_| format!("squash: {}", selected.len()))
-    });
+    let subject = message
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            run(root, &["log", "-1", "--format=%s", &oldest])
+                .unwrap_or_else(|_| format!("squash: {}", selected.len()))
+        });
     let output = builder(root, &["commit", "-m", subject.as_str()])
         .output()
         .map_err(|err| anyhow!("git spawn failed: {err}"))?;
     if !output.status.success() {
+        let _ = reset(root, &orig_head, ResetMode::Soft);
         return Err(anyhow!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout).trim(),

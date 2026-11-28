@@ -3,6 +3,50 @@
 use super::paint_wrapped_text;
 use super::prelude::*;
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+/// Stable fingerprint of the commit's changed files and the directories the
+/// user has collapsed. Order-independent without per-frame allocations/sorts.
+pub fn commit_file_cache_key(
+    commit_id: &str,
+    files: &[lazecode_git::FileStat],
+    collapsed: &HashSet<String>,
+) -> String {
+    let mut hasher = DefaultHasher::new();
+    commit_id.hash(&mut hasher);
+    let mut f_xor = 0u64;
+    let mut f_sum = 0u64;
+    for file in files {
+        let mut h = DefaultHasher::new();
+        file.path.hash(&mut h);
+        file.kind.letter().hash(&mut h);
+        file.additions.hash(&mut h);
+        file.deletions.hash(&mut h);
+        file.binary.hash(&mut h);
+        let v = h.finish();
+        f_xor ^= v;
+        f_sum = f_sum.wrapping_add(v);
+    }
+    files.len().hash(&mut hasher);
+    f_xor.hash(&mut hasher);
+    f_sum.hash(&mut hasher);
+
+    let mut c_xor = 0u64;
+    let mut c_sum = 0u64;
+    for key in collapsed {
+        let mut h = DefaultHasher::new();
+        key.hash(&mut h);
+        let v = h.finish();
+        c_xor ^= v;
+        c_sum = c_sum.wrapping_add(v);
+    }
+    collapsed.len().hash(&mut hasher);
+    c_xor.hash(&mut hasher);
+    c_sum.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
 /// 稳定版 commitDate：今天 → "Today HH:MM"，昨天 → "Yesterday HH:MM"，
 /// 其余 → "YYYY/M/D HH:MM"（月/日不补零，时分补零）。
 pub(crate) fn format_commit_datetime(seconds: i64) -> String {
@@ -302,7 +346,7 @@ pub(super) fn draw_commit_detail(
         ui.scope_id().with("card-hash-pill"),
         Sense::click(),
     );
-    let pill_color = Color32::from_rgb(0x58, 0xa6, 0xff); // Blue
+    let pill_color = p.blue;
     ui.painter().rect_filled(
         hash_pill_rect,
         egui::CornerRadius::same(4),
@@ -350,12 +394,23 @@ pub(super) fn draw_commit_detail(
         Pos2::new(rect.left(), header_rect.bottom()),
         Pos2::new(rect.right(), split_rect.top()),
     );
-    let tree = lazecode_git::build_commit_file_tree(&details.files);
-    let flat_files = lazecode_git::flatten_commit_file_tree(
-        &tree,
+    let cache_key = commit_file_cache_key(
+        &details.info.id,
+        &details.files,
         &model.projects[index].commit_file_dirs_collapsed,
-        0,
     );
+    let (tree, flat_files) = match rt.commit_file_cache.take() {
+        Some(cached) if cached.key == cache_key => (cached.tree, cached.flat),
+        _ => {
+            let tree = lazecode_git::build_commit_file_tree(&details.files);
+            let flat = lazecode_git::flatten_commit_file_tree(
+                &tree,
+                &model.projects[index].commit_file_dirs_collapsed,
+                0,
+            );
+            (tree, flat)
+        }
+    };
 
     crate::app_ui::region(ui, files_rect, "commit-files-tree", |ui| {
         egui::ScrollArea::vertical()
@@ -390,7 +445,7 @@ pub(super) fn draw_commit_detail(
                         Vec2::splat(13.0),
                     ),
                     Icon::Folder,
-                    Color32::from_rgb(0xdc, 0xd7, 0xaa),
+                    p.text3,
                 );
                 let root_name = model.projects[index].name.clone();
                 text_clipped(
@@ -458,7 +513,7 @@ pub(super) fn draw_commit_detail(
                                     Vec2::splat(12.0),
                                 ),
                                 Icon::Folder,
-                                Color32::from_rgb(0xdc, 0xd7, 0xaa),
+                                p.text3,
                             );
                             ui.painter().text(
                                 Pos2::new(row.left() + indent + 24.0, row.center().y),
@@ -504,13 +559,9 @@ pub(super) fn draw_commit_detail(
                                 crate::sidebar::file_tone(&item.name, theme),
                             );
                             let name_color = match file.kind {
-                                lazecode_git::ChangeKind::Added => {
-                                    Color32::from_rgb(0x73, 0xc9, 0x91)
-                                }
-                                lazecode_git::ChangeKind::Deleted => {
-                                    Color32::from_rgb(0xe0, 0x6c, 0x75)
-                                }
-                                _ => Color32::from_rgb(0x58, 0xa6, 0xff),
+                                lazecode_git::ChangeKind::Added => p.green,
+                                lazecode_git::ChangeKind::Deleted => p.rose,
+                                _ => p.blue,
                             };
                             text_clipped(
                                 ui.painter(),
@@ -533,13 +584,13 @@ pub(super) fn draw_commit_detail(
                                 let gal = ui.painter().layout_no_wrap(
                                     del_str,
                                     FontId::monospace(10.5),
-                                    Color32::from_rgb(0xe0, 0x6c, 0x75),
+                                    p.rose,
                                 );
                                 let del_w = gal.size().x;
                                 ui.painter().galley(
                                     Pos2::new(sx - del_w, row.center().y - gal.size().y * 0.5),
                                     gal,
-                                    Color32::from_rgb(0xe0, 0x6c, 0x75),
+                                    p.rose,
                                 );
                                 sx -= del_w + 4.0;
                             }
@@ -548,7 +599,7 @@ pub(super) fn draw_commit_detail(
                                 let gal = ui.painter().layout_no_wrap(
                                     add_str,
                                     FontId::monospace(10.5),
-                                    Color32::from_rgb(0x73, 0xc9, 0x91),
+                                    p.green,
                                 );
                                 ui.painter().galley(
                                     Pos2::new(
@@ -556,7 +607,7 @@ pub(super) fn draw_commit_detail(
                                         row.center().y - gal.size().y * 0.5,
                                     ),
                                     gal,
-                                    Color32::from_rgb(0x73, 0xc9, 0x91),
+                                    p.green,
                                 );
                             }
                             if response.double_clicked() {
@@ -594,6 +645,11 @@ pub(super) fn draw_commit_detail(
                     }
                 }
             });
+    });
+    rt.commit_file_cache = Some(crate::runtime::CommitFileCache {
+        key: cache_key,
+        tree,
+        flat: flat_files,
     });
 }
 

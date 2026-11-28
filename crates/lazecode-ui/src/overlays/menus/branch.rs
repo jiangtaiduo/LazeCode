@@ -1118,8 +1118,8 @@ pub(super) fn draw_branch_menu(
                     close = true;
                 }
                 11 => {
-                    model.queue(Command::CheckoutBranch(bname.clone()));
-                    model.queue(Command::Rebase {
+                    model.queue(Command::CheckoutAndRebase {
+                        branch: bname.clone(),
                         onto: current_branch.clone(),
                     });
                     close = true;

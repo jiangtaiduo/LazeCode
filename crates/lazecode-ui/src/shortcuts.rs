@@ -63,6 +63,7 @@ pub fn handle(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
     let mut redo = false;
     let mut format_json = false;
     let mut minify_json = false;
+    let text_edit_focused = ctx.text_edit_focused();
     ctx.input_mut(|input| {
         // 命令面板在模态（设置/对话框/菜单）打开时仍可用，与原行为一致。
         if consumed(input, model, Action::OpenPalette) {
@@ -103,16 +104,28 @@ pub fn handle(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
         if !blocked && consumed(input, model, Action::Save) {
             save = true;
         }
-        if !blocked && consumed(input, model, Action::Redo) {
+        if !blocked
+            && rt.editor_focus.is_some()
+            && !text_edit_focused
+            && consumed(input, model, Action::Redo)
+        {
             redo = true;
-        } else if !blocked && consumed(input, model, Action::Undo) {
+        } else if !blocked
+            && rt.editor_focus.is_some()
+            && !text_edit_focused
+            && consumed(input, model, Action::Undo)
+        {
             undo = true;
         }
         if !blocked && consumed(input, model, Action::OpenCommit) {
             open_commit = true;
         }
         if consumed(input, model, Action::CloseTab) {
-            if blocked {
+            if blocked
+                || rt.find.open
+                || rt.tree_submenu.is_some()
+                || rt.branch_submenu.is_some()
+            {
                 close_overlay = true;
             } else {
                 close_tab = true;

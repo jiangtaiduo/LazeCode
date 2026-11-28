@@ -12,25 +12,17 @@ pub(super) fn search_all(
     if query.is_empty() {
         return Vec::new();
     }
-    let (mut matches, hot_base) = search_hot(term, query, cancel);
+    let (mut matches, hot_base, pattern, snapshot) = search_hot(term, spool, query, cancel);
     if cancel.load(Ordering::Relaxed) {
         return matches;
     }
-    // Only the index and a cloned fd are copied under the lock. Disk reads,
-    // decoding and regex matching run on this worker without blocking the
-    // reader that appends rows and polls compaction.
-    let snapshot = {
-        let spool = spool.lock();
-        spool
-            .store
-            .as_ref()
-            .and_then(|store| store.search_snapshot().ok())
-    };
     if let Some(snapshot) = snapshot {
         let remaining = 2_000usize.saturating_sub(matches.len());
         if remaining > 0 {
+            // An invalid query was escaped for the hot scan; the cold store
+            // must use the same literal pattern so smart-case stays intact.
             snapshot.search(
-                query,
+                &pattern,
                 remaining,
                 |id, col, len| {
                     let line = id as i64 - hot_base;
@@ -48,24 +40,70 @@ pub(super) fn search_all(
     matches
 }
 
-/// Hot-grid scan; also returns the id of the first screen row so cold hits
-/// can be placed in the same absolute space.
+/// Escape a literal for rio's regex-automata matcher. The terminal crate has
+/// no direct `regex` dependency; this is the same fixed meta-character set
+/// used by `regex::escape`.
+fn escape_literal_pattern(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']'
+                | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Hot-grid scan; also returns the id of the first screen row, the cold search
+/// pattern, and a cold search snapshot taken under the same `term -> spool`
+/// lock span (skipped while in alt-screen so main history never leaks).
 pub(super) fn search_hot(
     term: &FairMutex<Crosswords<Proxy>>,
+    spool: &Mutex<SpoolState>,
     query: &str,
     cancel: &AtomicBool,
-) -> (Vec<TerminalMatch>, i64) {
+) -> (
+    Vec<TerminalMatch>,
+    i64,
+    String,
+    Option<crate::cold::ColdSearchSnapshot>,
+) {
     let term = term.lock();
+    let in_alt = term.mode().contains(RioMode::ALT_SCREEN);
     let hot_base = term.grid.lines_evicted() as i64 + term.history_size() as i64;
     let cols = term.grid.columns();
     let rows = term.grid.screen_lines();
     let history = term.history_size() as i32;
-    let mut regex = match RegexSearch::new(query) {
-        Ok(regex) => regex,
-        // Invalid regex: fall back to plain literal scan.
+    let take_cold = |spool: &Mutex<SpoolState>| -> Option<crate::cold::ColdSearchSnapshot> {
+        if in_alt {
+            return None;
+        }
+        let spool = spool.lock();
+        spool
+            .store
+            .as_ref()
+            .and_then(|store| store.search_snapshot().ok())
+    };
+    let (mut regex, pattern) = match RegexSearch::new(query) {
+        Ok(regex) => (regex, query.to_string()),
         Err(_) => {
-            let needle = query.to_lowercase();
-            return (search_literal_locked(&term, &needle, cancel), hot_base);
+            // Escaping the literal keeps rio's smart-case: lowercase queries
+            // fold case, uppercase ones stay case-sensitive. Lowercasing the
+            // needle here used to invert that rule for mixed-case input.
+            let literal = escape_literal_pattern(query);
+            match RegexSearch::new(&literal) {
+                Ok(regex) => (regex, literal),
+                Err(_) => {
+                    let needle = query.to_lowercase();
+                    let matches = search_literal_locked(&term, &needle, cancel);
+                    let snapshot = take_cold(spool);
+                    return (matches, hot_base, query.to_string(), snapshot);
+                }
+            }
         }
     };
     let start = Pos {
@@ -90,7 +128,11 @@ pub(super) fn search_hot(
             break;
         }
         let start_col = hit.start().col.0;
-        let len = hit.end().col.0.saturating_sub(start_col) + 1;
+        let len = if hit.end().row.0 == line {
+            hit.end().col.0.saturating_sub(start_col) + 1
+        } else {
+            cols.saturating_sub(start_col).max(1)
+        };
         matches.push(TerminalMatch {
             line,
             col: start_col.min(cols.saturating_sub(1)),
@@ -120,7 +162,12 @@ pub(super) fn search_hot(
             break;
         }
     }
-    (matches, hot_base)
+    let snapshot = if matches.len() < 2_000 && !cancel.load(Ordering::Relaxed) {
+        take_cold(spool)
+    } else {
+        None
+    };
+    (matches, hot_base, pattern, snapshot)
 }
 
 /// Literal scan used when the query is not a valid regex.

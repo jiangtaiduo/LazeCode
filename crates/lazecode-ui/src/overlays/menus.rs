@@ -19,6 +19,8 @@ use project::*;
 use stash::*;
 use tabs::*;
 
+pub use stash::shelf_rename_enabled;
+
 pub(super) fn draw_menu(
     ui: &mut Ui,
     model: &mut AppModel,

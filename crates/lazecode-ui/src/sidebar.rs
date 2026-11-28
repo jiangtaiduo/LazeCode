@@ -17,6 +17,8 @@ use shelf::*;
 use stash::*;
 use tree::*;
 
+pub use changes::{conflict_resolve_command, start_fresh_selection};
+
 const HEAD_H: f32 = 36.0;
 const FOOT_H: f32 = 25.0;
 const ROW_H: f32 = 25.0;

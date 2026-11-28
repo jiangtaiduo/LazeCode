@@ -442,8 +442,6 @@ pub fn branches(root: &Path) -> Result<Vec<BranchInfo>> {
         .head()
         .ok()
         .and_then(|head| head.referent_name().map(|name| name.shorten().to_string()));
-    // one pass over tags to spot branch-decorated commits quickly.
-    let tag_owners = tag_map(&repo)?;
     let mut branches = Vec::new();
     for reference in repo.references()?.all()? {
         let Ok(reference) = reference else { continue };
@@ -507,7 +505,6 @@ pub fn branches(root: &Path) -> Result<Vec<BranchInfo>> {
                 }
             }
         }
-        let _ = tag_owners;
         branches.push(BranchInfo {
             current: !remote && head_branch.as_deref() == Some(short.as_str()),
             full_name: name,
@@ -532,26 +529,6 @@ pub fn branches(root: &Path) -> Result<Vec<BranchInfo>> {
 fn count_ahead(repo: &gix::Repository, from: gix::hash::ObjectId, base: ObjectId) -> Result<usize> {
     let walk = repo.rev_walk([from]).with_hidden([base]).all()?;
     Ok(walk.filter_map(|info| info.ok()).count())
-}
-
-/// tags pointing into each commit id, for branch-row badges.
-fn tag_map(repo: &gix::Repository) -> Result<std::collections::BTreeMap<ObjectId, Vec<String>>> {
-    let mut map = std::collections::BTreeMap::new();
-    for reference in repo.references()?.all()? {
-        let Ok(mut reference) = reference else {
-            continue;
-        };
-        let name = reference.name().to_string();
-        let Some(tag_name) = name.strip_prefix("refs/tags/") else {
-            continue;
-        };
-        if let Ok(id) = reference.peel_to_id() {
-            map.entry(id.detach())
-                .or_insert_with(Vec::new)
-                .push(tag_name.to_string());
-        }
-    }
-    Ok(map)
 }
 
 pub fn tags(root: &Path) -> Result<Vec<String>> {

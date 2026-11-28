@@ -338,7 +338,7 @@ pub(super) fn draw_dialog(
     // removed from the match below so the two never both fire.
     if matches!(&dialog, DialogState::NewWorktree { .. }) {
         let (arm_close, arm_confirm) =
-            worktree::draw_new_worktree(ui, model, theme, rect, &mut dialog);
+            worktree::draw_new_worktree(ui, model, rt, theme, rect, &mut dialog);
         close |= arm_close;
         confirm |= arm_confirm;
     }
@@ -391,7 +391,8 @@ pub(super) fn draw_dialog(
         confirm |= arm_confirm;
     }
     if matches!(&dialog, DialogState::Unshelve { .. }) {
-        let (arm_close, arm_confirm) = stash::draw_unshelve(ui, model, theme, rect, &mut dialog);
+        let (arm_close, arm_confirm) =
+            stash::draw_unshelve(ui, model, rt, theme, rect, &mut dialog);
         close |= arm_close;
         confirm |= arm_confirm;
     }

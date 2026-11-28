@@ -493,9 +493,14 @@ pub fn draw_page(
         return;
     };
 
-    // ---- 键盘：⌘A 全选 / Esc 清空 / ↑↓ 移动单选（文本框聚焦时让位）----
-    let text_focused = ui.memory(|memory| memory.focused().is_some());
-    let now = ui.input(|input| input.time) as i64;
+    // ---- 键盘：⌘A 全选 / Esc 清空 / ↑↓ 移动单选（文本框、终端或浮层聚焦时让位）----
+    let text_focused = ui.memory(|memory| memory.focused().is_some())
+        || rt.blocks_input(model)
+        || rt.terminal_focus.is_some();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
     if !text_focused {
         let (cmd, cmd_a, esc, up, down) = ui.input(|input| {
             (
@@ -626,13 +631,14 @@ pub fn draw_page(
 /// 20px 图标按钮（cb-icon-btn：hover bg-hover，active accent-soft+蓝）。
 fn cb_icon_btn(
     ui: &mut Ui,
+    theme: &Theme,
     rect: Rect,
     key: (&'static str, u8),
     icon: Icon,
     active: bool,
     enabled: bool,
 ) -> bool {
-    let p = crate::theme::Palette::dark();
+    let p = theme.palette;
     let response = ui.interact(rect, ui.scope_id().with(key), Sense::click());
     if enabled && response.hovered() {
         ui.painter()
@@ -655,12 +661,13 @@ fn cb_icon_btn(
 /// h22 过滤文字按钮（cb-filter-btn）。
 fn cb_filter_btn(
     ui: &mut Ui,
+    theme: &Theme,
     rect: Rect,
     key: (&'static str, u8),
     label: &str,
     active: bool,
 ) -> bool {
-    let p = crate::theme::Palette::dark();
+    let p = theme.palette;
     let response = ui.interact(rect, ui.scope_id().with(key), Sense::click());
     if response.hovered() {
         ui.painter()

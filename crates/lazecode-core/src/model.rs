@@ -20,6 +20,9 @@ mod app;
 mod project;
 mod tabs;
 mod terminals;
+
+pub use tabs::{is_revision_snapshot_path, revision_snapshot_dir};
+
 /// Hard cap per worktree. Agent consoles get a separate global cap, but a
 /// worktree still needs room for its initial shell plus ten agents.
 const MAX_TERMINALS_PER_WORKTREE: usize = 12;
@@ -605,9 +608,14 @@ pub fn selected_commit_range(
     if selected.len() < 2 {
         return None;
     }
+    let index_by_id: HashMap<&str, usize> = log
+        .iter()
+        .enumerate()
+        .map(|(index, commit)| (commit.id.as_str(), index))
+        .collect();
     let mut positions: Vec<usize> = selected
         .iter()
-        .filter_map(|id| log.iter().position(|commit| &commit.id == id))
+        .filter_map(|id| index_by_id.get(id.as_str()).copied())
         .collect();
     positions.sort_unstable();
     positions.dedup();
@@ -696,6 +704,13 @@ pub struct Tab {
     pub kind: TabKind,
 }
 
+fn short_prefix(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => &text[..idx],
+        None => text,
+    }
+}
+
 impl Tab {
     pub fn title(&self) -> String {
         match &self.kind {
@@ -713,15 +728,15 @@ impl Tab {
                 DiffSource::Worktree { .. } => "Working Tree Diff".to_string(),
                 DiffSource::Index { .. } => "Index Diff".to_string(),
                 DiffSource::Commit { commit, .. } => {
-                    format!("Diff ({})", &commit[..commit.len().min(7)])
+                    format!("Diff ({})", short_prefix(commit, 7))
                 }
                 DiffSource::CompareWithLocal { commit, .. } => {
-                    format!("Diff (Local ↔ {})", &commit[..commit.len().min(7)])
+                    format!("Diff (Local ↔ {})", short_prefix(commit, 7))
                 }
                 DiffSource::CompareCommits { from, to, .. } => format!(
                     "Diff ({} ↔ {})",
-                    &from[..from.len().min(7)],
-                    &to[..to.len().min(7)]
+                    short_prefix(from, 7),
+                    short_prefix(to, 7)
                 ),
                 DiffSource::Stash { stash, .. } => {
                     format!("Diff ({stash})")
@@ -1001,12 +1016,14 @@ fn log_ancestor_set(root: &Path) -> Option<std::collections::HashSet<String>> {
     lazecode_git::head_ancestors(root)
 }
 
-/// All directory prefixes of the given branch names.
+/// All directory prefixes of the given branch names, plus the section keys.
+/// Directory keys live in their own namespace so a directory called `Local`
+/// cannot inherit the section's expanded state.
 fn expanded_ref_dirs(branches: &[lazecode_git::BranchInfo]) -> std::collections::HashSet<String> {
     let mut set = std::collections::HashSet::new();
-    set.insert("Local".to_string());
-    set.insert("Remote".to_string());
-    set.insert("Tags".to_string());
+    for section in ["Local", "Remote", "Tags"] {
+        set.insert(crate::gitref::ref_section_key(section));
+    }
     for branch in branches {
         let mut path = String::new();
         for part in branch.name.split('/').filter(|part| !part.is_empty()) {
@@ -1015,7 +1032,7 @@ fn expanded_ref_dirs(branches: &[lazecode_git::BranchInfo]) -> std::collections:
             } else {
                 format!("{path}/{part}")
             };
-            set.insert(path.clone());
+            set.insert(crate::gitref::ref_dir_key(&path));
         }
     }
     set

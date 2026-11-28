@@ -79,3 +79,77 @@ fn empty_parents_release_lane() {
     assert_eq!(rows[0].lane_count, 1);
     assert!(lanes_after(&rows).into_iter().all(|lane| lane.is_none()));
 }
+
+#[test]
+fn dag_layout_and_tree_builders_keep_shape_on_large_inputs() {
+    use lazecode_git::model::{BranchInfo, ChangeKind, FileStat};
+    use lazecode_git::{
+        all_commit_file_dir_paths, build_branch_tree, build_commit_file_tree, compute_dag,
+        flatten_branch_tree, flatten_commit_file_tree,
+    };
+    use std::collections::HashSet;
+
+    let rows = vec![
+        commit("m", &["a", "b"]),
+        commit("b", &["root"]),
+        commit("a", &["root"]),
+        commit("root", &[]),
+    ];
+    let dag = compute_dag(&rows);
+    assert_eq!(dag.max_lane, 1);
+    assert_eq!(dag.rows["m"].outs, vec![(0, 0), (0, 1)]);
+    assert_eq!(dag.rows["b"].node, 1);
+    assert_eq!(dag.rows["root"].ins, vec![1]);
+
+    let mut chain = Vec::new();
+    for i in (0..150).rev() {
+        if i == 0 {
+            chain.push(commit("c0", &[]));
+        } else {
+            let parent = format!("c{}", i - 1);
+            chain.push(commit(&format!("c{i}"), &[&parent]));
+        }
+    }
+    let layout = compute_dag(&chain);
+    assert_eq!(layout.rows.len(), chain.len());
+    assert_eq!(layout.max_lane, 0);
+    assert!(chain.iter().all(|c| layout.rows[&c.id].outs.len() <= 1));
+
+    let branches: Vec<BranchInfo> = (0..200)
+        .map(|i| BranchInfo {
+            name: format!("team/{}/feature/{i}", i % 10),
+            full_name: format!("refs/heads/team/{}/feature/{i}", i % 10),
+            remote: false,
+            current: false,
+            target: "abc".into(),
+            tracking: None,
+            ahead: 0,
+            behind: 0,
+        })
+        .collect();
+    let tree = build_branch_tree(&branches);
+    let flat = flatten_branch_tree(&tree, &HashSet::new(), 0);
+    assert_eq!(flat.iter().filter(|row| !row.is_dir).count(), 200);
+    let collapsed: HashSet<String> = flat
+        .iter()
+        .filter(|row| row.is_dir)
+        .map(|row| row.path.clone())
+        .collect();
+    let folded = flatten_branch_tree(&tree, &collapsed, 0);
+    assert!(folded.iter().all(|row| row.is_dir));
+
+    let files: Vec<FileStat> = (0..200)
+        .map(|i| FileStat {
+            path: format!("src/{}/mod/{i}.rs", i % 10),
+            kind: ChangeKind::Modified,
+            additions: 1,
+            deletions: 0,
+            binary: false,
+        })
+        .collect();
+    let file_tree = build_commit_file_tree(&files);
+    assert_eq!(file_tree.total_files, 200);
+    assert!(all_commit_file_dir_paths(&file_tree).contains(&"src".to_string()));
+    let rows = flatten_commit_file_tree(&file_tree, &HashSet::new(), 0);
+    assert_eq!(rows.iter().filter(|row| !row.is_dir).count(), 200);
+}

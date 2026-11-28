@@ -8,12 +8,13 @@ use crate::runtime::DialogState;
 use crate::theme::Theme;
 use crate::widgets::{checkbox, secondary_button};
 
-use super::super::used_worktree_branches;
+use super::super::used_worktree_branches_with;
 
 /// Draw the body of `DialogState::NewWorktree`. Returns `(close, confirm)`.
 pub(super) fn draw_new_worktree(
     ui: &mut Ui,
     model: &mut AppModel,
+    rt: &mut crate::runtime::UiRuntime,
     theme: &Theme,
     rect: Rect,
     dialog: &mut DialogState,
@@ -36,10 +37,12 @@ pub(super) fn draw_new_worktree(
     let width = rect.width() - 44.0;
     let mut y = rect.top() + 82.0;
 
-    let used_branches = model
-        .active_project()
-        .map(used_worktree_branches)
-        .unwrap_or_default();
+    let used_branches = if let Some(project) = model.active_project() {
+        let worktrees = rt.worktrees_cached(&project.root);
+        used_worktree_branches_with(project, &worktrees)
+    } else {
+        std::collections::HashMap::new()
+    };
 
     // 1. 名称 (Name)
     ui.painter().text(

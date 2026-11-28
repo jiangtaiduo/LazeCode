@@ -1,12 +1,32 @@
 //! In-terminal search bar.
 
 use super::prelude::*;
+use lazecode_terminal::TerminalMatch;
+
+/// Search hits address absolute lines of the main grid. In the alternate
+/// screen the drawn grid is a separate epoch and cold hits still carry line
+/// numbers from the alt grid's zero base, so neither can be highlighted or
+/// scrolled to without jumping to an unrelated row. Main-screen hits are
+/// accepted only when the line is actually addressable in this snapshot.
+pub fn presentable_search_hit(
+    hit: Option<TerminalMatch>,
+    snapshot: &Snapshot,
+) -> Option<TerminalMatch> {
+    let hit = hit?;
+    if snapshot.modes.alt_screen {
+        return None;
+    }
+    let oldest = -i32::try_from(snapshot.history_size).unwrap_or(i32::MAX);
+    let newest = i32::try_from(snapshot.rows).unwrap_or(i32::MAX).saturating_sub(1);
+    (hit.line >= oldest && hit.line <= newest).then_some(hit)
+}
 
 pub(super) fn draw_search(
     ui: &mut Ui,
     theme: &Theme,
     rect: Rect,
     session: &Session,
+    snapshot: &Snapshot,
     state: &mut TermSearchState,
 ) {
     let p = theme.palette;
@@ -52,8 +72,10 @@ pub(super) fn draw_search(
         state.query_changed();
     }
     if state.pump_search(session, ui.ctx()) {
-        if let Some(hit) = state.matches.first() {
-            session.scroll_to_line(hit.line);
+        if let Some(hit) = state.matches.first().copied() {
+            if presentable_search_hit(Some(hit), snapshot).is_some() {
+                session.scroll_to_line(hit.line);
+            }
         }
     }
     if ui.input(|input| input.key_pressed(Key::Escape)) {
@@ -62,7 +84,10 @@ pub(super) fn draw_search(
     }
     if ui.input(|input| input.key_pressed(Key::Enter)) && !state.matches.is_empty() {
         state.index = (state.index + 1) % state.matches.len();
-        session.scroll_to_line(state.matches[state.index].line);
+        if let Some(hit) = presentable_search_hit(state.matches.get(state.index).copied(), snapshot)
+        {
+            session.scroll_to_line(hit.line);
+        }
     }
     // ↑ ↓ 匹配导航（稳定版 find 按钮）。
     let nav = |ui: &mut Ui, rect: Rect, id: &'static str, icon: Icon| -> bool {
@@ -92,7 +117,10 @@ pub(super) fn draw_search(
     if jump != 0 {
         let total = state.matches.len() as i64;
         state.index = ((state.index as i64 + jump).rem_euclid(total)) as usize;
-        session.scroll_to_line(state.matches[state.index].line);
+        if let Some(hit) = presentable_search_hit(state.matches.get(state.index).copied(), snapshot)
+        {
+            session.scroll_to_line(hit.line);
+        }
     }
     ui.painter().text(
         Pos2::new(panel.right() - 90.0, panel.center().y),

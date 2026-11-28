@@ -46,6 +46,101 @@ pub fn compile_regex(query: &str, case_sensitive: bool) -> Result<regex::Regex, 
         .map_err(|err| FsError::Pattern(err.to_string()))
 }
 
+fn search_matcher(query: &str, options: &SearchOptions) -> Result<regex::Regex, FsError> {
+    let escaped = regex::escape(query);
+    let pattern = if options.regex {
+        query.to_string()
+    } else {
+        escaped
+    };
+    let pattern = if options.whole_word && !options.regex {
+        format!(r"\b{pattern}\b")
+    } else {
+        pattern
+    };
+    regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!options.case_sensitive)
+        .size_limit(4 * 1024 * 1024)
+        .build()
+        .map_err(|err| FsError::Pattern(err.to_string()))
+}
+
+fn include_matcher(options: &SearchOptions) -> Result<Option<globset::GlobMatcher>, FsError> {
+    match &options.include {
+        Some(glob) if !glob.trim().is_empty() => {
+            let glob = glob.trim();
+            Ok(Some(
+                globset::Glob::new(glob)
+                    .map_err(|err| FsError::Pattern(err.to_string()))?
+                    .compile_matcher(),
+            ))
+        }
+        _ => Ok(None),
+    }
+}
+
+struct CandidateFile {
+    path: PathBuf,
+    relative: PathBuf,
+    text: String,
+}
+
+/// Candidate files in walk order. Both search and replace use this walk so a
+/// display limit in the search panel can never truncate a replace operation.
+fn candidate_files<'a>(
+    root: &'a Path,
+    options: &'a SearchOptions,
+    cancel: Option<&'a AtomicBool>,
+) -> Result<impl Iterator<Item = CandidateFile> + 'a, FsError> {
+    let include = include_matcher(options)?;
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .follow_links(false)
+        .max_depth(Some(64))
+        .filter_entry(|entry| !crate::is_default_ignored(entry.file_name()))
+        .build();
+    Ok(walker
+        .take_while(move |_| !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)))
+        .filter_map(move |entry| {
+            let Ok(entry) = entry else { return None };
+            if !entry.file_type().is_some_and(|ty| ty.is_file()) {
+                return None;
+            }
+            let name = entry.file_name().to_str()?;
+            if include
+                .as_ref()
+                .is_some_and(|matcher| !matcher.is_match(name))
+            {
+                return None;
+            }
+            let Ok(metadata) = entry.metadata() else { return None };
+            if metadata.len() > options.max_file_bytes {
+                return None;
+            }
+            let Ok(bytes) = std::fs::read(entry.path()) else {
+                return None;
+            };
+            if bytes.iter().take(8192).any(|b| *b == 0) {
+                return None;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return None;
+            };
+            Some(CandidateFile {
+                path: entry.path().to_path_buf(),
+                relative: entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap_or(entry.path())
+                    .to_path_buf(),
+                text: text.to_string(),
+            })
+        }))
+}
+
 /// Search file contents under `root`. The walk respects `.gitignore`.
 ///
 /// Cancellation is cooperative: pass `Some(&flag)` and set it to true to stop.
@@ -58,90 +153,22 @@ pub fn search_in_files(
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let escaped = regex::escape(query);
-    let pattern = if options.regex {
-        query.to_string()
-    } else {
-        escaped
-    };
-    let pattern = if options.whole_word && !options.regex {
-        format!(r"\b{pattern}\b")
-    } else {
-        pattern
-    };
-    let matcher = regex::RegexBuilder::new(&pattern)
-        .case_insensitive(!options.case_sensitive)
-        .size_limit(4 * 1024 * 1024)
-        .build()
-        .map_err(|err| FsError::Pattern(err.to_string()))?;
-
-    let include = match &options.include {
-        Some(glob) if !glob.trim().is_empty() => {
-            let glob = glob.trim();
-            Some(
-                globset::Glob::new(glob)
-                    .map_err(|err| FsError::Pattern(err.to_string()))?
-                    .compile_matcher(),
-            )
-        }
-        _ => None,
-    };
-
-    let walker = ignore::WalkBuilder::new(root)
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .follow_links(false)
-        .max_depth(Some(64))
-        .filter_entry(|entry| !crate::is_default_ignored(entry.file_name()))
-        .build();
+    let matcher = search_matcher(query, options)?;
 
     let mut hits = Vec::new();
-    'files: for entry in walker {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            break;
-        }
-        let Ok(entry) = entry else { continue };
-        if !entry.file_type().is_some_and(|ty| ty.is_file()) {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        if let Some(include) = &include {
-            if !include.is_match(name) {
-                continue;
+    'files: for candidate in candidate_files(root, options, cancel)? {
+        for (line_idx, line) in candidate.text.split_inclusive('\n').enumerate() {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                break 'files;
             }
-        }
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            Err(_) => continue,
-        };
-        if metadata.len() > options.max_file_bytes {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(entry.path()) else {
-            continue;
-        };
-        if bytes.iter().take(8192).any(|b| *b == 0) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        for (line_idx, line) in text.split_inclusive('\n').enumerate() {
-            for found in matcher.find_iter(line) {
+            let line_text = line.trim_end_matches(['\r', '\n']);
+            for found in matcher.find_iter(line_text) {
                 hits.push(SearchHit {
-                    path: entry
-                        .path()
-                        .strip_prefix(root)
-                        .unwrap_or(entry.path())
-                        .to_path_buf(),
+                    path: candidate.relative.clone(),
                     line: line_idx + 1,
                     start: found.start(),
                     end: found.end(),
-                    line_text: line.trim_end_matches(['\r', '\n']).to_string(),
+                    line_text: line_text.to_string(),
                 });
                 if hits.len() >= options.max_results {
                     break 'files;
@@ -163,42 +190,27 @@ pub fn replace_in_files(
     if query.is_empty() {
         return Ok(0);
     }
-    let hits = search_in_files(root, query, options, cancel)?;
-    if hits.is_empty() {
-        return Ok(0);
-    }
-    let mut files: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    for hit in hits {
-        files.insert(root.join(hit.path));
-    }
-    let escaped = regex::escape(query);
-    let pattern = if options.regex {
-        query.to_string()
-    } else {
-        escaped
-    };
-    let pattern = if options.whole_word && !options.regex {
-        format!(r"\b{pattern}\b")
-    } else {
-        pattern
-    };
-    let matcher = regex::RegexBuilder::new(&pattern)
-        .case_insensitive(!options.case_sensitive)
-        .size_limit(4 * 1024 * 1024)
-        .build()
-        .map_err(|err| FsError::Pattern(err.to_string()))?;
+    let matcher = search_matcher(query, options)?;
 
     let mut total_count = 0;
-    for file_path in files {
-        if let Ok(content) = std::fs::read_to_string(&file_path) {
-            let count = matcher.find_iter(&content).count();
-            if count > 0 {
-                let replaced = matcher.replace_all(&content, replacement);
-                if std::fs::write(&file_path, replaced.as_bytes()).is_ok() {
-                    total_count += count;
-                }
-            }
+    for candidate in candidate_files(root, options, cancel)? {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
         }
+        let count = matcher.find_iter(&candidate.text).count();
+        if count == 0 {
+            continue;
+        }
+        // A literal query's replacement is text, not a regex expansion:
+        // `$HOME` and `$1` must survive verbatim. Real regex queries keep
+        // capture expansion.
+        let replaced = if options.regex {
+            matcher.replace_all(&candidate.text, replacement)
+        } else {
+            matcher.replace_all(&candidate.text, regex::NoExpand(replacement))
+        };
+        crate::file::write_atomic(&candidate.path, replaced.as_bytes())?;
+        total_count += count;
     }
     Ok(total_count)
 }
@@ -234,5 +246,59 @@ mod tests {
         let hits = search_in_files(dir.path(), "main", &options, None).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].start, 0);
+    }
+
+    #[test]
+    fn replace_reaches_files_past_the_display_result_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), "needle one needle two\nneedle three\n").unwrap();
+        }
+        let options = SearchOptions {
+            max_results: 1,
+            ..Default::default()
+        };
+        assert_eq!(search_in_files(dir.path(), "needle", &options, None).unwrap().len(), 1);
+        assert_eq!(
+            replace_in_files(dir.path(), "needle", "found", &options, None).unwrap(),
+            9
+        );
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            let content = std::fs::read_to_string(dir.path().join(name)).unwrap();
+            assert!(!content.contains("needle"), "{name}: {content:?}");
+            assert_eq!(content.matches("found").count(), 3, "{name}: {content:?}");
+        }
+    }
+
+    #[test]
+    fn literal_replacement_keeps_dollar_signs_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "use $HOME now\n").unwrap();
+        let options = SearchOptions::default();
+        assert_eq!(
+            replace_in_files(dir.path(), "$HOME", "$HOME-$1-${name}", &options, None).unwrap(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "use $HOME-$1-${name} now\n"
+        );
+    }
+
+    #[test]
+    fn regex_replacement_still_expands_captures() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "alpha-42\n").unwrap();
+        let options = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            replace_in_files(dir.path(), r"(alpha)-(\d+)", "$2/$1", &options, None).unwrap(),
+            1
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "42/alpha\n");
     }
 }

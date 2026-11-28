@@ -591,7 +591,8 @@ pub(super) fn draw_commit_menu(
             }
             15 => {
                 if let Some(project) = model.projects.get(index) {
-                    if let Ok(patch) = lazecode_git::commit_patch(&project.root, &commit.id) {
+                    if let Ok(patch) = lazecode_git::commit_patch(project.active_root(), &commit.id)
+                    {
                         ui.ctx().copy_text(patch);
                         model.toast(
                             crate::tr!(model, "Patch copied to clipboard", "已复制补丁到剪贴板")

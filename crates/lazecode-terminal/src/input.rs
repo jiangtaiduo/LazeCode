@@ -211,12 +211,23 @@ fn kitty_csi_final(key: TerminalKey) -> Option<char> {
 
 fn kitty_sequence(stroke: KeyStroke, flags: KittyKeyboard) -> Option<String> {
     let code = kitty_key_code(stroke.key)?;
-    let modifiers = modifier_code(stroke);
+    let effective = if stroke.key == TerminalKey::BackTab {
+        KeyStroke {
+            shift: true,
+            ..stroke
+        }
+    } else {
+        stroke
+    };
+    let modifiers = modifier_code(effective);
     let event = flags
         .contains(KittyKeyboard::REPORT_EVENT_TYPES)
         .then_some(kitty_event_code(stroke.event));
     if let Some(final_byte) = kitty_csi_final(stroke.key) {
-        let mut out = String::from("[");
+        if modifiers == 1 && event.is_none() && matches!(final_byte, 'P' | 'Q' | 'R' | 'S') {
+            return Some(format!("\x1bO{final_byte}"));
+        }
+        let mut out = String::from("\x1b[");
         if modifiers != 1 || event.is_some() {
             out.push_str("1;");
             out.push_str(&modifiers.to_string());
@@ -273,7 +284,7 @@ fn modify_other_keys_code(key: TerminalKey) -> Option<u32> {
 
 /// xterm `modifyOtherKeys` encoding: `CSI 27 ; modifier ; key ~`.
 fn modify_keys_sequence(stroke: KeyStroke, level: u8) -> Option<String> {
-    if level == 0 || stroke.event != KeyEvent::Press {
+    if level == 0 || !matches!(stroke.event, KeyEvent::Press | KeyEvent::Repeat) {
         return None;
     }
     let modified = stroke.ctrl || stroke.alt || stroke.shift;
@@ -426,8 +437,15 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
 
 fn sanitize_paste(text: &str, bracketed: bool) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
+            '\r' if !bracketed => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\r');
+            }
             '\n' if !bracketed => out.push('\r'),
             '\n' | '\r' | '\t' => out.push(ch),
             ch if ch.is_control() => out.push(' '),

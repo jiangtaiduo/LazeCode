@@ -30,6 +30,9 @@ pub enum Command {
         list: String,
     },
     CheckoutBranch(String),
+    /// Atomically validate the dirty state before checking out `branch`, then
+    /// rebase it onto `onto`; the application shell runs both in one job.
+    CheckoutAndRebase { branch: String, onto: String },
     CreateBranch {
         name: String,
         start_point: Option<String>,
@@ -66,6 +69,9 @@ pub enum Command {
     },
     RebaseContinue,
     RebaseAbort,
+    /// Read the first conflicted file's three-way content in the background;
+    /// on success the app opens a ConflictResolve dialog, on failure a toast.
+    LoadConflictContent { path: String },
     RebaseSkip,
     ContinueCherryPick,
     AbortCherryPick,

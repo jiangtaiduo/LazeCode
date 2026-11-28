@@ -920,3 +920,121 @@ fn rebase_replays_only_the_first_parent_chain() {
     assert!(subjects.contains("feature-tip"), "{subjects}");
     assert!(root.join("side.txt").exists());
 }
+
+// ---- audit #2 / #51 / #52 ----
+
+#[test]
+fn merge_conflict_keeps_untracked_file_from_the_other_branch() {
+    let dir = repo();
+    let root = dir.path();
+    commit(root, "shared.txt", "base\n", "base");
+    git(root, true, &["checkout", "-qb", "feature"]);
+    commit(root, "shared.txt", "feature\n", "feature");
+    std::fs::write(root.join("extra.txt"), "from feature\n").unwrap();
+    git(root, true, &["add", "extra.txt"]);
+    git(root, true, &["commit", "-qm", "extra"]);
+
+    git(root, true, &["checkout", "-q", "main"]);
+    commit(root, "shared.txt", "main\n", "main");
+    std::fs::write(root.join("extra.txt"), "user data\n").unwrap();
+
+    let error = merge(root, "feature").unwrap_err().to_string();
+    assert!(error.contains("untracked"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("extra.txt")).unwrap(),
+        "user data\n"
+    );
+    assert_eq!(sequencer_state(root).unwrap(), SequencerState::None);
+}
+
+#[test]
+fn rebase_conflict_keeps_untracked_file_and_head_attached() {
+    let dir = repo();
+    let root = dir.path();
+    commit(root, "shared.txt", "base\n", "base");
+    git(root, true, &["checkout", "-qb", "feature"]);
+    commit(root, "shared.txt", "feature\n", "feature");
+
+    git(root, true, &["checkout", "-q", "main"]);
+    commit(root, "shared.txt", "main\n", "main");
+    // `extra.txt` is introduced by the rebase target, not by the branch
+    // being replayed, so it is untracked from the rebase's point of view.
+    std::fs::write(root.join("extra.txt"), "from main\n").unwrap();
+    git(root, true, &["add", "extra.txt"]);
+    git(root, true, &["commit", "-qm", "extra"]);
+    git(root, true, &["checkout", "-q", "feature"]);
+    std::fs::write(root.join("extra.txt"), "user data\n").unwrap();
+
+    let error = rebase(root, "main").unwrap_err().to_string();
+    assert!(error.contains("untracked"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("extra.txt")).unwrap(),
+        "user data\n"
+    );
+    assert_eq!(git(root, true, &["symbolic-ref", "HEAD"]), "refs/heads/feature");
+    assert_eq!(sequencer_state(root).unwrap(), SequencerState::None);
+}
+
+#[test]
+fn rebase_conflict_checkout_failure_leaves_head_and_worktree_intact() {
+    let dir = repo();
+    let root = dir.path();
+    git(root, true, &["config", "filter.bad.clean", "cat"]);
+    git(root, true, &["config", "filter.bad.smudge", "cat"]);
+    std::fs::write(root.join(".gitattributes"), "*.txt filter=bad\n").unwrap();
+    commit(root, "shared.txt", "base\n", "base");
+    git(root, true, &["add", ".gitattributes"]);
+    git(root, true, &["commit", "-qm", "attributes"]);
+
+    git(root, true, &["checkout", "-qb", "feature"]);
+    commit(root, "shared.txt", "feature\n", "feature");
+    git(root, true, &["checkout", "-q", "main"]);
+    commit(root, "shared.txt", "main\n", "main");
+    git(root, true, &["checkout", "-q", "feature"]);
+    // Only LazeCode's materialisation should see the failing smudge; the
+    // setup checkouts above must remain usable.
+    git(root, true, &["config", "filter.bad.smudge", "exit 1"]);
+    git(root, true, &["config", "filter.bad.required", "true"]);
+
+    let error = rebase(root, "main").unwrap_err().to_string();
+    assert!(!error.is_empty(), "a failing smudge must abort the checkout");
+    assert_eq!(git(root, true, &["symbolic-ref", "HEAD"]), "refs/heads/feature");
+    assert_eq!(
+        std::fs::read_to_string(root.join("shared.txt")).unwrap(),
+        "feature\n"
+    );
+    assert_eq!(sequencer_state(root).unwrap(), SequencerState::None);
+}
+
+#[test]
+fn rebase_abort_restores_files_deleted_by_the_replayed_commit() {
+    let dir = repo();
+    let root = dir.path();
+    commit(root, "keep.txt", "keep me\n", "base");
+    commit(root, "shared.txt", "base\n", "shared");
+
+    git(root, true, &["checkout", "-qb", "feature"]);
+    commit(root, "shared.txt", "feature\n", "feature edit");
+
+    git(root, true, &["checkout", "-q", "main"]);
+    // The rebase target deletes a file the feature branch still has; an
+    // abort must bring it back from the original HEAD.
+    git(root, true, &["rm", "-q", "keep.txt"]);
+    git(root, true, &["commit", "-qm", "remove keep"]);
+    commit(root, "shared.txt", "main\n", "main edit");
+    git(root, true, &["checkout", "-q", "feature"]);
+
+    assert!(rebase(root, "main").is_err());
+    assert!(!root.join("keep.txt").exists());
+    rebase_abort(root).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("keep.txt")).unwrap(),
+        "keep me\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("shared.txt")).unwrap(),
+        "feature\n"
+    );
+    assert_eq!(git(root, true, &["symbolic-ref", "HEAD"]), "refs/heads/feature");
+    assert_eq!(sequencer_state(root).unwrap(), SequencerState::None);
+}

@@ -28,14 +28,41 @@ pub(super) fn draw_diff(
     let additions = diff.diff.as_ref().map(|d| d.diff.additions).unwrap_or(0);
     let deletions = diff.diff.as_ref().map(|d| d.diff.deletions).unwrap_or(0);
     let error = diff.error.clone();
-    let hunks = diff.diff.as_ref().map(|d| d.diff.hunks.clone());
+    let total_hunks = diff.diff.as_ref().map_or(0, |d| d.diff.hunks.len());
+    let has_hunks = diff.diff.is_some();
     let binary = diff.diff.as_ref().map(|d| d.binary).unwrap_or(false);
     let loading = diff.loading;
 
     // Monaco 语义：变更组（连续增删行）驱动导航/蓝框，git hunk 数驱动统计。
-    let (rows, groups) = hunks
-        .as_deref()
-        .map_or_else(|| (Vec::new(), 0usize), crate::diff_view::build_rows);
+    let rows_arc = if let Some(file_diff) = diff.diff.as_ref() {
+        let h = &file_diff.diff.hunks;
+        let mut header_hash = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        h.len().hash(&mut header_hash);
+        for hunk in h {
+            hunk.header.hash(&mut header_hash);
+            hunk.lines.len().hash(&mut header_hash);
+        }
+        let key = (
+            tab_id,
+            path.clone(),
+            additions as usize,
+            deletions as usize,
+            h.as_ptr() as usize,
+            header_hash.finish(),
+        );
+        match &rt.diff_row_cache {
+            Some((cached_key, cached)) if *cached_key == key => cached.clone(),
+            _ => {
+                let built = std::sync::Arc::new(crate::diff_view::build_rows(h));
+                rt.diff_row_cache = Some((key, built.clone()));
+                built
+            }
+        }
+    } else {
+        std::sync::Arc::new((Vec::<crate::diff_view::DiffRow>::new(), 0usize))
+    };
+    let (rows, groups) = (&rows_arc.0, rows_arc.1);
 
     // ---- 跨文件导航清单（Compare 抽屉 / 提交详情文件树） ----
     let nav_files: Vec<String> = match &diff_source {
@@ -84,7 +111,7 @@ pub(super) fn draw_diff(
         DiffSource::Worktree { .. } | DiffSource::Index { .. } => {
             let include_untracked = matches!(diff_source, DiffSource::Worktree { .. });
             let project = &model.projects[index];
-            let lists = lazecode_git::Changelists::open(project.active_root());
+            let lists = rt.changelists(project.active_root());
             let changes = project.changes();
             let mut ordered = Vec::new();
             for list_name in lists.lists() {
@@ -179,41 +206,12 @@ pub(super) fn draw_diff(
         response.clicked()
     };
     // 文件间导航 ←/→（清单来自 Compare 抽屉或提交详情文件树）。
-    let _ = icon_btn(ui, &mut lx, Icon::ArrowLeft, can_prev_file);
-    let _ = icon_btn(ui, &mut lx, Icon::ArrowRight, can_next_file);
-    if has_nav && nav_index.is_some() {
-        // 命中检测在下方单独处理（icon_btn 已渲染）；用位置重新交互一次。
-    }
-    let prev_file_rect = Rect::from_center_size(
-        Pos2::new(toolbar.left() + 8.0 + 10.0, toolbar.center().y),
-        Vec2::splat(20.0),
-    );
-    let next_file_rect = Rect::from_center_size(
-        Pos2::new(toolbar.left() + 8.0 + 22.0 + 10.0, toolbar.center().y),
-        Vec2::splat(20.0),
-    );
-    if can_prev_file
-        && ui
-            .interact(
-                prev_file_rect,
-                ui.scope_id().with("diff-prev-file"),
-                Sense::click(),
-            )
-            .clicked()
-    {
+    if icon_btn(ui, &mut lx, Icon::ArrowLeft, can_prev_file) {
         if let Some(i) = nav_index {
             nav_target = Some(nav_files[i - 1].clone());
         }
     }
-    if can_next_file
-        && ui
-            .interact(
-                next_file_rect,
-                ui.scope_id().with("diff-next-file"),
-                Sense::click(),
-            )
-            .clicked()
-    {
+    if icon_btn(ui, &mut lx, Icon::ArrowRight, can_next_file) {
         if let Some(i) = nav_index {
             nav_target = Some(nav_files[i + 1].clone());
         }
@@ -226,37 +224,11 @@ pub(super) fn draw_diff(
     );
     lx += 5.0;
     let can_hunk_nav = groups > 0;
-    let _ = icon_btn(ui, &mut lx, Icon::ChevronUp, can_hunk_nav);
-    let _ = icon_btn(ui, &mut lx, Icon::ChevronDown, can_hunk_nav);
-    let up_rect = Rect::from_center_size(
-        Pos2::new(lx - 44.0 + 10.0, toolbar.center().y),
-        Vec2::splat(20.0),
-    );
-    let down_rect = Rect::from_center_size(
-        Pos2::new(lx - 22.0 + 10.0, toolbar.center().y),
-        Vec2::splat(20.0),
-    );
-    if can_hunk_nav {
-        if ui
-            .interact(
-                up_rect,
-                ui.scope_id().with("diff-prev-hunk"),
-                Sense::click(),
-            )
-            .clicked()
-        {
-            nav_request -= 1;
-        }
-        if ui
-            .interact(
-                down_rect,
-                ui.scope_id().with("diff-next-hunk"),
-                Sense::click(),
-            )
-            .clicked()
-        {
-            nav_request += 1;
-        }
+    if icon_btn(ui, &mut lx, Icon::ChevronUp, can_hunk_nav) {
+        nav_request -= 1;
+    }
+    if icon_btn(ui, &mut lx, Icon::ChevronDown, can_hunk_nav) {
+        nav_request += 1;
     }
     if groups > 0 {
         // hunk 计数药丸："n / m"（Monaco 变更组数）。
@@ -287,12 +259,7 @@ pub(super) fn draw_diff(
         );
         // 工作区模式：当前组所在 hunk 的 Stage / Rollback（稳定版工具栏按钮）。
         if worktree_mode {
-            let mut hunk_btn = |ui: &mut Ui,
-                                x: &mut f32,
-                                label: &str,
-                                patch: Option<String>,
-                                cached: bool,
-                                reverse: bool| {
+            let hunk_btn = |ui: &mut Ui, x: &mut f32, label: &str| -> bool {
                 let w = label.chars().count() as f32 * 6.2 + 14.0;
                 let rect = Rect::from_center_size(
                     Pos2::new(*x + w / 2.0, toolbar.center().y),
@@ -328,32 +295,47 @@ pub(super) fn draw_diff(
                         p.text2
                     },
                 );
-                if response.clicked() {
-                    if let Some(patch) = patch {
+                response.clicked()
+            };
+            let label_stage = if zh { "暂存此块" } else { "Stage hunk" };
+            let label_rollback = if zh { "回滚此块" } else { "Rollback hunk" };
+            let stage_clicked = hunk_btn(ui, &mut lx, label_stage);
+            let rollback_clicked = hunk_btn(ui, &mut lx, label_rollback);
+            if stage_clicked || rollback_clicked {
+                let patch = model.projects[index].tab_by_id(tab_id).and_then(|tab| {
+                    let TabKind::Diff(d) = &tab.kind else {
+                        return None;
+                    };
+                    let h = &d.diff.as_ref()?.diff.hunks;
+                    let hi = crate::diff_view::hunk_of_group(h, current_group)?;
+                    Some(lazecode_text::unified_patch(
+                        &path,
+                        &lazecode_text::TextDiff {
+                            hunks: vec![h[hi].clone()],
+                            ..Default::default()
+                        },
+                    ))
+                });
+                if let Some(patch) = patch {
+                    let root = model.projects[index].active_root().to_path_buf();
+                    if stage_clicked {
+                        model.queue(Command::ApplyPatch {
+                            patch: patch.clone(),
+                            cached: true,
+                            reverse: false,
+                            root: root.clone(),
+                        });
+                    }
+                    if rollback_clicked {
                         model.queue(Command::ApplyPatch {
                             patch,
-                            cached,
-                            reverse,
-                            root: model.projects[index].active_root().to_path_buf(),
+                            cached: false,
+                            reverse: true,
+                            root,
                         });
                     }
                 }
-            };
-            let patch = hunks.as_ref().and_then(|h| {
-                let hi = crate::diff_view::hunk_of_group(h, current_group)?;
-                Some(lazecode_text::unified_patch(
-                    &path,
-                    &lazecode_text::TextDiff {
-                        hunks: vec![h[hi].clone()],
-                        ..Default::default()
-                    },
-                ))
-            });
-            let label_stage = if zh { "暂存此块" } else { "Stage hunk" };
-            let label_rollback = if zh { "回滚此块" } else { "Rollback hunk" };
-            let patch2 = patch.clone();
-            hunk_btn(ui, &mut lx, label_stage, patch, true, false);
-            hunk_btn(ui, &mut lx, label_rollback, patch2, false, true);
+            }
         }
     }
     // 视图选择（select 样式 20px，点击弹 Unified/Side by Side 两项）。
@@ -411,7 +393,6 @@ pub(super) fn draw_diff(
         rt.diff_mode_open = if select_open { None } else { Some(tab_id) };
     }
     // 统计：git hunk 数（对齐稳定版 t().diff.stats(a, d, hunkOffsets.length)）。
-    let total_hunks = hunks.as_ref().map_or(0, |h| h.len());
     let stats = if loading {
         crate::tr!(model, "Loading…", "加载中…").to_string()
     } else if zh {
@@ -747,7 +728,7 @@ pub(super) fn draw_diff(
         );
         return;
     }
-    if hunks.is_none() || rows.is_empty() {
+    if !has_hunks || rows.is_empty() {
         let empty = match &diff_source {
             DiffSource::Worktree { .. } => {
                 crate::tr!(
@@ -879,7 +860,7 @@ pub(super) fn draw_diff(
 
     let ctx = crate::diff_view::DiffBodyCtx {
         tab_id,
-        rows: &rows,
+        rows: rows.as_slice(),
         groups,
         current_group: current_group.min(groups.saturating_sub(1)),
         scroll_to_group: rt.diff_scroll,
@@ -890,22 +871,27 @@ pub(super) fn draw_diff(
         DiffViewMode::SideBySide => crate::diff_view::draw_split(ui, theme, body, ctx),
     };
     if let Some(gi) = rollback_group {
-        if let Some(hunks) = &hunks {
-            if let Some(hi) = crate::diff_view::hunk_of_group(hunks, gi) {
-                let patch = lazecode_text::unified_patch(
-                    &path,
-                    &lazecode_text::TextDiff {
-                        hunks: vec![hunks[hi].clone()],
-                        ..Default::default()
-                    },
-                );
-                model.queue(Command::ApplyPatch {
-                    patch,
-                    cached: false,
-                    reverse: true,
-                    root: model.projects[index].active_root().to_path_buf(),
-                });
-            }
+        let patch = model.projects[index].tab_by_id(tab_id).and_then(|tab| {
+            let TabKind::Diff(d) = &tab.kind else {
+                return None;
+            };
+            let hunks = &d.diff.as_ref()?.diff.hunks;
+            let hi = crate::diff_view::hunk_of_group(hunks, gi)?;
+            Some(lazecode_text::unified_patch(
+                &path,
+                &lazecode_text::TextDiff {
+                    hunks: vec![hunks[hi].clone()],
+                    ..Default::default()
+                },
+            ))
+        });
+        if let Some(patch) = patch {
+            model.queue(Command::ApplyPatch {
+                patch,
+                cached: false,
+                reverse: true,
+                root: model.projects[index].active_root().to_path_buf(),
+            });
         }
     }
     // 滚动请求为单帧语义。

@@ -158,6 +158,55 @@ fn payload_hash<T: std::hash::Hash>(value: &T) -> u64 {
     std::hash::Hasher::finish(&hasher)
 }
 
+/// Save keys are scoped per path so concurrent writes to the same file never
+/// race on disk or trip each other's `disk_stamp` conflict check.
+fn save_key(path: &std::path::Path) -> String {
+    format!("save:{}", path.display())
+}
+
+fn commit_key(
+    root: &std::path::Path,
+    paths: &[String],
+    excluded: &[String],
+    message: &str,
+    amend: bool,
+) -> String {
+    format!(
+        "commit:{}:{}",
+        root.display(),
+        payload_hash(&(paths, excluded, message, amend))
+    )
+}
+
+fn commit_paths_key(root: &std::path::Path, paths: &[String], message: &str) -> String {
+    format!(
+        "commit-paths:{}:{}",
+        root.display(),
+        payload_hash(&(paths, message))
+    )
+}
+
+fn delete_branch_key(root: &std::path::Path, name: &str, force: bool) -> String {
+    format!("delete-branch:{}:{name}:{force}", root.display())
+}
+
+fn remote_add_key(root: &std::path::Path, name: &str, url: &str) -> String {
+    format!(
+        "remote-add:{}:{}:{}",
+        root.display(),
+        name,
+        payload_hash(&url)
+    )
+}
+
+fn replace_key(root: &std::path::Path, query: &str, replacement: &str, options: &str) -> String {
+    format!(
+        "replace-in-files:{}:{}",
+        root.display(),
+        payload_hash(&(query, replacement, options))
+    )
+}
+
 pub enum JobResult {
     ProjectLoaded {
         path: PathBuf,
@@ -226,10 +275,12 @@ pub enum JobResult {
     /// the UI should show the explicit force-delete confirmation.
     BranchDeleteNeedsForce { root: PathBuf, name: String },
     /// 文件更改已回滚：除常规刷新外，还要关闭已不存在文件的编辑器标签
-    /// （对齐稳定版：新增/未跟踪文件回滚后关闭标签页）。
+    /// （对齐稳定版：新增/未跟踪文件回滚后关闭标签页）。`failed` 列出
+    /// 未能回滚的路径，成功子集仍要关闭标签。
     Discarded {
         root: PathBuf,
         paths: Vec<String>,
+        failed: Vec<String>,
         message: String,
     },
     /// 分支比较整单回填（按 root+refs+paths 匹配 UiState 缓存；root 防
@@ -260,7 +311,15 @@ pub enum JobResult {
         root: PathBuf,
         path: PathBuf,
         revision: u64,
+        expected_stamp: DiskStamp,
+        wrote_stamp: DiskStamp,
         result: Result<(), String>,
+    },
+    RepositoryVersionLoaded {
+        root: PathBuf,
+        path: String,
+        label: String,
+        result: Result<Vec<u8>, String>,
     },
     WorktreeAdded {
         project_root: PathBuf,
@@ -271,6 +330,22 @@ pub enum JobResult {
         project_root: PathBuf,
         name: String,
         result: Result<(), String>,
+    },
+    /// Snapshot taken off the UI thread before removing a worktree. The
+    /// dialog (or the removal job) is decided by `apply` on the UI thread.
+    WorktreeRemoveChecked {
+        project_root: PathBuf,
+        name: String,
+        worktree_path: PathBuf,
+        force: bool,
+        /// Number of local changes, or the explicit reason the check failed.
+        result: Result<usize, String>,
+    },
+    /// Three-way conflict content for the Resolve dialog, loaded off-thread.
+    ConflictContentLoaded {
+        root: PathBuf,
+        path: String,
+        result: Result<lazecode_git::MergeFile3Way, String>,
     },
 }
 
@@ -285,6 +360,26 @@ const JOB_WORKERS: usize = 8;
 /// Bounded work item: a burst of searches or SaveAll must not create an
 /// unbounded number of threads or result messages.
 type QueuedJob = (String, Box<dyn FnOnce() -> JobResult + Send>);
+
+/// A job that could not be submitted to the bounded worker channel. `name`
+/// is kept for the retry log; the closure is owned until it finally runs.
+type DeferredJob = (String, &'static str, Box<dyn FnOnce() -> JobResult + Send>);
+
+pub type DiskStamp = Option<(Option<std::time::SystemTime>, u64)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpawnStatus {
+    Queued,
+    Deferred,
+    Duplicate,
+    Disconnected,
+}
+
+struct PendingSave {
+    root: PathBuf,
+    data: SaveData,
+    revision: u64,
+}
 
 fn panicked_result() -> JobResult {
     JobResult::OpDone {
@@ -301,6 +396,9 @@ pub struct JobQueue {
     pub rx: Receiver<JobCompletion>,
     submit_tx: Sender<QueuedJob>,
     in_flight: HashSet<String>,
+    deferred_keys: HashSet<String>,
+    in_flight_saves: HashMap<PathBuf, u64>,
+    pending_saves: HashMap<PathBuf, PendingSave>,
     pending_git: HashSet<PathBuf>,
     /// Worktrees whose reload was requested mid-scan; re-queued when the running
     /// scan completes so watcher bursts coalesce.
@@ -315,8 +413,19 @@ pub struct JobQueue {
     pending_diffs: HashSet<String>,
     pending_compare_local: HashSet<String>,
     /// Cancel flags for the latest find-in-files per worktree, so rapid typing
-    /// cannot leave a full-tree scan per keystroke running.
     search_cancels: HashMap<PathBuf, (u64, Arc<AtomicBool>)>,
+    /// Work that could not be handed to a worker because the bounded submit
+    /// channel was full. Retried on the next UI poll instead of vanishing.
+    deferred: Vec<DeferredJob>,
+    /// Failures that need a model/runtime update (toast, state rollback) but
+    /// have no worker completion to apply.
+    failed_results: Vec<JobResult>,
+    /// Deterministic submission failure for the queue-deficit regression
+    /// tests; never set outside tests.
+    #[cfg(test)]
+    fail_next_spawn: bool,
+    #[cfg(test)]
+    fail_next_spawn_disconnected: bool,
 }
 
 impl JobQueue {
@@ -345,6 +454,9 @@ impl JobQueue {
             rx,
             submit_tx,
             in_flight: HashSet::new(),
+            deferred_keys: HashSet::new(),
+            in_flight_saves: HashMap::new(),
+            pending_saves: HashMap::new(),
             pending_git: HashSet::new(),
             pending_trees: HashSet::new(),
             pending_log: HashSet::new(),
@@ -352,19 +464,106 @@ impl JobQueue {
             pending_diffs: HashSet::new(),
             pending_compare_local: HashSet::new(),
             search_cancels: HashMap::new(),
+            deferred: Vec::new(),
+            failed_results: Vec::new(),
+            #[cfg(test)]
+            fail_next_spawn: false,
+            #[cfg(test)]
+            fail_next_spawn_disconnected: false,
         }
     }
 
-    /// True while a write or refresh job is still running. The quit path uses
-    /// this to avoid ending the process in the middle of an atomic save.
+    /// Re-submit work that was rejected by the bounded channel. Called from
+    /// the UI's job poll, so retries are naturally throttled to frame rate.
+    pub(crate) fn retry_deferred(&mut self) -> bool {
+        if self.deferred.is_empty() {
+            return false;
+        }
+        let deferred = std::mem::take(&mut self.deferred);
+        self.deferred_keys.clear();
+        let mut retried = false;
+        for (key, name, job) in deferred {
+            if self.in_flight.contains(&key) || self.deferred_keys.contains(&key) {
+                // An equal-key job is already running or re-queued; its
+                // completion is the answer to this request too.
+                continue;
+            }
+            match self.submit_tx.try_send((key.clone(), job)) {
+                Ok(()) => {
+                    self.in_flight.insert(key);
+                    retried = true;
+                }
+                Err(crossbeam_channel::TrySendError::Full(queued)) => {
+                    self.deferred_keys.insert(key.clone());
+                    self.deferred.push((key, name, queued.1));
+                }
+                Err(err) => log::error!("cannot retry {name} for {key}: {err}"),
+            }
+        }
+        retried
+    }
+
+    /// Queue a failure that must be surfaced through the normal result path.
+    pub(crate) fn report_failure(&mut self, result: JobResult) {
+        self.failed_results.push(result);
+    }
+
+    /// Apply the failures recorded by `report_failure` on the UI thread.
+    pub(crate) fn apply_failures(&mut self, model: &mut AppModel, runtime: &mut UiRuntime) -> bool {
+        if self.failed_results.is_empty() {
+            return false;
+        }
+        // Take the queue first: applying a failure may queue more work.
+        let failures = std::mem::take(&mut self.failed_results);
+        for result in failures {
+            self.apply(
+                model,
+                runtime,
+                JobCompletion {
+                    key: String::new(),
+                    result,
+                },
+            );
+        }
+        true
+    }
+
+    /// True while a save for this exact path is queued, deferred, or running.
+    pub fn is_saving(&self, path: &std::path::Path) -> bool {
+        let key = save_key(path);
+        self.in_flight.contains(&key)
+            || self.deferred_keys.contains(&key)
+            || self.pending_saves.contains_key(path)
+    }
+
+    /// Revision of the newest save already queued, deferred, or running for `path`.
+    pub fn saving_revision(&self, path: &std::path::Path) -> Option<u64> {
+        self.pending_saves
+            .get(path)
+            .map(|pending| pending.revision)
+            .or_else(|| self.in_flight_saves.get(path).copied())
+    }
+
+    /// Test helper: true while any key is in flight. Production quit checks
+    /// `has_pending_work()`, which also covers deferred and failed results.
+    #[cfg(test)]
     pub fn has_in_flight(&self) -> bool {
         !self.in_flight.is_empty()
+    }
+
+    /// Includes work that was rejected by the bounded submit channel and is
+    /// waiting for retry; quitting would otherwise silently drop it.
+    pub fn has_pending_work(&self) -> bool {
+        !self.in_flight.is_empty()
+            || !self.deferred.is_empty()
+            || !self.pending_saves.is_empty()
+            || !self.failed_results.is_empty()
     }
 
     /// Disk identity captured when a save is queued. A mismatch at job start
     /// means another process wrote the file in between and the save must not
     /// silently overwrite it.
-    pub fn disk_stamp(path: &std::path::Path) -> Option<(Option<std::time::SystemTime>, u64)> {
+    pub fn disk_stamp(path: &std::path::Path) -> DiskStamp {
         let meta = std::fs::metadata(path).ok()?;
         Some((meta.modified().ok(), meta.len()))
     }
@@ -380,7 +579,7 @@ impl JobQueue {
         eol: lazecode_fs::Eol,
         bom: bool,
         revision: u64,
-        disk_stamp: Option<(Option<std::time::SystemTime>, u64)>,
+        disk_stamp: DiskStamp,
     ) {
         let data = SaveData {
             text,
@@ -389,15 +588,42 @@ impl JobQueue {
             bom,
             disk_stamp,
         };
-        let key = format!("save:{}", path.display());
+        let key = save_key(&path);
+        if self.in_flight.contains(&key) || self.deferred_keys.contains(&key) {
+            self.pending_saves.insert(
+                path,
+                PendingSave {
+                    root,
+                    data,
+                    revision,
+                },
+            );
+            return;
+        }
+        self.dispatch_save(root, path, data, revision);
+    }
+
+    pub(crate) fn dispatch_save(
+        &mut self,
+        root: PathBuf,
+        path: PathBuf,
+        data: SaveData,
+        revision: u64,
+    ) {
+        let key = save_key(&path);
         let job_path = path.clone();
-        self.spawn("save", key, move || {
+        let failure_root = root.clone();
+        let failure_path = path.clone();
+        let expected_stamp = data.disk_stamp;
+        let status = self.spawn("save", key, move || {
             let current = Self::disk_stamp(&job_path);
-            if current != data.disk_stamp {
+            if current != expected_stamp {
                 return JobResult::Saved {
                     root,
                     path: job_path,
                     revision,
+                    expected_stamp,
+                    wrote_stamp: current,
                     result: Err("file changed on disk while the save was pending".into()),
                 };
             }
@@ -409,13 +635,36 @@ impl JobQueue {
                 data.bom,
             )
             .map_err(|err| err.to_string());
+            let wrote_stamp = if result.is_ok() {
+                Self::disk_stamp(&job_path)
+            } else {
+                None
+            };
             JobResult::Saved {
                 root,
                 path: job_path,
                 revision,
+                expected_stamp,
+                wrote_stamp,
                 result,
             }
         });
+        match status {
+            SpawnStatus::Queued | SpawnStatus::Deferred => {
+                self.in_flight_saves.insert(path, revision);
+            }
+            SpawnStatus::Duplicate => {}
+            SpawnStatus::Disconnected => {
+                self.report_failure(JobResult::Saved {
+                    root: failure_root,
+                    path: failure_path,
+                    revision,
+                    expected_stamp,
+                    wrote_stamp: None,
+                    result: Err("save worker channel is disconnected".into()),
+                });
+            }
+        }
     }
 
     fn spawn(
@@ -423,28 +672,49 @@ impl JobQueue {
         name: &'static str,
         key: String,
         job: impl FnOnce() -> JobResult + Send + 'static,
-    ) -> bool {
-        if !self.in_flight.insert(key.clone()) {
+    ) -> SpawnStatus {
+        if self.in_flight.contains(&key) || self.deferred_keys.contains(&key) {
             log::debug!("dropping duplicate {name} job for {key}");
-            return false;
+            return SpawnStatus::Duplicate;
+        }
+        #[cfg(test)]
+        {
+            if self.fail_next_spawn_disconnected {
+                self.fail_next_spawn_disconnected = false;
+                return SpawnStatus::Disconnected;
+            }
+            if self.fail_next_spawn {
+                self.fail_next_spawn = false;
+                self.deferred_keys.insert(key.clone());
+                self.deferred.push((key, name, Box::new(job)));
+                return SpawnStatus::Deferred;
+            }
         }
         match self.submit_tx.try_send((key.clone(), Box::new(job))) {
-            Ok(()) => true,
-            Err(err) => {
-                self.in_flight.remove(&key);
-                log::error!("job queue full, dropping {name} for {key}: {err}");
-                false
+            Ok(()) => {
+                self.in_flight.insert(key);
+                SpawnStatus::Queued
+            }
+            Err(crossbeam_channel::TrySendError::Full(queued)) => {
+                log::warn!("job queue full, deferring {name} for {key}");
+                self.deferred_keys.insert(key.clone());
+                self.deferred.push((key, name, queued.1));
+                SpawnStatus::Deferred
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                log::error!("cannot submit {name} for {key}: worker channel disconnected");
+                SpawnStatus::Disconnected
             }
         }
     }
 }
 
-struct SaveData {
+pub(crate) struct SaveData {
     text: String,
     encoding: Option<&'static encoding_rs::Encoding>,
     eol: lazecode_fs::Eol,
     bom: bool,
-    disk_stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    pub(crate) disk_stamp: DiskStamp,
 }
 
 /// Move only the selected local changes to `target` using a temporary shelf.
@@ -618,6 +888,8 @@ mod tests {
             root: PathBuf::new(),
             path: PathBuf::from("/tmp/a"),
             revision: 0,
+            expected_stamp: None,
+            wrote_stamp: None,
             result: Ok(()),
         });
         let completion = queue
@@ -1335,5 +1607,576 @@ mod tests {
             _ => panic!("expected a save conflict"),
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "external\n");
+    }
+
+    #[test]
+    fn mutating_job_keys_include_the_payload() {
+        let root = PathBuf::from("/repo");
+        assert_eq!(save_key(&root.join("a")), save_key(&root.join("a")));
+        assert_ne!(save_key(&root.join("a")), save_key(&root.join("b")));
+        assert_ne!(
+            commit_key(&root, &["a".into()], &[], "one", false),
+            commit_key(&root, &["a".into()], &[], "two", false)
+        );
+        assert_ne!(
+            commit_paths_key(&root, &["a".into()], "one"),
+            commit_paths_key(&root, &["a".into()], "two")
+        );
+        assert_ne!(
+            delete_branch_key(&root, "feature", false),
+            delete_branch_key(&root, "feature", true)
+        );
+        assert_ne!(
+            remote_add_key(&root, "origin", "url-a"),
+            remote_add_key(&root, "origin", "url-b")
+        );
+        assert_ne!(
+            replace_key(&root, "a", "b", "opts-1"),
+            replace_key(&root, "a", "b", "opts-2")
+        );
+    }
+
+    #[test]
+    fn two_saves_of_one_path_with_different_text_both_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "old\n").unwrap();
+        let stamp = JobQueue::disk_stamp(&path);
+        let mut queue = JobQueue::new(Arc::new(NoopNotifier));
+        for (text, revision) in [("one\n", 1), ("two\n", 2)] {
+            queue.queue_save(
+                dir.path().to_path_buf(),
+                path.clone(),
+                text.into(),
+                None,
+                lazecode_fs::Eol::Lf,
+                false,
+                revision,
+                stamp,
+            );
+        }
+        // Only one write per path runs at a time; newer revisions wait in
+        // `pending_saves` so concurrent disk_stamp checks never race.
+        assert_eq!(queue.in_flight.len(), 1);
+        assert_eq!(queue.pending_saves.len(), 1);
+        assert!(queue.is_saving(&path));
+        let mut revisions = Vec::new();
+        for _ in 0..2 {
+            let completion = queue
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("sequential saves must both complete");
+            if let JobResult::Saved {
+                revision,
+                ref result,
+                ..
+            } = &completion.result
+            {
+                assert!(result.is_ok(), "unexpected save error: {result:?}");
+                revisions.push(*revision);
+            }
+            run_and_apply(&mut queue, completion);
+        }
+        assert_eq!(revisions, vec![1, 2]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+    }
+
+    #[test]
+    fn save_spawn_failure_is_reported_and_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "old\n").unwrap();
+        let stamp = JobQueue::disk_stamp(&path);
+        let mut queue = JobQueue::new(Arc::new(NoopNotifier));
+        queue.fail_next_spawn = true;
+        queue.queue_save(
+            dir.path().to_path_buf(),
+            path.clone(),
+            "new\n".into(),
+            None,
+            lazecode_fs::Eol::Lf,
+            false,
+            1,
+            stamp,
+        );
+        assert!(!queue.has_in_flight());
+        assert!(queue.is_saving(&path));
+        let mut model = empty_model();
+        let mut runtime = UiRuntime::default();
+        assert!(
+            !queue.apply_failures(&mut model, &mut runtime),
+            "full-queue deferral retries silently without an error toast"
+        );
+        assert!(queue.retry_deferred(), "the deferred save must be re-queued");
+        let completion = queue
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("retried save must complete");
+        match &completion.result {
+            JobResult::Saved {
+                result: Ok(()), ..
+            } => {}
+            _ => panic!("expected the retried save to succeed"),
+        }
+        run_and_apply(&mut queue, completion);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+
+        queue.fail_next_spawn_disconnected = true;
+        let stamp = JobQueue::disk_stamp(&path);
+        queue.queue_save(
+            dir.path().to_path_buf(),
+            path.clone(),
+            "broken\n".into(),
+            None,
+            lazecode_fs::Eol::Lf,
+            false,
+            2,
+            stamp,
+        );
+        assert!(queue.apply_failures(&mut model, &mut runtime));
+        assert!(
+            model
+                .toasts
+                .iter()
+                .any(|toast| toast.message.contains("Save failed")),
+            "a disconnected worker channel must be surfaced"
+        );
+    }
+
+    #[test]
+    fn search_spawn_failure_rolls_back_searching_state() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut model, mut runtime, mut queue) = open_command_model(root.path());
+        runtime.search.query = "needle".into();
+        runtime.search.request_id = 7;
+        runtime.search.searching = true;
+        runtime.search.searched = false;
+        queue.fail_next_spawn = true;
+        queue.execute(
+            &mut model,
+            &mut runtime,
+            Command::Search {
+                query: "needle".into(),
+                request_id: 7,
+                options: lazecode_fs::SearchOptions::default(),
+            },
+        );
+        assert!(
+            runtime.search.searching,
+            "deferred search keeps spinner alive until retry runs"
+        );
+        assert!(model.toasts.is_empty());
+        assert!(queue.retry_deferred());
+        let completion = queue
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("deferred search must complete");
+        queue.apply(&mut model, &mut runtime, completion);
+        assert!(!runtime.search.searching && runtime.search.searched);
+
+        runtime.search.query = "needle".into();
+        runtime.search.request_id = 8;
+        runtime.search.searching = true;
+        runtime.search.searched = false;
+        queue.fail_next_spawn_disconnected = true;
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::Search {
+                query: "needle".into(),
+                request_id: 8,
+                options: lazecode_fs::SearchOptions::default(),
+            },
+        );
+        assert!(
+            !runtime.search.searching && runtime.search.searched,
+            "the spinner must stop when the worker channel is disconnected"
+        );
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.message.contains("Search could not be queued")));
+        let canonical_root = root.path().canonicalize().unwrap();
+        assert!(
+            !queue.search_cancels.contains_key(&canonical_root),
+            "the stale cancel flag must be removed"
+        );
+    }
+
+    #[test]
+    fn refresh_spawn_failure_marks_pending_and_retries() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().to_path_buf();
+        let (mut model, mut runtime, mut queue) = open_command_model(&root_path);
+        queue.fail_next_spawn = true;
+        queue.refresh_git(root_path.clone(), None);
+        assert!(!queue.has_in_flight());
+        assert!(
+            !queue.pending_git.contains(&root_path),
+            "deferred job is already queued; must not double-queue in pending_git"
+        );
+        // A second request while the first is still deferred coalesces into pending_git.
+        queue.refresh_git(root_path.clone(), None);
+        assert!(queue.pending_git.contains(&root_path));
+        assert!(queue.retry_deferred());
+        let completion = queue
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("retried git refresh must complete");
+        queue.apply(&mut model, &mut runtime, completion);
+        assert!(!queue.pending_git.contains(&root_path));
+        assert!(
+            queue
+                .in_flight
+                .iter()
+                .any(|key| key.starts_with("git:")),
+            "the pending refresh must be re-queued"
+        );
+    }
+
+    #[test]
+    fn project_load_spawn_failure_is_visible_and_retried() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().to_path_buf();
+        let (mut model, mut runtime, mut queue) = open_command_model(&root_path);
+        queue.fail_next_spawn = true;
+        queue.load_project(root_path.clone(), Settings::default(), None);
+        assert!(
+            !queue.apply_failures(&mut model, &mut runtime),
+            "deferred project load retries silently"
+        );
+        assert!(queue.retry_deferred());
+        let completion = queue
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("retried project load must complete");
+        match &completion.result {
+            JobResult::ProjectLoaded { result: Ok(_), .. } => {}
+            _ => panic!("expected the retried project load to succeed"),
+        }
+        run_and_apply(&mut queue, completion);
+
+        queue.fail_next_spawn_disconnected = true;
+        queue.load_project(root_path, Settings::default(), None);
+        assert!(queue.apply_failures(&mut model, &mut runtime));
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.message.contains("Cannot open")));
+    }
+
+    #[test]
+    fn pull_failure_still_refreshes_and_reloads_files() {
+        let (root, remote) = temp_repo("pull-fail-refresh");
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "a.txt", "one\n", "one");
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        queue.execute(
+            &mut model,
+            &mut runtime,
+            Command::Pull {
+                mode: lazecode_git::PullMode::FastForwardOnly,
+            },
+        );
+        let completion = queue
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("pull job must complete");
+        match &completion.result {
+            JobResult::OpDone {
+                ok: false,
+                refresh: true,
+                reload_files: true,
+                ..
+            } => {}
+            _ => panic!("failed pull must refresh and reload"),
+        }
+        queue.apply(&mut model, &mut runtime, completion);
+        assert!(
+            queue
+                .in_flight
+                .iter()
+                .any(|key| key.starts_with("git:")),
+            "the failed pull must trigger a git refresh"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn commit_push_intent_does_not_survive_rejection() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut model, mut runtime, mut queue) = open_command_model(root.path());
+        model.projects[0].open_push_after_commit = true;
+        model.projects[0].commit_message.clear();
+        queue.execute(&mut model, &mut runtime, Command::Commit);
+        assert!(
+            !model.projects[0].open_push_after_commit,
+            "an empty commit message must clear the pending push intent"
+        );
+
+        let git_root = model.projects[0].active_root().to_path_buf();
+        model.projects[0].open_push_after_commit = true;
+        queue.apply(
+            &mut model,
+            &mut runtime,
+            JobCompletion {
+                key: format!("commit:{}", git_root.display()),
+                result: JobResult::OpDone {
+                    root: git_root,
+                    message: "rejected".into(),
+                    ok: false,
+                    refresh: false,
+                    reload_files: false,
+                    clear_commit_message: false,
+                },
+            },
+        );
+        assert!(
+            !model.projects[0].open_push_after_commit,
+            "a failed commit result must clear the pending push intent"
+        );
+    }
+
+    #[test]
+    fn partial_discard_closes_successful_tabs_and_reports_failed_paths() {
+        let (root, remote) = temp_repo("discard-partial");
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "a.txt", "one\n", "one");
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        let settings = model.settings.clone();
+        let tab = model.projects[0]
+            .open_file(root.join("a.txt"), &settings)
+            .unwrap();
+        std::fs::write(root.join("a.txt"), "locally changed\n").unwrap();
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::DiscardFiles(vec!["a.txt".into(), "../outside.txt".into()]),
+        );
+        assert!(
+            model.projects[0].tab_by_id(tab).is_none(),
+            "the successfully discarded file's tab must not linger"
+        );
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
+        assert!(
+            model
+                .toasts
+                .iter()
+                .any(|toast| toast.message.contains("../outside.txt")),
+            "the failed path must be reported, not silently dropped"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn worktree_removal_snapshots_in_a_job_and_reports_check_failures() {
+        let (root, remote) = temp_repo("worktree-async-check");
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "a.txt", "one\n", "one");
+        git_ok(&root, &["branch", "side"]);
+        let worktree_path = root.with_extension("wt-async");
+        lazecode_git::add_worktree(&root, &worktree_path, "side").unwrap();
+        std::fs::write(worktree_path.join("a.txt"), "dirty\n").unwrap();
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        let name = lazecode_git::list_worktrees(&root)
+            .unwrap()
+            .into_iter()
+            .find(|wt| wt.name != "main")
+            .map(|wt| wt.name)
+            .unwrap();
+        let ignored = model.settings.ignored_patterns.clone();
+        model.projects[0].ensure_worktree(&name, &ignored).unwrap();
+        queue.execute(
+            &mut model,
+            &mut runtime,
+            Command::RemoveWorktree {
+                name: name.clone(),
+                force: false,
+            },
+        );
+        assert!(
+            queue
+                .in_flight
+                .iter()
+                .any(|key| key.starts_with("worktree-check:")),
+            "the snapshot must be a background job"
+        );
+        assert!(
+            !matches!(
+                runtime.dialog,
+                lazecode_ui::runtime::DialogState::RemoveWorktree { .. }
+            ),
+            "no dialog before the background check arrives"
+        );
+        assert!(worktree_path.exists());
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::RemoveWorktree {
+                name: name.clone(),
+                force: false,
+            },
+        );
+        assert!(matches!(
+            runtime.dialog,
+            lazecode_ui::runtime::DialogState::RemoveWorktree {
+                dirty: true,
+                changes,
+                ..
+            } if changes > 0
+        ));
+
+        runtime.dialog = lazecode_ui::runtime::DialogState::None;
+        queue.apply(
+            &mut model,
+            &mut runtime,
+            JobCompletion {
+                key: format!("worktree-check:{}:{name}", root.display()),
+                result: JobResult::WorktreeRemoveChecked {
+                    project_root: root.clone(),
+                    name: name.clone(),
+                    worktree_path: worktree_path.clone(),
+                    force: false,
+                    result: Err("snapshot failed".into()),
+                },
+            },
+        );
+        assert!(model
+            .toasts
+            .iter()
+            .any(|toast| toast.message.contains("snapshot failed")));
+        assert!(worktree_path.exists(), "a failed check must not remove anything");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+        let _ = std::fs::remove_dir_all(&worktree_path);
+    }
+
+    #[test]
+    fn checkout_and_rebase_runs_one_atomic_job_and_respects_dirty_editors() {
+        let (root, remote) = temp_repo("checkout-rebase");
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "a.txt", "one\n", "base");
+        git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+        git_ok(&root, &["checkout", "-q", "main"]);
+        commit(&root, "b.txt", "two\n", "main tip");
+        let main_tip = git_ok(&root, &["rev-parse", "main"]);
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        let settings = model.settings.clone();
+        let tab = model.projects[0]
+            .open_file(root.join("b.txt"), &settings)
+            .unwrap();
+        if let TabKind::File(file) = &mut model.projects[0]
+            .tab_mut_by_id(tab)
+            .unwrap()
+            .kind
+        {
+            file.doc.dirty = true;
+        }
+        queue.execute(
+            &mut model,
+            &mut runtime,
+            Command::CheckoutAndRebase {
+                branch: "feature".into(),
+                onto: "main".into(),
+            },
+        );
+        assert!(!queue.has_in_flight(), "dirty editors must block both steps");
+        assert_eq!(git_ok(&root, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+
+        if let TabKind::File(file) = &mut model.projects[0]
+            .tab_mut_by_id(tab)
+            .unwrap()
+            .kind
+        {
+            file.doc.dirty = false;
+        }
+        queue.execute(
+            &mut model,
+            &mut runtime,
+            Command::CheckoutAndRebase {
+                branch: "feature".into(),
+                onto: "main".into(),
+            },
+        );
+        assert_eq!(queue.in_flight.len(), 1, "one job must do both steps");
+        assert!(queue
+            .in_flight
+            .iter()
+            .any(|key| key.starts_with("crb:")));
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::CheckoutAndRebase {
+                branch: "feature".into(),
+                onto: "main".into(),
+            },
+        );
+        assert_eq!(git_ok(&root, &["rev-parse", "--abbrev-ref", "HEAD"]), "feature");
+        assert_eq!(git_ok(&root, &["rev-parse", "HEAD"]), main_tip);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn conflict_content_failure_toasts_and_success_opens_resolve_dialog() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut model, mut runtime, mut queue) = open_command_model(root.path());
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::LoadConflictContent {
+                path: "missing.txt".into(),
+            },
+        );
+        assert!(
+            model
+                .toasts
+                .iter()
+                .any(|toast| matches!(toast.kind, ToastKind::Error)),
+            "a failed three-way read must be visible"
+        );
+        queue.apply(
+            &mut model,
+            &mut runtime,
+            JobCompletion {
+                key: "conflict:test".into(),
+                result: JobResult::ConflictContentLoaded {
+                    root: root.path().canonicalize().unwrap(),
+                    path: "a.txt".into(),
+                    result: Ok(lazecode_git::MergeFile3Way {
+                        path: "a.txt".into(),
+                        ours: "ours".into(),
+                        theirs: "theirs".into(),
+                        base: None,
+                        worktree: "worktree".into(),
+                    }),
+                },
+            },
+        );
+        assert!(matches!(
+            runtime.dialog,
+            lazecode_ui::runtime::DialogState::ConflictResolve {
+                ref path,
+                ref ours,
+                ref theirs,
+                ref worktree,
+            } if path == "a.txt" && ours == "ours" && theirs == "theirs" && worktree == "worktree"
+        ));
     }
 }

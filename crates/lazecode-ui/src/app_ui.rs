@@ -243,7 +243,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
                     }
                 }
             }
-            if !layout.panel.is_some_and(|panel| panel.contains(pos)) {
+            if !layout.terminal_dock.is_some_and(|dock| dock.contains(pos)) {
                 rt.terminal_focus = None;
             }
         }
@@ -520,9 +520,9 @@ fn splitter_terminal_vertical(
             240.0,
             drag_limit(stage.width()),
         );
-        rt.panel_drag = true;
-    } else if rt.panel_drag {
-        rt.panel_drag = false;
+        rt.terminal_drag = true;
+    } else if rt.terminal_drag {
+        rt.terminal_drag = false;
         model.save_workspace();
     }
 }

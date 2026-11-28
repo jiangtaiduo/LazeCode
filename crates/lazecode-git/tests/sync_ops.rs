@@ -270,3 +270,31 @@ fn pending_commits_are_limited_to_upstream_range() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn push_rejects_option_like_remote_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.name", "T"]);
+    git(root, &["config", "user.email", "t@e"]);
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    for remote in [
+        "--upload-pack=touch /tmp/pwned",
+        "-origin",
+        "",
+        "origin main",
+        "../escape",
+    ] {
+        let error = push(root, remote, "main", false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("remote name") || error.contains("invalid remote name"),
+            "{error}"
+        );
+    }
+}

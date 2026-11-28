@@ -526,6 +526,11 @@ fn classify_dropped_paths(paths: Vec<std::path::PathBuf>) -> DroppedPaths {
     }
 }
 
+/// Quit is blocked by queued jobs *and* by the separately threaded updater.
+fn quit_waits_for(jobs: &JobQueue, update_busy: impl Fn() -> bool) -> bool {
+    jobs.has_pending_work() || update_busy()
+}
+
 struct LazeApp {
     model: AppModel,
     runtime: UiRuntime,
@@ -554,6 +559,7 @@ struct LazeApp {
     pacer: FramePacer,
     wants_frame: bool,
     last_shift_press: Option<Instant>,
+    pending_menu_events: Vec<egui::Event>,
     #[cfg(target_os = "macos")]
     menu: Option<Menu>,
     #[cfg(target_os = "macos")]
@@ -602,6 +608,7 @@ impl LazeApp {
             pacer: FramePacer::new(),
             wants_frame: false,
             last_shift_press: None,
+            pending_menu_events: Vec::new(),
             #[cfg(target_os = "macos")]
             menu: None,
             #[cfg(target_os = "macos")]
@@ -794,22 +801,71 @@ impl LazeApp {
                     }
                     "new-console" => self.model.queue(lazecode_core::Command::NewTerminal),
                     "undo" => {
-                        if let Some(project) = self.model.active_project_mut() {
-                            if let Some(id) = project.active_tab {
-                                if let Some(tab) = project.tab_mut_by_id(id) {
-                                    if let lazecode_core::TabKind::File(file_tab) = &mut tab.kind {
-                                        file_tab.doc.undo();
+                        if self.runtime.terminal_focus.is_some() {
+                            // Terminal focus owns input; Cmd+Z must not undo a background file tab.
+                        } else if self
+                            .gfx
+                            .as_ref()
+                            .is_some_and(|gfx| gfx.egui_ctx.text_edit_focused())
+                        {
+                            self.pending_menu_events.push(egui::Event::Key {
+                                key: egui::Key::Z,
+                                physical_key: Some(egui::Key::Z),
+                                pressed: true,
+                                repeat: false,
+                                modifiers: egui::Modifiers {
+                                    command: true,
+                                    mac_cmd: true,
+                                    ..Default::default()
+                                },
+                            });
+                        } else if !self.runtime.blocks_input(&self.model) {
+                            if let Some(focused_id) = self.runtime.editor_focus {
+                                if let Some(project) = self.model.active_project_mut() {
+                                    if project.active_tab == Some(focused_id) {
+                                        if let Some(tab) = project.tab_mut_by_id(focused_id) {
+                                            if let lazecode_core::TabKind::File(file_tab) =
+                                                &mut tab.kind
+                                            {
+                                                file_tab.doc.undo();
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                     "redo" => {
-                        if let Some(project) = self.model.active_project_mut() {
-                            if let Some(id) = project.active_tab {
-                                if let Some(tab) = project.tab_mut_by_id(id) {
-                                    if let lazecode_core::TabKind::File(file_tab) = &mut tab.kind {
-                                        file_tab.doc.redo();
+                        if self.runtime.terminal_focus.is_some() {
+                            // Terminal focus owns input; Cmd+Shift+Z must not redo a background file tab.
+                        } else if self
+                            .gfx
+                            .as_ref()
+                            .is_some_and(|gfx| gfx.egui_ctx.text_edit_focused())
+                        {
+                            self.pending_menu_events.push(egui::Event::Key {
+                                key: egui::Key::Z,
+                                physical_key: Some(egui::Key::Z),
+                                pressed: true,
+                                repeat: false,
+                                modifiers: egui::Modifiers {
+                                    command: true,
+                                    mac_cmd: true,
+                                    shift: true,
+                                    ..Default::default()
+                                },
+                            });
+                        } else if !self.runtime.blocks_input(&self.model) {
+                            if let Some(focused_id) = self.runtime.editor_focus {
+                                if let Some(project) = self.model.active_project_mut() {
+                                    if project.active_tab == Some(focused_id) {
+                                        if let Some(tab) = project.tab_mut_by_id(focused_id) {
+                                            if let lazecode_core::TabKind::File(file_tab) =
+                                                &mut tab.kind
+                                            {
+                                                file_tab.doc.redo();
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -817,8 +873,14 @@ impl LazeApp {
                     }
                     "save-all" => self.model.queue(lazecode_core::Command::SaveAll),
                     "goto-line" => {
-                        self.model.ui.goto_line_open = true;
-                        self.model.ui.goto_line_input.clear();
+                        if !self.runtime.blocks_input(&self.model)
+                            && self.model.active_project().is_some()
+                        {
+                            self.runtime.dialog = lazecode_ui::runtime::DialogState::GoToLine {
+                                value: String::new(),
+                                error: None,
+                            };
+                        }
                     }
                     "git-commit" => {
                         self.model.ui.sidebar_visible = true;
@@ -978,6 +1040,8 @@ impl LazeApp {
                 .apply(&mut self.model, &mut self.runtime, completion);
             changed = true;
         }
+        changed |= self.jobs.retry_deferred();
+        changed |= self.jobs.apply_failures(&mut self.model, &mut self.runtime);
         self.jobs.ensure_selected_details(&mut self.model);
         changed
     }
@@ -1225,6 +1289,9 @@ impl LazeApp {
                 if !file.doc.dirty || file.doc.read_only || file.doc.lossy {
                     continue;
                 }
+                if self.jobs.saving_revision(&file.doc.path) == Some(file.doc.revision) {
+                    continue;
+                }
                 saves.push((
                     root.clone(),
                     file.doc.path.clone(),
@@ -1466,7 +1533,10 @@ impl LazeApp {
             return false;
         };
         let window = gfx.window.clone();
-        let raw_input = gfx.egui_state.take_egui_input(&window);
+        let mut raw_input = gfx.egui_state.take_egui_input(&window);
+        if !self.pending_menu_events.is_empty() {
+            raw_input.events.append(&mut self.pending_menu_events);
+        }
         let ctx = gfx.egui_ctx.clone();
         if self.runtime.fonts_dirty {
             lazecode_ui::install_fonts(&ctx, &self.model.settings);
@@ -1682,9 +1752,10 @@ impl ApplicationHandler<AppEvent> for LazeApp {
                 let had_commands = self.process_commands();
                 self.poll_jobs();
                 if self.model.should_quit {
-                    if self.jobs.has_in_flight() {
-                        // Do not kill the process in the middle of a save or
-                        // Git write; keep polling until the queue drains.
+                    // The updater runs on its own thread, outside the job
+                    // queue; it renames the app bundle while installing, so
+                    // quitting mid-install can leave a broken app.
+                    if quit_waits_for(&self.jobs, || self.runtime.update.busy()) {
                         self.wants_frame = true;
                         window.request_redraw();
                     } else {
@@ -2191,17 +2262,75 @@ mod tests {
     /// Dropped folders are opened in the bounded job pool; wait for the
     /// background tree/Git/log work before asserting on the model.
     fn wait_for_dropped_project(app: &mut LazeApp, expected: &std::path::Path) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < deadline {
+        // A cold first scan can take well over 20s on a busy CI machine;
+        // wait generously, but fail fast on a real load error and report why.
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut next_report = Instant::now();
+        let mut idle_since: Option<Instant> = None;
+        let diagnostics = |app: &LazeApp| {
+            let projects: Vec<String> = app
+                .model
+                .projects
+                .iter()
+                .map(|project| {
+                    format!(
+                        "{} (single={}, worktrees={})",
+                        project.root.display(),
+                        project.is_single_file,
+                        project.worktrees.len()
+                    )
+                })
+                .collect();
+            let toasts: Vec<String> = app
+                .model
+                .toasts
+                .iter()
+                .map(|toast| format!("{:?}: {}", toast.kind, toast.message))
+                .collect();
+            format!(
+                "expected {}, active {:?}, projects [{}], toasts [{}], jobs in flight: {}",
+                expected.display(),
+                app.model.active_project,
+                projects.join(", "),
+                toasts.join(", "),
+                app.jobs.has_pending_work()
+            )
+        };
+        loop {
             app.poll_jobs();
             if app.model.active_project().is_some_and(|project| {
                 !project.is_single_file && project.root.as_path() == expected
             }) {
                 return;
             }
+            let now = Instant::now();
+            if let Some(err) = app.model.toasts.iter().find(|toast| {
+                matches!(toast.kind, lazecode_core::ToastKind::Error)
+                    && (toast.message.contains("Cannot open")
+                        || toast.message.contains("无法打开"))
+            }) {
+                panic!(
+                    "dropped project failed to load: {} ({})",
+                    err.message,
+                    diagnostics(app)
+                );
+            }
+            if app.jobs.has_pending_work() {
+                idle_since = None;
+            } else if now.duration_since(*idle_since.get_or_insert(now))
+                > Duration::from_secs(3)
+            {
+                panic!("no load job is in flight; {}", diagnostics(app));
+            }
+            if now >= deadline {
+                panic!("timed out waiting for dropped project; {}", diagnostics(app));
+            }
+            if now >= next_report {
+                eprintln!("waiting for dropped project: {}", diagnostics(app));
+                next_report = now + Duration::from_secs(2);
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("dropped project did not finish loading");
     }
     #[test]
     fn dropped_paths_open_files_and_projects_by_batch_type() {
@@ -2316,5 +2445,41 @@ mod tests {
         std::fs::create_dir_all(&plain).unwrap();
         assert_eq!(git_fingerprint(&plain), None);
         let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    #[test]
+    fn quit_waits_for_jobs_and_the_separate_updater_thread() {
+        struct NoopNotifier;
+        impl Notifier for NoopNotifier {
+            fn notify(&self) {}
+        }
+        let mut queue = JobQueue::new(Arc::new(NoopNotifier));
+        assert!(
+            !quit_waits_for(&queue, || false),
+            "an idle app may quit normally"
+        );
+        assert!(
+            quit_waits_for(&queue, || true),
+            "a busy updater must hold the quit guard even with no job in flight"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quit.txt");
+        std::fs::write(&path, "old\n").unwrap();
+        let stamp = JobQueue::disk_stamp(&path);
+        queue.queue_save(
+            dir.path().to_path_buf(),
+            path,
+            "new\n".into(),
+            None,
+            lazecode_fs::Eol::Lf,
+            false,
+            1,
+            stamp,
+        );
+        assert!(
+            quit_waits_for(&queue, || false),
+            "an in-flight save must still hold the quit guard"
+        );
     }
 }

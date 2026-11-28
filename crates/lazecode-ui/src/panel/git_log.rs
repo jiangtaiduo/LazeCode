@@ -4,6 +4,97 @@ use super::branches::*;
 use super::commit::*;
 use super::prelude::*;
 
+/// Start of the local day containing `now`, expressed as UTC seconds.
+fn local_day_start(now: i64, gmtoff: i64) -> i64 {
+    let local = now + gmtoff;
+    local - local.rem_euclid(86_400) - gmtoff
+}
+
+/// Date-filter cutoff with the local UTC offset supplied explicitly, so the
+/// day bucketing can be tested without touching process-wide `TZ`.
+pub fn log_date_since_at(query: &lazecode_core::LogQuery, now: i64, gmtoff: i64) -> Option<i64> {
+    match query.date {
+        lazecode_core::DatePreset::All => (query.since > 0).then_some(query.since),
+        lazecode_core::DatePreset::Today => Some(local_day_start(now, gmtoff)),
+        lazecode_core::DatePreset::Week => {
+            Some(local_day_start(now, gmtoff).saturating_sub(7 * 86_400))
+        }
+        lazecode_core::DatePreset::Month => {
+            Some(local_day_start(now, gmtoff).saturating_sub(30 * 86_400))
+        }
+    }
+}
+
+/// Today/Week/Month cutoffs are anchored at local midnight. Using a rolling
+/// `now - n days` made the derived-view cache key change every second.
+pub fn log_date_since(query: &lazecode_core::LogQuery, now: i64) -> Option<i64> {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let time = now as libc::time_t;
+    let gmtoff = if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {
+        0
+    } else {
+        tm.tm_gmtoff as i64
+    };
+    log_date_since_at(query, now, gmtoff)
+}
+
+/// Delete-branch confirmation must remember whether the selected ref came
+/// from the remote section; otherwise a remote ref is deleted as a local one.
+pub fn delete_branch_dialog(
+    name: &str,
+    current: &str,
+    branches: &[lazecode_git::BranchInfo],
+) -> Option<(String, bool)> {
+    if name.is_empty() || name == current {
+        return None;
+    }
+    let remote = branches
+        .iter()
+        .find(|branch| branch.name == name)
+        .is_some_and(|branch| branch.remote);
+    Some((name.to_string(), remote))
+}
+
+/// Take an author-pick event only once its target project is known to exist.
+/// Taking it earlier silently dropped picks aimed at another project.
+pub fn take_author_pick(
+    pick: &mut Option<(usize, Option<String>)>,
+    index: usize,
+    project_count: usize,
+) -> Option<Option<String>> {
+    if index >= project_count || !pick.as_ref().is_some_and(|(target, _)| *target == index) {
+        return None;
+    }
+    pick.take().map(|(_, picked)| picked)
+}
+
+/// Shift-range anchor is the active commit, not an arbitrary first element
+/// of the multi-selection (which may be a different, stale row).
+pub fn log_shift_range(
+    visible: &[CommitInfo],
+    active: Option<&str>,
+    selected: &[String],
+    clicked: &str,
+) -> Vec<String> {
+    if visible.is_empty() {
+        return vec![clicked.to_string()];
+    }
+    let anchor = active
+        .filter(|id| visible.iter().any(|commit| &commit.id == id))
+        .or_else(|| selected.first().map(String::as_str))
+        .unwrap_or(clicked);
+    let anchor_row = visible
+        .iter()
+        .position(|commit| commit.id == anchor)
+        .unwrap_or(0);
+    let clicked_row = visible
+        .iter()
+        .position(|commit| commit.id == clicked)
+        .unwrap_or(0);
+    let (start, end) = (anchor_row.min(clicked_row), anchor_row.max(clicked_row));
+    visible[start..=end].iter().map(|commit| commit.id.clone()).collect()
+}
+
 fn paint_quad_bezier(painter: &egui::Painter, p0: Pos2, p1: Pos2, p2: Pos2, stroke: Stroke) {
     const SEGMENTS: usize = 12;
     let mut points = Vec::with_capacity(SEGMENTS + 1);
@@ -309,30 +400,11 @@ pub(super) fn draw_git_log(
     // author chip list) are recomputed only when the log, the filter or the
     // graph toggle changes: doing it per frame recompiled a regex per commit
     // and cloned lane strings for every row.
-    let date_since = match query.date {
-        lazecode_core::DatePreset::All => (query.since > 0).then_some(query.since),
-        lazecode_core::DatePreset::Today => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            Some(now - (now % 86400))
-        }
-        lazecode_core::DatePreset::Week => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            Some(now.saturating_sub(7 * 86400))
-        }
-        lazecode_core::DatePreset::Month => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            Some(now.saturating_sub(30 * 86400))
-        }
-    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let date_since = log_date_since(&query, now);
     let author_filter = query.author.trim().to_string();
     let show_graph = model.ui.git_log_show_graph;
     let cache_key = format!(
@@ -475,15 +547,9 @@ pub(super) fn draw_git_log(
             );
             if r_resp.clicked() {
                 if let Some(first) = model.projects[index].conflicts.first() {
-                    let root = model.projects[index].active_root().to_path_buf();
-                    if let Ok(c) = lazecode_git::merge_file_content(&root, &first.path) {
-                        rt.dialog = crate::runtime::DialogState::ConflictResolve {
-                            path: first.path.clone(),
-                            ours: c.ours,
-                            theirs: c.theirs,
-                            worktree: c.worktree,
-                        };
-                    }
+                    model.queue(Command::LoadConflictContent {
+                        path: first.path.clone(),
+                    });
                 }
             }
         }
@@ -866,15 +932,14 @@ pub(super) fn draw_git_log(
         button_x += author_w + 6.0;
     }
 
-    if model.ui.log_author_pick.is_some() {
-        let (pick_project, picked) = model.ui.log_author_pick.take().expect("checked above");
-        if pick_project == index {
-            if let Some(project) = model.projects.get_mut(pick_project) {
-                project.log_query.author = picked.unwrap_or_default();
-                project.log_loading = true;
-            }
-            model.queue(Command::LogFilterChanged);
+    if let Some(picked) =
+        take_author_pick(&mut model.ui.log_author_pick, index, model.projects.len())
+    {
+        if let Some(project) = model.projects.get_mut(index) {
+            project.log_query.author = picked.unwrap_or_default();
+            project.log_loading = true;
         }
+        model.queue(Command::LogFilterChanged);
     }
 
     // Date filter chip
@@ -1064,11 +1129,13 @@ pub(super) fn draw_git_log(
     }
     if del_resp.clicked() {
         if let Some(target) = model.projects[index].ref_selection.first() {
-            if target != &current_branch {
+            if let Some((name, remote)) =
+                delete_branch_dialog(target, &current_branch, &branches)
+            {
                 rt.dialog = crate::runtime::DialogState::DeleteBranch {
-                    name: target.clone(),
+                    name,
                     force: false,
-                    remote: false,
+                    remote,
                     error: None,
                 };
             }
@@ -1599,13 +1666,12 @@ pub(super) fn draw_git_log(
                             select_commit = active;
                         }
                     } else if shift && !model.projects[index].selected_commits.is_empty() {
-                        let anchor = model.projects[index].selected_commits[0].clone();
-                        let pos_anchor = filtered.iter().position(|c| c.id == anchor).unwrap_or(0);
-                        let pos_curr = filtered.iter().position(|c| c.id == commit.id).unwrap_or(0);
-                        let start = pos_anchor.min(pos_curr);
-                        let end = pos_anchor.max(pos_curr);
-                        model.projects[index].selected_commits =
-                            filtered[start..=end].iter().map(|c| c.id.clone()).collect();
+                        model.projects[index].selected_commits = log_shift_range(
+                            &filtered,
+                            model.projects[index].selected_commit.as_deref(),
+                            &model.projects[index].selected_commits,
+                            &commit.id,
+                        );
                         select_commit = Some(commit.id.clone());
                     } else {
                         let project = &mut model.projects[index];

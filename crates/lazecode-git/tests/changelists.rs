@@ -109,3 +109,32 @@ fn resolves_linked_worktree_git_dir() {
         .any(|entry| entry.path().join("lazecode-changelists.json").exists());
     assert!(found, "changelists.json must land in the real git-dir");
 }
+
+#[test]
+fn corrupt_file_is_not_overwritten_when_backup_fails() {
+    let dir = repo();
+    let path = dir.path().join(".git/lazecode-changelists.json");
+    let corrupt = b"{ this is not json";
+    std::fs::write(&path, corrupt).unwrap();
+    // A directory at the backup path makes the rename fail deterministically.
+    std::fs::create_dir(dir.path().join(".git/lazecode-changelists.json.corrupt.bak")).unwrap();
+
+    let mut lists = Changelists::open(dir.path());
+    let error = lists.assign("a.rs", "Default").unwrap_err().to_string();
+    assert!(error.contains("refusing to overwrite"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+}
+
+#[test]
+fn corrupt_file_is_backed_up_before_writes() {
+    let dir = repo();
+    let path = dir.path().join(".git/lazecode-changelists.json");
+    let corrupt = b"{ this is not json";
+    std::fs::write(&path, corrupt).unwrap();
+
+    let mut lists = Changelists::open(dir.path());
+    lists.assign("a.rs", "Feature").unwrap();
+    let backup = std::fs::read(dir.path().join(".git/lazecode-changelists.json.corrupt.bak")).unwrap();
+    assert_eq!(backup, corrupt);
+    assert_eq!(lists.list_of("a.rs"), "Feature");
+}

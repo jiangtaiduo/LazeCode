@@ -18,8 +18,14 @@ impl JobQueue {
         notifier: Option<Arc<dyn Notifier>>,
     ) {
         let key = format!("project:{}", path.display());
+        if self.in_flight.contains(&key) || self.deferred_keys.contains(&key) {
+            // The queued load will apply to the same model; a second failure
+            // toast for a deduplicated request would be misleading.
+            return;
+        }
         let path_for_job = path.clone();
-        self.spawn("project", key, move || {
+        let failure_path = path.clone();
+        let status = self.spawn("project", key, move || {
             let result =
                 ProjectState::open(path_for_job.clone(), &settings, notifier).map(Box::new);
             JobResult::ProjectLoaded {
@@ -27,6 +33,12 @@ impl JobQueue {
                 result,
             }
         });
+        if status == SpawnStatus::Disconnected {
+            self.report_failure(JobResult::ProjectLoaded {
+                path: failure_path,
+                result: Err("project load worker channel is disconnected".into()),
+            });
+        }
     }
 
     pub fn refresh_git(&mut self, root: PathBuf, _notifier: Option<Arc<dyn Notifier>>) {
@@ -36,13 +48,16 @@ impl JobQueue {
             return;
         }
         let job_root = root.clone();
-        self.spawn("git", key, move || {
+        let status = self.spawn("git", key, move || {
             let result = lazecode_git::snapshot(&job_root).map_err(|err| err.to_string());
             JobResult::GitRefreshed {
                 root: job_root,
                 result,
             }
         });
+        if status == SpawnStatus::Duplicate {
+            self.pending_git.insert(root);
+        }
     }
 
     /// Rescan one worktree's tree off the UI thread; watcher bursts coalesce
@@ -54,7 +69,7 @@ impl JobQueue {
             return;
         }
         let job_root = root.clone();
-        self.spawn("tree", key, move || {
+        let status = self.spawn("tree", key, move || {
             let tree =
                 lazecode_fs::tree::load_tree_filtered(&job_root, 20_000, Some(&ignored_patterns));
             JobResult::TreeLoaded {
@@ -62,6 +77,9 @@ impl JobQueue {
                 tree,
             }
         });
+        if status == SpawnStatus::Duplicate {
+            self.pending_trees.insert(root);
+        }
     }
 
     pub fn refresh_log(&mut self, root: PathBuf, query: lazecode_core::LogQuery, offset: usize) {
@@ -73,7 +91,7 @@ impl JobQueue {
         );
         let job_root = root.clone();
         let pending_key = (root.clone(), offset);
-        let spawned = self.spawn("log", key, move || {
+        let status = self.spawn("log", key, move || {
             let options = log_options_from_query(&query, &job_root, LOG_PAGE_SIZE, offset);
             let result = match lazecode_git::log(&job_root, options) {
                 Ok(commits) => {
@@ -90,7 +108,7 @@ impl JobQueue {
                 result,
             }
         });
-        if !spawned {
+        if status == SpawnStatus::Duplicate {
             self.pending_log.insert(pending_key);
         }
     }
@@ -98,7 +116,7 @@ impl JobQueue {
     pub fn refresh_branches(&mut self, root: PathBuf) {
         let key = format!("branches:{}", root.display());
         let job_root = root.clone();
-        let spawned = self.spawn("branches", key, move || {
+        let status = self.spawn("branches", key, move || {
             let result = lazecode_git::branches(&job_root).unwrap_or_default();
             let tags = lazecode_git::tags(&job_root).unwrap_or_default();
             JobResult::BranchesLoaded {
@@ -107,7 +125,7 @@ impl JobQueue {
                 tags,
             }
         });
-        if !spawned {
+        if status == SpawnStatus::Duplicate {
             self.pending_branches.insert(root);
         }
     }
@@ -150,7 +168,7 @@ impl JobQueue {
         let key = format!("diff:{}:{source:?}", root.display());
         let job_root = root.clone();
         let job_source = source.clone();
-        let spawned = self.spawn("diff", key.clone(), move || {
+        let status = self.spawn("diff", key.clone(), move || {
             let result = match &job_source {
                 DiffSource::Worktree { path } => {
                     lazecode_git::file_diff(&job_root, path).map_err(|err| err.to_string())
@@ -188,7 +206,7 @@ impl JobQueue {
                 result,
             }
         });
-        if !spawned {
+        if status == SpawnStatus::Duplicate {
             self.pending_diffs.insert(key);
         }
     }
@@ -197,7 +215,7 @@ impl JobQueue {
         let key = format!("cmplocal:{root:?}:{commit}");
         let job_root = root.clone();
         let job_commit = commit.clone();
-        let spawned = self.spawn("compare-local", key.clone(), move || {
+        let status = self.spawn("compare-local", key.clone(), move || {
             let result = lazecode_git::compare_commit_to_worktree(&job_root, &job_commit)
                 .map_err(|err| err.to_string());
             JobResult::CmpSessionLoaded {
@@ -208,17 +226,13 @@ impl JobQueue {
                 result,
             }
         });
-        if !spawned {
+        if status == SpawnStatus::Duplicate {
             self.pending_compare_local.insert(key);
         }
     }
     #[allow(dead_code)]
     pub fn file_diff(&mut self, root: PathBuf, path: String) {
         self.diff_source(root, DiffSource::Worktree { path });
-    }
-
-    pub fn is_saving(&self, path: &std::path::Path) -> bool {
-        self.in_flight.contains(&format!("save:{}", path.display()))
     }
 
     pub fn ensure_selected_details(&mut self, model: &mut AppModel) {

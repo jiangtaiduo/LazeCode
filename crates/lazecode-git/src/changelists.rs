@@ -20,6 +20,9 @@ struct Stored {
 pub struct Changelists {
     git_dir: PathBuf,
     data: Stored,
+    /// Set when a corrupt file could not be backed up. Writes must refuse so
+    /// the user's original assignments are never silently overwritten.
+    load_error: Option<String>,
 }
 
 impl Changelists {
@@ -36,19 +39,44 @@ impl Changelists {
             Ok(text) => match serde_json::from_str(&text) {
                 Ok(data) => data,
                 Err(_) => {
-                    // Keep the unreadable file for the user instead of
-                    // silently overwriting their changelist assignments.
+                    // Keep the unreadable file for the user. If the backup
+                    // cannot be made, remember the failure and refuse every
+                    // later write instead of replacing the original.
                     let backup = git_dir.join(format!("{FILE_NAME}.corrupt.bak"));
-                    let _ = std::fs::rename(&path, backup);
-                    Stored::default()
+                    match std::fs::rename(&path, &backup) {
+                        Ok(()) => Stored::default(),
+                        Err(error) => {
+                            log::error!("cannot back up corrupt changelist file: {error}");
+                            return Self {
+                                git_dir,
+                                data: Stored::default(),
+                                load_error: Some(format!(
+                                    "cannot back up {}: {error}",
+                                    path.display()
+                                )),
+                            };
+                        }
+                    }
                 }
             },
-            Err(_) => Stored::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Stored::default(),
+            Err(error) => {
+                log::error!("cannot read {}: {error}", path.display());
+                return Self {
+                    git_dir,
+                    data: Stored::default(),
+                    load_error: Some(format!("cannot read {}: {error}", path.display())),
+                };
+            }
         };
         if data.lists.is_empty() {
             data.lists.push(DEFAULT_LIST.to_string());
         }
-        Self { git_dir, data }
+        Self {
+            git_dir,
+            data,
+            load_error: None,
+        }
     }
 
     pub fn lists(&self) -> &[String] {
@@ -107,6 +135,11 @@ impl Changelists {
         files_of(&self.data.files, list)
     }
 
+    /// Path to this repository's persisted changelists JSON file.
+    pub fn store_path(&self) -> PathBuf {
+        self.git_dir.join(FILE_NAME)
+    }
+
     pub fn list_of(&self, path: &str) -> String {
         self.data
             .files
@@ -116,6 +149,9 @@ impl Changelists {
     }
 
     fn flush(&self) -> anyhow::Result<()> {
+        if let Some(error) = &self.load_error {
+            anyhow::bail!("refusing to overwrite changelists: {error}");
+        }
         std::fs::create_dir_all(&self.git_dir)?;
         let text = serde_json::to_string_pretty(&self.data)?;
         lazecode_fs::file::write_atomic(&self.git_dir.join(FILE_NAME), text.as_bytes())?;

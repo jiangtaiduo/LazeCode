@@ -77,7 +77,7 @@ pub fn compare_drawer(
         Pos2::new(head.right() - 70.0, head.center().y - 8.0),
         Vec2::new(16.0, 16.0),
     );
-    if icon_16(ui, "cmp-close", close_btn, Icon::X, p.text3) {
+    if icon_16(ui, theme, "cmp-close", close_btn, Icon::X, p.text3) {
         model.queue(Command::CompareClose);
         return;
     }
@@ -85,7 +85,7 @@ pub fn compare_drawer(
         Pos2::new(head.right() - 26.0, head.center().y - 9.0),
         Vec2::new(20.0, 18.0),
     );
-    if icon_16(ui, "cmp-min", min_btn, Icon::Minimize, p.text3) {
+    if icon_16(ui, theme, "cmp-min", min_btn, Icon::Minimize, p.text3) {
         if let Some(session) = model.projects[index].compare_session.as_mut() {
             session.minimized = true;
         }
@@ -109,6 +109,7 @@ pub fn compare_drawer(
     );
     if icon_16_enabled(
         ui,
+        theme,
         "cmp-swap",
         swap_btn,
         Icon::Compare,
@@ -127,6 +128,7 @@ pub fn compare_drawer(
         .is_some_and(|m| matches!(m.kind, crate::runtime::MenuKind::CompareViewOptions { .. }));
     if icon_16_active(
         ui,
+        theme,
         "cmp-view",
         view_btn,
         Icon::ViewOptions,
@@ -150,6 +152,7 @@ pub fn compare_drawer(
     let can_tree = session.group_by_dir;
     if icon_16_enabled(
         ui,
+        theme,
         "cmp-expand",
         expand_btn,
         Icon::ExpandAll,
@@ -163,6 +166,7 @@ pub fn compare_drawer(
     }
     if icon_16_enabled(
         ui,
+        theme,
         "cmp-collapse",
         collapse_btn,
         Icon::CollapseAll,
@@ -325,7 +329,7 @@ pub fn compare_drawer(
                         ui.painter(),
                         folder,
                         Icon::Folder,
-                        Color32::from_rgb(0xdc, 0xd7, 0xaa),
+                        p.text3,
                     );
                     if row.is_root {
                         let name_x = row_rect.left() + indent + 26.0;
@@ -622,38 +626,43 @@ pub(super) fn response_clicked(ui: &mut Ui, rect: Rect, key: (&'static str, Stri
 /// 20px 图标按钮（hover 填充），返回是否本帧被点击。
 pub(super) fn icon_16(
     ui: &mut Ui,
+    theme: &Theme,
     key: &'static str,
     rect: Rect,
     icon: Icon,
     color: Color32,
 ) -> bool {
-    icon_16_impl(ui, key, rect, icon, color, false, false)
+    icon_16_impl(ui, theme, key, rect, icon, color, false, false)
 }
 
 pub(super) fn icon_16_active(
     ui: &mut Ui,
+    theme: &Theme,
     key: &'static str,
     rect: Rect,
     icon: Icon,
     color: Color32,
     active: bool,
 ) -> bool {
-    icon_16_impl(ui, key, rect, icon, color, active, false)
+    icon_16_impl(ui, theme, key, rect, icon, color, active, false)
 }
 
 pub(super) fn icon_16_enabled(
     ui: &mut Ui,
+    theme: &Theme,
     key: &'static str,
     rect: Rect,
     icon: Icon,
     color: Color32,
     enabled: bool,
 ) -> bool {
-    icon_16_impl(ui, key, rect, icon, color, false, !enabled)
+    icon_16_impl(ui, theme, key, rect, icon, color, false, !enabled)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn icon_16_impl(
     ui: &mut Ui,
+    theme: &Theme,
     key: &'static str,
     rect: Rect,
     icon: Icon,
@@ -665,7 +674,7 @@ pub(super) fn icon_16_impl(
     let hover = response.hovered() && !disabled;
     if hover || active {
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(6), p_hover());
+            .rect_filled(rect, egui::CornerRadius::same(6), theme.palette.hover);
     }
     let tint = if disabled {
         color.gamma_multiply(0.4)
@@ -674,10 +683,6 @@ pub(super) fn icon_16_impl(
     };
     paint_icon(ui.painter(), rect.shrink(3.0), icon, tint);
     response.clicked() && !disabled
-}
-
-pub(super) fn p_hover() -> Color32 {
-    crate::theme::Palette::dark().hover
 }
 
 /// 小折叠箭头（10-11px）。

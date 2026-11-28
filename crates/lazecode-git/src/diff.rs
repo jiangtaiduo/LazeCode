@@ -1,8 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use gix::hash::ObjectId;
 
+use crate::filter::FilterContext;
 use crate::model::{ChangeKind, CommitDetails, FileDiff, FileStat};
 use crate::ops::{safe_worktree_join, validate_repo_path};
 use crate::status::compute_stats;
@@ -66,7 +67,8 @@ pub fn file_diff(root: &Path, path: &str) -> Result<FileDiff> {
     let old = old_entry
         .map(|entry| load_blob_capped(&repo, entry.oid))
         .unwrap_or_default();
-    let (new, exists) = worktree_file_bytes(&workdir, path)?;
+    let mut filters = FilterContext::new(&repo)?;
+    let (new, exists) = worktree_file_bytes(&workdir, path, &old, &mut filters)?;
     Ok(build_file_diff(
         path.to_string(),
         old,
@@ -88,7 +90,8 @@ pub fn index_file_diff(root: &Path, path: &str) -> Result<FileDiff> {
     let old = old_entry
         .map(|entry| load_blob_capped(&repo, entry.id))
         .unwrap_or_default();
-    let (new, exists) = worktree_file_bytes(&workdir, path)?;
+    let mut filters = FilterContext::new(&repo)?;
+    let (new, exists) = worktree_file_bytes(&workdir, path, &old, &mut filters)?;
     Ok(build_file_diff(
         path.to_string(),
         old,
@@ -98,7 +101,15 @@ pub fn index_file_diff(root: &Path, path: &str) -> Result<FileDiff> {
     ))
 }
 
-fn worktree_file_bytes(workdir: &Path, path: &str) -> Result<(Vec<u8>, bool)> {
+/// Worktree bytes in repository form, so a CRLF/ident/LFS file matches the
+/// canonical side used by status and patch application. `old` lets unchanged
+/// bytes skip filter-driver subprocesses entirely.
+fn worktree_file_bytes(
+    workdir: &Path,
+    path: &str,
+    old: &[u8],
+    filters: &mut FilterContext<'_>,
+) -> Result<(Vec<u8>, bool)> {
     let abs = safe_worktree_join(workdir, path)?;
     let metadata = std::fs::symlink_metadata(&abs);
     let exists = metadata.is_ok();
@@ -106,8 +117,21 @@ fn worktree_file_bytes(workdir: &Path, path: &str) -> Result<(Vec<u8>, bool)> {
         Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(&abs)
             .map(|target| target.to_string_lossy().into_owned().into_bytes())
             .unwrap_or_default(),
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_DIFF_BYTES as u64 => {
-            std::fs::read(&abs).unwrap_or_default()
+        Ok(meta) if meta.is_file() => {
+            if meta.len() > MAX_DIFF_BYTES as u64
+                && filters.filter_driver(path)?.as_deref() != Some("lfs")
+            {
+                Vec::new()
+            } else {
+                let data = std::fs::read(&abs).unwrap_or_default();
+                if data == old {
+                    data
+                } else if filters.filter_driver(path)?.as_deref() == Some("lfs") {
+                    filters.clean_file(path, &abs)?
+                } else {
+                    filters.clean(path, data)?
+                }
+            }
         }
         _ => Vec::new(),
     };
@@ -236,10 +260,11 @@ pub fn diff_ref_worktree(root: &Path, ref_spec: &str, path: &str) -> Result<File
     let workdir = workdir(&repo)?;
     let ref_id = resolve_commit(&repo, ref_spec)?;
     let ref_map = commit_tree_map(&repo, ref_id)?;
-
+    let mut filters = FilterContext::new(&repo)?;
     if !path.is_empty() {
         validate_repo_path(path)?;
-        let (diff, _) = diff_ref_worktree_path(&repo, &workdir, &ref_map, path)?;
+        let (diff, _) =
+            diff_ref_worktree_path(&repo, &workdir, &ref_map, path, &mut filters)?;
         return Ok(diff);
     }
 
@@ -255,32 +280,34 @@ pub fn diff_ref_worktree(root: &Path, ref_spec: &str, path: &str) -> Result<File
     };
     let head_map = head_tree_map(&repo).unwrap_or_default();
     let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
     for (path, entry) in &ref_map {
         if parent_map.get(path) != Some(entry) {
-            push_candidate(&mut candidates, path);
+            push_candidate(&mut candidates, &mut seen, path);
         }
     }
     for path in parent_map.keys() {
         if !ref_map.contains_key(path) {
-            push_candidate(&mut candidates, path);
+            push_candidate(&mut candidates, &mut seen, path);
         }
     }
     for (path, entry) in &ref_map {
         if head_map.get(path) != Some(entry) {
-            push_candidate(&mut candidates, path);
+            push_candidate(&mut candidates, &mut seen, path);
         }
     }
     for path in head_map.keys() {
         if !ref_map.contains_key(path) {
-            push_candidate(&mut candidates, path);
+            push_candidate(&mut candidates, &mut seen, path);
         }
     }
-    for change in crate::status::snapshot(root)?.changes {
-        push_candidate(&mut candidates, &change.path);
+    for change in crate::status::changed_paths(root)? {
+        push_candidate(&mut candidates, &mut seen, &change.path);
     }
 
     for candidate in candidates {
-        let (diff, changed) = diff_ref_worktree_path(&repo, &workdir, &ref_map, &candidate)?;
+        let (diff, changed) =
+            diff_ref_worktree_path(&repo, &workdir, &ref_map, &candidate, &mut filters)?;
         if changed {
             return Ok(diff);
         }
@@ -294,8 +321,8 @@ pub fn diff_ref_worktree(root: &Path, ref_spec: &str, path: &str) -> Result<File
     ))
 }
 
-fn push_candidate(candidates: &mut Vec<String>, path: &str) {
-    if !candidates.iter().any(|candidate| candidate == path) {
+fn push_candidate(candidates: &mut Vec<String>, seen: &mut HashSet<String>, path: &str) {
+    if seen.insert(path.to_string()) {
         candidates.push(path.to_string());
     }
 }
@@ -305,22 +332,13 @@ fn diff_ref_worktree_path(
     workdir: &Path,
     ref_map: &crate::tree::TreeMap,
     target_path: &str,
+    filters: &mut FilterContext<'_>,
 ) -> Result<(FileDiff, bool)> {
     let old_entry = ref_map.get(target_path);
     let old = old_entry
         .map(|entry| load_blob_capped(repo, entry.oid))
         .unwrap_or_default();
-    let abs = safe_worktree_join(workdir, target_path)?;
-    let exists = std::fs::symlink_metadata(&abs).is_ok();
-    let new = match std::fs::symlink_metadata(&abs) {
-        Ok(metadata) if metadata.file_type().is_symlink() => std::fs::read_link(&abs)
-            .map(|target| target.to_string_lossy().into_owned().into_bytes())
-            .unwrap_or_default(),
-        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_DIFF_BYTES as u64 => {
-            std::fs::read(&abs).unwrap_or_default()
-        }
-        _ => Vec::new(),
-    };
+    let (new, exists) = worktree_file_bytes(workdir, target_path, &old, filters)?;
     let changed = old_entry.is_some() != exists || old != new;
     Ok((
         build_file_diff(

@@ -296,6 +296,14 @@ impl Default for Settings {
     }
 }
 
+fn clamp_finite(value: f32, min: f32, max: f32, default: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
 impl Settings {
     /// Theme pair selected for both modes.
     pub fn skin(&self) -> ThemeSkin {
@@ -404,18 +412,19 @@ impl Settings {
         self.ui_font = self.ui_font.trim().to_string();
         self.editor.font_family = self.editor.font_family.trim().to_string();
         self.terminal.font_family = self.terminal.font_family.trim().to_string();
-        self.editor.font_size = self.editor.font_size.clamp(9.0, 24.0);
+        let defaults = Settings::default();
+        self.editor.font_size = clamp_finite(self.editor.font_size, 9.0, 24.0, defaults.editor.font_size);
         self.editor.tab_width = self.editor.tab_width.clamp(1, 8);
-        self.terminal.font_size = self.terminal.font_size.clamp(9.0, 24.0);
+        self.terminal.font_size = clamp_finite(self.terminal.font_size, 9.0, 24.0, defaults.terminal.font_size);
         self.terminal.scrollback = self.terminal.scrollback.clamp(1_000, 200_000);
         self.terminal.max_agent_consoles = self.terminal.max_agent_consoles.clamp(1, 100);
         self.terminal.graphics_cache_mb = self.terminal.graphics_cache_mb.clamp(8, 512);
-        self.sidebar_width = self.sidebar_width.clamp(180.0, 520.0);
-        self.commit_drawer_width = self.commit_drawer_width.clamp(240.0, 640.0);
-        self.compare_drawer_width = self.compare_drawer_width.clamp(240.0, 640.0);
-        self.panel_height = self.panel_height.clamp(120.0, 900.0);
-        self.compare_split = self.compare_split.clamp(20.0, 80.0);
-        self.compare_details_width = self.compare_details_width.clamp(24.0, 62.0);
+        self.sidebar_width = clamp_finite(self.sidebar_width, 180.0, 520.0, defaults.sidebar_width);
+        self.commit_drawer_width = clamp_finite(self.commit_drawer_width, 240.0, 640.0, defaults.commit_drawer_width);
+        self.compare_drawer_width = clamp_finite(self.compare_drawer_width, 240.0, 640.0, defaults.compare_drawer_width);
+        self.panel_height = clamp_finite(self.panel_height, 120.0, 900.0, defaults.panel_height);
+        self.compare_split = clamp_finite(self.compare_split, 20.0, 80.0, defaults.compare_split);
+        self.compare_details_width = clamp_finite(self.compare_details_width, 24.0, 62.0, defaults.compare_details_width);
         self.update_endpoint = self.update_endpoint.trim().to_string();
         self.update_public_key = self.update_public_key.trim().to_string();
         self.ignored_update_version = self.ignored_update_version.trim().to_string();

@@ -1,20 +1,120 @@
 //! Remote sync: push, fetch, clone and fast-forward-only pull use native gix
 //! transport; pull merge/rebase still uses `git`.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use gix::refs::transaction::{PreviousValue, RefEdit};
 
 use crate::{discover, Result};
 
-/// Run the `git` binary in `root` (non-interactive) and return trimmed
-/// stdout. Shared with the push/fetch transports.
-pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<String> {
-    let output = crate::porcelain(root)
+/// Documented network watchdog. A hung transport (including its ssh/askpass
+/// children) must never block the UI forever.
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
+
+fn timeout() -> Duration {
+    // Test hook: keeps the watchdog deterministic without waiting ten minutes.
+    std::env::var("LAZECODE_GIT_NETWORK_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(NETWORK_TIMEOUT)
+}
+
+fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // `porcelain()` puts the child in its own process group, so this also
+        // terminates credential helpers, hooks and transport children.
+        unsafe {
+            kill(-(child.id() as i32), 9);
+        }
+    }
+    let _ = child.kill();
+}
+
+/// Spawn git with piped output and bound its wait to `timeout`. Both pipes
+/// are drained on dedicated threads: `try_wait` alone would deadlock when a
+/// child fills a pipe before exiting. On expiry the whole process group is
+/// killed before reaping the child.
+fn output_with_timeout(
+    mut command: Command,
+    args: &[&str],
+    timeout: Duration,
+    label: &str,
+) -> Result<Output> {
+    let mut child = command
         .args(args)
-        .output()
-        .map_err(|err| anyhow!("git {:?} failed to spawn: {err}", args.first()))?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| anyhow!("{label} failed to spawn: {error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("{label} has no stdout pipe"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("{label} has no stderr pipe"))?;
+    let stdout_reader = std::thread::Builder::new()
+        .name("lazecode-git-stdout".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).map(|_| bytes)
+        })
+        .map_err(|error| anyhow!("{label} cannot start stdout reader: {error}"))?;
+    let stderr_reader = std::thread::Builder::new()
+        .name("lazecode-git-stderr".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        })
+        .map_err(|error| anyhow!("{label} cannot start stderr reader: {error}"))?;
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child
+            .try_wait()
+            .map_err(|error| anyhow!("{label} failed to wait: {error}"))?
+        {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                kill_process_group(&mut child);
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(anyhow!("{label} timed out after {}s", timeout.as_secs()));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| anyhow!("{label} stdout reader panicked"))?
+        .map_err(|error| anyhow!("{label} failed to read stdout: {error}"))?;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| anyhow!("{label} stderr reader panicked"))?
+        .map_err(|error| anyhow!("{label} failed to read stderr: {error}"))?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_git_with_timeout(root: &Path, args: &[&str], timeout: Duration) -> Result<String> {
+    let output = output_with_timeout(crate::porcelain(root), args, timeout, "git")?;
     if !output.status.success() {
         return Err(anyhow!(
             "{}",
@@ -23,6 +123,36 @@ pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<String> {
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
+
+/// Run the `git` binary in `root` (non-interactive) and return trimmed
+/// stdout. Shared with the push/fetch transports.
+pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<String> {
+    run_git_with_timeout(root, args, timeout())
+}
+
+/// Reject names git would interpret as options or that cannot be represented
+/// as a single ref-name component.
+fn validated_remote_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with('.')
+        || name.ends_with(".lock")
+        || name.contains("..")
+        || name.contains("@{")
+        || name.chars().any(|character| {
+            character.is_whitespace()
+                || character.is_control()
+                || matches!(character, '\\' | ':' | '?' | '*' | '[' | '~' | '^')
+        })
+    {
+        anyhow::bail!("unsuitable remote name '{name}'");
+    }
+    Ok(name)
+}
+
 
 // ---------------- remote management ----------------
 
@@ -54,25 +184,24 @@ pub fn remote_list(root: &Path) -> Result<Vec<RemoteInfo>> {
 }
 
 pub fn remote_add(root: &Path, name: &str, url: &str) -> Result<()> {
-    if name.contains(' ') || name.starts_with('-') {
-        anyhow::bail!("unsuitable remote name '{name}'");
-    }
-    run_git(root, &["remote", "add", name, url]).map(drop)
+    let name = validated_remote_name(name)?;
+    run_git(root, &["remote", "add", "--", name, url]).map(drop)
 }
 
 pub fn remote_remove(root: &Path, name: &str) -> Result<()> {
-    run_git(root, &["remote", "remove", name]).map(drop)
+    let name = validated_remote_name(name)?;
+    run_git(root, &["remote", "remove", "--", name]).map(drop)
 }
 
 pub fn remote_rename(root: &Path, from: &str, to: &str) -> Result<()> {
-    if to.contains(' ') || to.starts_with('-') {
-        anyhow::bail!("unsuitable remote name '{to}'");
-    }
+    let from = validated_remote_name(from)?;
+    let to = validated_remote_name(to)?;
     run_git(root, &["remote", "rename", from, to]).map(drop)
 }
 
 pub fn remote_set_url(root: &Path, name: &str, url: &str) -> Result<()> {
-    run_git(root, &["remote", "set-url", name, url]).map(drop)
+    let name = validated_remote_name(name)?;
+    run_git(root, &["remote", "set-url", "--", name, url]).map(drop)
 }
 
 // ---------------- sync operations ----------------
@@ -120,25 +249,13 @@ pub fn delete_remote_branch(root: &Path, full_name: &str) -> Result<String> {
     let (remote, branch) = full_name
         .split_once('/')
         .ok_or_else(|| anyhow!("remote branch must be '<remote>/<branch>'"))?;
-    if remote.is_empty()
-        || branch.is_empty()
-        || remote.starts_with('-')
-        || branch.starts_with('-')
-        || remote.chars().any(char::is_whitespace)
-        || branch.chars().any(char::is_whitespace)
+    validated_remote_name(remote)?;
+    if branch.is_empty()
+        || validated_remote_name(branch).is_err()
     {
         anyhow::bail!("unsuitable remote branch name '{full_name}'");
     }
-    let output = crate::porcelain(root)
-        .args(["push", remote, "--delete", branch])
-        .output()
-        .map_err(|err| anyhow!("git push --delete failed to spawn: {err}"))?;
-    if !output.status.success() {
-        return Err(anyhow!(
-            "{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
+    run_git(root, &["push", remote, "--delete", branch])?;
     let repo = discover(root)?;
     let tracking = format!("refs/remotes/{full_name}");
     if let Ok(reference) = repo.find_reference(tracking.as_str()) {
@@ -153,20 +270,20 @@ pub fn delete_remote_branch(root: &Path, full_name: &str) -> Result<String> {
     Ok(format!("Deleted remote branch {full_name}"))
 }
 
-/// Push every local tag to `remote`.
 pub fn push_tags(root: &Path, remote: &str) -> Result<String> {
-    if remote.is_empty() || remote.starts_with('-') || remote.chars().any(char::is_whitespace) {
-        anyhow::bail!("unsuitable remote name '{remote}'");
-    }
+    let remote = validated_remote_name(remote)?;
     run_git(root, &["push", remote, "--tags"])
 }
 
 /// Push one local tag to `remote`.
 pub fn push_tag(root: &Path, remote: &str, tag: &str) -> Result<String> {
-    if remote.is_empty() || remote.starts_with('-') || remote.chars().any(char::is_whitespace) {
-        anyhow::bail!("unsuitable remote name '{remote}'");
-    }
-    if tag.is_empty() || tag.starts_with('-') || tag.chars().any(char::is_whitespace) {
+    let remote = validated_remote_name(remote)?;
+    if tag.is_empty()
+        || tag.starts_with('-')
+        || tag.contains(':')
+        || tag.contains("..")
+        || tag.chars().any(char::is_whitespace)
+    {
         anyhow::bail!("unsuitable tag name '{tag}'");
     }
     run_git(root, &["push", remote, &format!("refs/tags/{tag}")])
@@ -194,10 +311,8 @@ pub fn fetch_all(root: &Path) -> Result<String> {
 /// Fetch one remote through the native transport (used by fast-forward pull,
 /// which then re-reads the refs the git process just updated).
 fn fetch_remote(root: &Path, name: &str) -> Result<()> {
-    if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_whitespace) {
-        anyhow::bail!("unsuitable remote name '{name}'");
-    }
-    run_git(root, &["fetch", "--prune", name]).map(drop)
+    let name = validated_remote_name(name)?;
+    run_git(root, &["fetch", "--prune", "--", name]).map(drop)
 }
 
 /// Pull the current branch's upstream using the requested mode.
@@ -205,16 +320,17 @@ pub fn pull(root: &Path, mode: PullMode) -> Result<String> {
     if mode == PullMode::FastForwardOnly {
         return pull_fast_forward(root);
     }
-    let mut args: Vec<String> = vec!["pull".into()];
-    args.push(match mode {
-        PullMode::Rebase => "--rebase".into(),
-        PullMode::Merge => "--no-rebase".into(),
+    let flag = match mode {
+        PullMode::Rebase => "--rebase",
+        PullMode::Merge => "--no-rebase",
         PullMode::FastForwardOnly => unreachable!(),
-    });
-    let output = crate::porcelain(root)
-        .args(&args)
-        .output()
-        .map_err(|err| anyhow!("git pull spawn failed: {err}"))?;
+    };
+    let output = output_with_timeout(
+        crate::porcelain(root),
+        &["pull", flag],
+        timeout(),
+        "git pull",
+    )?;
     if !output.status.success() {
         return Err(anyhow!(
             "{}",
@@ -229,6 +345,9 @@ fn pull_fast_forward(root: &Path) -> Result<String> {
     let head = repo.head()?;
     if head.is_unborn() || head.is_detached() {
         anyhow::bail!("fast-forward pull requires a checked-out branch");
+    }
+    if crate::status::snapshot(root)?.has_tracked_changes() {
+        anyhow::bail!("cannot fast-forward: working tree has uncommitted changes");
     }
     let branch = head
         .referent_name()
@@ -286,16 +405,20 @@ pub fn clone(url: &str, destination: &Path) -> Result<PathBuf> {
             anyhow::bail!("{} already exists and is not empty", destination.display());
         }
     }
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let target = destination
         .file_name()
+        .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("clone destination has no directory name"))?;
-    let output = crate::porcelain(parent)
-        .args(["clone", "--"])
-        .arg(url)
-        .arg(target)
-        .output()
-        .map_err(|err| anyhow!("git clone failed to spawn: {err}"))?;
+    let output = output_with_timeout(
+        crate::porcelain(parent),
+        &["clone", "--", url, target],
+        timeout(),
+        "git clone",
+    )?;
     if !output.status.success() {
         return Err(anyhow!(
             "{}",

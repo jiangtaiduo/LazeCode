@@ -6,6 +6,15 @@ mod commit;
 mod git_log;
 mod prelude;
 
+pub use branches::{
+    branch_dir_expanded, branch_dir_key, branch_section_expanded, branch_section_key,
+    copy_selected_refs, ref_list_cache_key,
+};
+pub use commit::commit_file_cache_key;
+pub use git_log::{
+    delete_branch_dialog, log_date_since, log_date_since_at, log_shift_range, take_author_pick,
+};
+
 pub(crate) use commit::format_commit_datetime;
 pub(crate) use git_log::draw_dag_cell;
 
@@ -319,8 +328,8 @@ pub fn draw_terminal_dock(
         draw_empty(ui, theme, body, "No consoles open");
         return;
     }
-    if rt.terminal_focus.is_none() && rt.editor_focus.is_none() {
-        rt.set_terminal_focus(active_pane);
+    if rt.terminal_focus == Some(active_pane) && rt.editor_focus.is_some() {
+        rt.editor_focus = None;
     }
     // 1 个分屏铺满；row = 左右均分，column = 上下均分（稳定版 flex 布局）。
     let pane_rects = split_pane_rects(content, pane_ids.len(), split);

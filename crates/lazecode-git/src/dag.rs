@@ -1,7 +1,7 @@
 //! Git DAG lane layout and long-span folding: deterministic prefix allocation,
 //! merge curves, jump arrows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::model::CommitInfo;
 
@@ -76,17 +76,52 @@ pub struct DagLayout {
 
 /// Compute prefix-deterministic DAG layout for all loaded commits.
 pub fn compute_graph_layout(commits: &[CommitInfo]) -> (HashMap<String, GraphRowLayout>, usize) {
+    // Commit ids can occupy several lanes after a merge, so each name maps to
+    // the set of lanes holding it rather than triggering a linear scan.
+    fn set_lane(
+        lanes: &mut [Option<String>],
+        lane_map: &mut HashMap<String, BTreeSet<usize>>,
+        free: &mut BTreeSet<usize>,
+        lane: usize,
+        value: Option<String>,
+    ) {
+        if let Some(previous) = lanes[lane].take() {
+            if let Some(occupied) = lane_map.get_mut(&previous) {
+                occupied.remove(&lane);
+                if occupied.is_empty() {
+                    lane_map.remove(&previous);
+                }
+            }
+        }
+        lanes[lane] = value.clone();
+        match value {
+            Some(name) => {
+                free.remove(&lane);
+                lane_map.entry(name).or_default().insert(lane);
+            }
+            None => {
+                free.insert(lane);
+            }
+        }
+    }
+
+    fn first_lane(lane_map: &HashMap<String, BTreeSet<usize>>, name: &str) -> Option<usize> {
+        lane_map.get(name).and_then(|lanes| lanes.iter().next().copied())
+    }
+
     let mut lanes: Vec<Option<String>> = Vec::new();
+    let mut lane_map: HashMap<String, BTreeSet<usize>> = HashMap::with_capacity(commits.len());
+    let mut free: BTreeSet<usize> = BTreeSet::new();
     let mut map = HashMap::with_capacity(commits.len());
     let mut max_lane = 0;
 
     for commit in commits {
         let h = &commit.id;
         let mut has_in_node = false;
-        let node = if let Some(idx) = lanes.iter().position(|l| l.as_deref() == Some(h.as_str())) {
+        let node = if let Some(idx) = first_lane(&lane_map, h) {
             has_in_node = true;
             idx
-        } else if let Some(empty_idx) = lanes.iter().position(|l| l.is_none()) {
+        } else if let Some(empty_idx) = free.iter().next().copied() {
             empty_idx
         } else {
             lanes.push(None);
@@ -121,13 +156,9 @@ pub fn compute_graph_layout(commits: &[CommitInfo]) -> (HashMap<String, GraphRow
         }
 
         let mut next_lanes = lanes.clone();
-        if node < next_lanes.len() {
-            next_lanes[node] = None;
-        }
+        set_lane(&mut next_lanes, &mut lane_map, &mut free, node, None);
         for &src in &ins {
-            if src < next_lanes.len() {
-                next_lanes[src] = None;
-            }
+            set_lane(&mut next_lanes, &mut lane_map, &mut free, src, None);
         }
 
         let mut outs = Vec::new();
@@ -135,27 +166,41 @@ pub fn compute_graph_layout(commits: &[CommitInfo]) -> (HashMap<String, GraphRow
         for (p_idx, parent) in parents.iter().enumerate() {
             if p_idx == 0 {
                 if node >= next_lanes.len() {
+                    let old_len = next_lanes.len();
                     next_lanes.resize(node + 1, None);
+                    free.extend(old_len..=node);
                 }
-                next_lanes[node] = Some(parent.clone());
+                set_lane(
+                    &mut next_lanes,
+                    &mut lane_map,
+                    &mut free,
+                    node,
+                    Some(parent.clone()),
+                );
                 outs.push((node, node));
-            } else if let Some(to_idx) = next_lanes
-                .iter()
-                .position(|l| l.as_deref() == Some(parent.as_str()))
+            } else if let Some(to_idx) = first_lane(&lane_map, parent)
+                .filter(|idx| next_lanes[*idx].as_deref() == Some(parent.as_str()))
             {
                 outs.push((node, to_idx));
                 if to_idx > max_lane {
                     max_lane = to_idx;
                 }
             } else {
-                let target_lane =
-                    if let Some(empty_idx) = next_lanes.iter().position(|l| l.is_none()) {
-                        empty_idx
-                    } else {
-                        next_lanes.push(None);
-                        next_lanes.len() - 1
-                    };
-                next_lanes[target_lane] = Some(parent.clone());
+                let target_lane = if let Some(empty_idx) = free.iter().next().copied() {
+                    empty_idx
+                } else {
+                    let lane = next_lanes.len();
+                    next_lanes.push(None);
+                    free.insert(lane);
+                    lane
+                };
+                set_lane(
+                    &mut next_lanes,
+                    &mut lane_map,
+                    &mut free,
+                    target_lane,
+                    Some(parent.clone()),
+                );
                 outs.push((node, target_lane));
                 if target_lane > max_lane {
                     max_lane = target_lane;
@@ -179,14 +224,47 @@ pub fn compute_graph_layout(commits: &[CommitInfo]) -> (HashMap<String, GraphRow
     (map, max_lane)
 }
 
-fn side_interaction(lay: Option<&GraphRowLayout>, lane: usize) -> bool {
-    let Some(lay) = lay else { return false };
-    if lay.ins.contains(&lane) {
-        return true;
+/// Precomputed per-commit lane sets; the folding scan asks about one lane at
+/// a time and must not walk every layout entry again.
+struct LaneIndex<'a> {
+    straight: HashMap<&'a str, HashSet<usize>>,
+    interacting: HashMap<&'a str, HashSet<usize>>,
+}
+
+impl<'a> LaneIndex<'a> {
+    fn new(commits: &'a [CommitInfo], layout: &HashMap<String, GraphRowLayout>) -> Self {
+        let mut straight: HashMap<&str, HashSet<usize>> = HashMap::with_capacity(commits.len());
+        let mut interacting: HashMap<&str, HashSet<usize>> = HashMap::with_capacity(commits.len());
+        for commit in commits {
+            if let Some(lay) = layout.get(&commit.id) {
+                straight.insert(commit.id.as_str(), lay.straight.iter().copied().collect());
+                let mut sides: HashSet<usize> = lay.ins.iter().copied().collect();
+                sides.extend(
+                    lay.outs
+                        .iter()
+                        .filter(|(from, to)| from != to)
+                        .map(|(_, to)| *to),
+                );
+                interacting.insert(commit.id.as_str(), sides);
+            }
+        }
+        Self {
+            straight,
+            interacting,
+        }
     }
-    lay.outs
-        .iter()
-        .any(|&(from, to)| to == lane && from != lane)
+
+    fn straight(&self, commit: &CommitInfo, lane: usize) -> bool {
+        self.straight
+            .get(commit.id.as_str())
+            .is_some_and(|lanes| lanes.contains(&lane))
+    }
+
+    fn interacting(&self, commit: &CommitInfo, lane: usize) -> bool {
+        self.interacting
+            .get(commit.id.as_str())
+            .is_some_and(|lanes| lanes.contains(&lane))
+    }
 }
 
 /// Compute long-span folding break arrows and omitted straight line spans.
@@ -200,15 +278,9 @@ pub fn compute_graph_breaks(
         return out;
     }
 
-    let straight_of = |idx: usize, lane: usize| -> bool {
-        layout
-            .get(&commits[idx].id)
-            .map(|lay| lay.straight.contains(&lane))
-            .unwrap_or(false)
-    };
-
-    let interact_at =
-        |idx: usize, lane: usize| -> bool { side_interaction(layout.get(&commits[idx].id), lane) };
+    let index = LaneIndex::new(commits, layout);
+    let straight_of = |idx: usize, lane: usize| -> bool { index.straight(&commits[idx], lane) };
+    let interact_at = |idx: usize, lane: usize| -> bool { index.interacting(&commits[idx], lane) };
 
     let mut max_lane = 0;
     for c in commits {
@@ -401,6 +473,7 @@ pub struct FlatBranchRow {
 
 pub fn build_branch_tree(branches: &[BranchInfo]) -> BranchTreeNode {
     let mut root = BranchTreeNode::default();
+    let mut dirs: HashMap<String, usize> = HashMap::new();
     for branch in branches {
         let parts: Vec<&str> = branch.name.split('/').filter(|p| !p.is_empty()).collect();
         if parts.is_empty() {
@@ -413,16 +486,19 @@ pub fn build_branch_tree(branches: &[BranchInfo]) -> BranchTreeNode {
                 path.push('/');
             }
             path.push_str(part);
-            let idx = if let Some(pos) = cur.subdirs.iter().position(|d| d.name == part) {
-                pos
-            } else {
-                cur.subdirs.push(BranchTreeNode {
-                    name: part.to_string(),
-                    path: path.clone(),
-                    subdirs: Vec::new(),
-                    branches: Vec::new(),
-                });
-                cur.subdirs.len() - 1
+            let idx = match dirs.get(&path) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = cur.subdirs.len();
+                    cur.subdirs.push(BranchTreeNode {
+                        name: part.to_string(),
+                        path: path.clone(),
+                        subdirs: Vec::new(),
+                        branches: Vec::new(),
+                    });
+                    dirs.insert(path.clone(), idx);
+                    idx
+                }
             };
             cur = &mut cur.subdirs[idx];
         }
@@ -491,6 +567,7 @@ pub struct FlatFileRow {
 
 pub fn build_commit_file_tree(files: &[FileStat]) -> CommitFileTreeNode {
     let mut root = CommitFileTreeNode::default();
+    let mut dirs: HashMap<String, usize> = HashMap::new();
     for file in files {
         let parts: Vec<&str> = file.path.split('/').filter(|p| !p.is_empty()).collect();
         if parts.is_empty() {
@@ -503,17 +580,20 @@ pub fn build_commit_file_tree(files: &[FileStat]) -> CommitFileTreeNode {
                 path.push('/');
             }
             path.push_str(part);
-            let idx = if let Some(pos) = cur.subdirs.iter().position(|d| d.name == part) {
-                pos
-            } else {
-                cur.subdirs.push(CommitFileTreeNode {
-                    name: part.to_string(),
-                    path: path.clone(),
-                    subdirs: Vec::new(),
-                    files: Vec::new(),
-                    total_files: 0,
-                });
-                cur.subdirs.len() - 1
+            let idx = match dirs.get(&path) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = cur.subdirs.len();
+                    cur.subdirs.push(CommitFileTreeNode {
+                        name: part.to_string(),
+                        path: path.clone(),
+                        subdirs: Vec::new(),
+                        files: Vec::new(),
+                        total_files: 0,
+                    });
+                    dirs.insert(path.clone(), idx);
+                    idx
+                }
             };
             cur = &mut cur.subdirs[idx];
         }

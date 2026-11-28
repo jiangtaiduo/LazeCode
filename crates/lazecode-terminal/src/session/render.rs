@@ -210,7 +210,11 @@ pub(super) fn fill_row(
         }
         let cell = row[Column(col)];
         let ch = cell.c();
-        if ch == '\0' && cell.content_tag() != ContentTag::Codepoint {
+        if ch == '\0'
+            && cell.content_tag() == ContentTag::Codepoint
+            && cell.style_id() == 0
+            && !cell.contains_cell_flag(CellFlags::GRAPHEME)
+        {
             continue;
         }
         let mut attrs = 0u16;
@@ -228,13 +232,13 @@ pub(super) fn fill_row(
                     for zw in &ex.zerowidth {
                         buffer.push(*zw);
                     }
-                    let (fg, bg, _) = style_of(cell, styles);
+                    let (fg, bg, style_attrs) = style_of(cell, styles);
                     *slot = CellData {
                         ch,
                         text: Some(Arc::<str>::from(buffer)),
                         fg,
                         bg,
-                        attrs,
+                        attrs: attrs | style_attrs,
                     };
                     continue;
                 }

@@ -14,6 +14,21 @@ use super::{
     PaneSplit, ProjectState, TerminalPane, TerminalTab, AGENT_COLD_BYTES, AGENT_SCROLLBACK_LINES,
     MAX_PANES_PER_TAB, MAX_TERMINALS_PER_WORKTREE, NEXT_TERMINAL,
 };
+
+/// Console cwd shared by new, split and restart: the owning checkout, or HOME
+/// for the virtual "Single files" workspace which has no checkout.
+fn terminal_cwd_for(project: &ProjectState, wt_index: usize) -> PathBuf {
+    if project.is_single_file {
+        dirs::home_dir().unwrap_or_else(|| project.worktrees[wt_index].path.clone())
+    } else {
+        project.worktrees[wt_index].path.clone()
+    }
+}
+
+fn terminal_cwd(project: &ProjectState) -> PathBuf {
+    terminal_cwd_for(project, project.active_worktree)
+}
+
 impl ProjectState {
     /// Close every terminal tab except the one that owns `pane_id`.
     pub fn close_other_terminals(&mut self, pane_id: u64) {
@@ -65,11 +80,7 @@ impl ProjectState {
         settings: &Settings,
         notifier: Option<Arc<dyn Notifier>>,
     ) -> Result<u64, String> {
-        let cwd = if self.is_single_file {
-            dirs::home_dir().unwrap_or_else(|| self.active_worktree().path.clone())
-        } else {
-            self.active_worktree().path.clone()
-        };
+        let cwd = terminal_cwd(self);
         self.open_terminal_in(cwd, command, title, kind, settings, notifier)
     }
 
@@ -138,7 +149,7 @@ impl ProjectState {
                 format!("This worktree supports at most {MAX_TERMINALS_PER_WORKTREE} consoles")
             });
         }
-        let cwd = wt.path.clone();
+        let cwd = terminal_cwd_for(self, wt_index);
         let session = spawn_pane(cwd, None, SessionKind::Shell, settings, notifier)?;
         let new_id = NEXT_TERMINAL.fetch_add(1, Ordering::Relaxed);
         let title = session.command_label.clone();
@@ -239,12 +250,13 @@ impl ProjectState {
         let Some((wt_index, tab_index, pane_index)) = self.pane_owner(id) else {
             return Err("terminal not found".into());
         };
+        let cwd = terminal_cwd_for(self, wt_index);
         let wt = &mut self.worktrees[wt_index];
         let old = &wt.terminals[tab_index].panes[pane_index];
         let command = old.spawn_command.clone();
         let title = old.title.clone();
         let kind = old.kind;
-        let session = spawn_pane(wt.path.clone(), command, kind, settings, notifier)?;
+        let session = spawn_pane(cwd, command, kind, settings, notifier)?;
         let tab = &mut wt.terminals[tab_index];
         let pane = &mut tab.panes[pane_index];
         pane.session = session;

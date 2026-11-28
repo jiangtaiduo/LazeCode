@@ -7,7 +7,7 @@ use anyhow::anyhow;
 
 use crate::Result;
 
-fn run(root: &Path, args: &[&str]) -> Result<String> {
+fn run_raw(root: &Path, args: &[&str]) -> Result<String> {
     let output = crate::porcelain(root)
         .args(args)
         .output()
@@ -17,7 +17,11 @@ fn run(root: &Path, args: &[&str]) -> Result<String> {
     if !output.status.success() {
         return Err(anyhow!("{}{}", stdout.trim(), stderr.trim()));
     }
-    Ok(stdout.trim().to_string())
+    Ok(stdout.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn run(root: &Path, args: &[&str]) -> Result<String> {
+    Ok(run_raw(root, args)?.trim().to_string())
 }
 
 // ---------------- blame ----------------
@@ -34,7 +38,7 @@ pub struct BlameLine {
 }
 
 pub fn blame(root: &Path, path: &str) -> Result<Vec<BlameLine>> {
-    let output = run(root, &["blame", "--porcelain", "--", path])?;
+    let output = run_raw(root, &["blame", "--porcelain", "--", path])?;
     // Passing structure: "<hash> <line> <n>" header; metadata until "summary";
     // entry then "	" content line; subsequent rows of the same commit print
     // only the hash header (no metadata).
@@ -151,7 +155,7 @@ pub struct SubmoduleEntry {
 }
 
 pub fn submodule_list(root: &Path) -> Result<Vec<SubmoduleEntry>> {
-    let output = run(root, &["submodule", "status", "--recursive"])?;
+    let output = run_raw(root, &["submodule", "status", "--recursive"])?;
     let mut urls = std::collections::HashMap::new();
     if let Ok(config) = run(
         root,

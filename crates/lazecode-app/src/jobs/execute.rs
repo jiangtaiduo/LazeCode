@@ -2,6 +2,13 @@
 //! background job.
 
 use super::*;
+/// The "commit and push" intent is a one-shot request: a rejected or
+/// unqueued commit must not leave the push dialog armed for a later commit.
+fn clear_commit_push_intent(model: &mut AppModel) {
+    if let Some(project) = model.active_project_mut() {
+        project.open_push_after_commit = false;
+    }
+}
 
 impl JobQueue {
     pub fn execute(&mut self, model: &mut AppModel, runtime: &mut UiRuntime, command: Command) {
@@ -238,6 +245,7 @@ impl JobQueue {
                         },
                         ToastKind::Warning,
                     );
+                    clear_commit_push_intent(model);
                     return;
                 }
                 if changes == 0 && !amend {
@@ -249,11 +257,12 @@ impl JobQueue {
                         },
                         ToastKind::Warning,
                     );
+                    clear_commit_push_intent(model);
                     return;
                 }
-                let key = format!("commit:{}", root.display());
+                let key = commit_key(&root, &paths, &excluded, &message, amend);
                 let job_root = root.clone();
-                self.spawn("commit", key, move || {
+                let status = self.spawn("commit", key, move || {
                     let result =
                         lazecode_git::commit_checked(&job_root, &paths, &excluded, &message, amend);
                     match result {
@@ -279,6 +288,17 @@ impl JobQueue {
                         },
                     }
                 });
+                if status == SpawnStatus::Disconnected {
+                    clear_commit_push_intent(model);
+                    model.toast(
+                        if zh {
+                            "提交未能启动，请重试"
+                        } else {
+                            "Commit could not be queued; please retry"
+                        },
+                        ToastKind::Error,
+                    );
+                }
             }
             Command::CommitPaths { paths, message } => {
                 let Some(project) = model.active_project() else {
@@ -303,7 +323,7 @@ impl JobQueue {
                     );
                     return;
                 }
-                let key = format!("commit-paths:{}", root.display());
+                let key = commit_paths_key(&root, &paths, &message);
                 let job_root = root.clone();
                 let message = message.clone();
                 self.spawn("commit-paths", key, move || {
@@ -609,6 +629,73 @@ impl JobQueue {
                     }
                 });
             }
+            Command::CheckoutAndRebase { branch, onto } => {
+                let Some(project) = model.active_project() else {
+                    return;
+                };
+                let dirty = project
+                    .tabs
+                    .iter()
+                    .any(|tab| matches!(tab.kind, TabKind::File(_)) && tab.is_dirty());
+                if dirty {
+                    model.toast(
+                        "Save or discard editor changes before switching branches",
+                        ToastKind::Warning,
+                    );
+                    return;
+                }
+                let root = project.active_root().to_path_buf();
+                let zh = model.settings.language.is_zh();
+                self.spawn(
+                    "checkout-rebase",
+                    format!("crb:{root:?}:{branch}:{onto}"),
+                    move || {
+                        if let Err(err) = lazecode_git::checkout_branch(&root, &branch) {
+                            return JobResult::OpDone {
+                                root,
+                                message: err.to_string(),
+                                ok: false,
+                                refresh: false,
+                                reload_files: false,
+                                clear_commit_message: false,
+                            };
+                        }
+                        let result = lazecode_git::rebase(&root, &onto);
+                        JobResult::OpDone {
+                            root,
+                            message: match &result {
+                                Ok(_) => {
+                                    if zh {
+                                        format!("已切换到 {branch} 并变基到 {onto}")
+                                    } else {
+                                        format!("Checked out {branch} and rebased onto {onto}")
+                                    }
+                                }
+                                Err(err) => err.to_string(),
+                            },
+                            ok: result.is_ok(),
+                            refresh: true,
+                            reload_files: true,
+                            clear_commit_message: false,
+                        }
+                    },
+                );
+            }
+            Command::LoadConflictContent { path } => {
+                let root = model
+                    .active_project()
+                    .map(|project| project.active_root().to_path_buf())
+                    .unwrap_or_default();
+                self.spawn(
+                    "conflict-content",
+                    format!("conflict:{root:?}:{path}"),
+                    move || {
+                        let result = lazecode_git::merge_file_content(&root, &path)
+                            .map_err(|err| err.to_string());
+                        JobResult::ConflictContentLoaded { root, path, result }
+                    },
+                );
+            }
             Command::CreateBranch {
                 name,
                 start_point,
@@ -668,7 +755,7 @@ impl JobQueue {
                 };
                 let root = project.active_root().to_path_buf();
                 let zh = model.settings.language.is_zh();
-                let key = format!("delete-branch:{}:{name}", root.display());
+                let key = delete_branch_key(&root, &name, force);
                 let job_root = root.clone();
                 self.spawn("delete-branch", key, move || {
                     let result = if force {
@@ -980,8 +1067,8 @@ impl JobQueue {
                             root: root.clone(),
                             message: err.to_string(),
                             ok: false,
-                            refresh: false,
-                            reload_files: false,
+                            refresh: true,
+                            reload_files: true,
                             clear_commit_message: false,
                         },
                     }
@@ -995,7 +1082,7 @@ impl JobQueue {
                     .unwrap_or_default();
                 self.spawn(
                     "remote-add",
-                    format!("remote-add:{root:?}:{name}"),
+                    remote_add_key(&root, &name, &url),
                     move || {
                         let result = lazecode_git::remote_add(&root, &name, &url);
                         match result {
@@ -1581,37 +1668,39 @@ impl JobQueue {
                     .unwrap_or_default();
                 let paths = paths.clone();
                 self.spawn("discard", format!("disc:{root:?}:{paths:?}"), move || {
-                    // Roll back per file; newly added files are gone, so their
-                    // tabs must be closed too.
-                    let mut first_error: Option<anyhow::Error> = None;
+                    // Roll back per file: a failure on one path must not
+                    // suppress the successful subset or hide the failed paths.
+                    let mut discarded = Vec::new();
+                    let mut failed = Vec::new();
                     for path in &paths {
-                        if let Err(err) = lazecode_git::discard_file_changes(&root, path) {
-                            if first_error.is_none() {
-                                first_error = Some(err);
-                            }
+                        match lazecode_git::discard_file_changes(&root, path) {
+                            Ok(()) => discarded.push(path.clone()),
+                            Err(err) => failed.push(format!("{path}: {err}")),
                         }
                     }
-                    match first_error {
-                        None => {
-                            let count = paths.len();
-                            JobResult::Discarded {
-                                root,
-                                paths,
-                                message: if zh {
-                                    format!("已放弃 {count} 个文件的更改")
-                                } else {
-                                    format!("Discarded changes in {count} files")
-                                },
-                            }
+                    let count = discarded.len();
+                    let message = if failed.is_empty() {
+                        if zh {
+                            format!("已放弃 {count} 个文件的更改")
+                        } else {
+                            format!("Discarded changes in {count} files")
                         }
-                        Some(err) => JobResult::OpDone {
-                            root,
-                            message: err.to_string(),
-                            ok: false,
-                            refresh: true,
-                            reload_files: false,
-                            clear_commit_message: false,
-                        },
+                    } else if zh {
+                        format!(
+                            "已放弃 {count} 个文件的更改；以下文件回滚失败：{}",
+                            failed.join("; ")
+                        )
+                    } else {
+                        format!(
+                            "Discarded changes in {count} files; failed to discard: {}",
+                            failed.join("; ")
+                        )
+                    };
+                    JobResult::Discarded {
+                        root,
+                        paths: discarded,
+                        failed,
+                        message,
                     }
                 });
             }
@@ -1787,8 +1876,12 @@ impl JobQueue {
             }
             Command::ApplyWorkspaceEdit(edit) => {
                 let zh = model.settings.language.is_zh();
+                let active_root = model
+                    .active_project()
+                    .map(|project| project.active_root().to_path_buf())
+                    .unwrap_or_default();
                 let mut changed = 0usize;
-                let mut failed: Vec<String> = Vec::new();
+                let mut disk_edits = Vec::new();
                 for (path, edits) in edit.files {
                     if edits.is_empty() {
                         continue;
@@ -1810,48 +1903,83 @@ impl JobQueue {
                             break;
                         }
                     }
-                    if applied {
-                        continue;
+                    if !applied {
+                        disk_edits.push((path, edits));
                     }
-                    // Not open: apply to the file on disk, preserving its
-                    // encoding, EOL style and BOM.
-                    match lazecode_fs::file::read_text_file(&path) {
-                        Ok(file) => {
-                            match lazecode_text::lsp::apply_text_edits(&file.text, &edits) {
-                                Ok(text) if text != file.text => {
-                                    if let Err(error) = lazecode_fs::file::write_text_file(
-                                        &path,
-                                        &text,
-                                        file.encoding,
-                                        file.eol,
-                                        file.had_bom,
-                                    ) {
-                                        failed.push(format!("{}: {error}", path.display()));
-                                    } else {
-                                        changed += 1;
+                }
+                if disk_edits.is_empty() {
+                    if changed > 0 {
+                        let message = if zh {
+                            format!("已更新 {changed} 个文件")
+                        } else {
+                            format!("Updated {changed} file(s)")
+                        };
+                        model.toast(message, ToastKind::Success);
+                    }
+                } else {
+                    let key = format!("workspace-edit:{}:{changed}:{}", active_root.display(), disk_edits.len());
+                    self.spawn("workspace-edit", key, move || {
+                        let mut disk_changed = 0usize;
+                        let mut failed: Vec<String> = Vec::new();
+                        for (path, edits) in disk_edits {
+                            // Not open: apply to the file on disk, preserving its
+                            // encoding, EOL style and BOM.
+                            match lazecode_fs::file::read_text_file(&path) {
+                                Ok(file) => {
+                                    match lazecode_text::lsp::apply_text_edits(&file.text, &edits) {
+                                        Ok(text) if text != file.text => {
+                                            if let Err(error) = lazecode_fs::file::write_text_file(
+                                                &path,
+                                                &text,
+                                                file.encoding,
+                                                file.eol,
+                                                file.had_bom,
+                                            ) {
+                                                failed.push(format!("{}: {error}", path.display()));
+                                            } else {
+                                                disk_changed += 1;
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(error) => {
+                                            failed.push(format!("{}: {error}", path.display()))
+                                        }
                                     }
                                 }
-                                Ok(_) => {}
                                 Err(error) => failed.push(format!("{}: {error}", path.display())),
                             }
                         }
-                        Err(error) => failed.push(format!("{}: {error}", path.display())),
-                    }
-                }
-                if let Some(error) = failed.first() {
-                    let message = if zh {
-                        format!("重命名部分失败: {error}")
-                    } else {
-                        format!("Rename partially failed: {error}")
-                    };
-                    model.toast(message, ToastKind::Error);
-                } else if changed > 0 {
-                    let message = if zh {
-                        format!("已更新 {changed} 个文件")
-                    } else {
-                        format!("Updated {changed} file(s)")
-                    };
-                    model.toast(message, ToastKind::Success);
+                        let total = changed + disk_changed;
+                        let ok = failed.is_empty();
+                        let message = if let Some(error) = failed.first() {
+                            if zh {
+                                format!("重命名部分失败 ({} 处错误): {error}", failed.len())
+                            } else {
+                                format!(
+                                    "Rename partially failed ({} error(s)): {error}",
+                                    failed.len()
+                                )
+                            }
+                        } else if total > 0 {
+                            if zh {
+                                format!("已更新 {total} 个文件")
+                            } else {
+                                format!("Updated {total} file(s)")
+                            }
+                        } else if zh {
+                            "没有需要更新的文件".to_string()
+                        } else {
+                            "No files changed".to_string()
+                        };
+                        JobResult::OpDone {
+                            root: active_root,
+                            message,
+                            ok,
+                            refresh: disk_changed > 0,
+                            reload_files: false,
+                            clear_commit_message: false,
+                        }
+                    });
                 }
             }
             Command::StashPush {
@@ -2580,23 +2708,23 @@ impl JobQueue {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| relative.clone());
-                let settings = model.settings.clone();
-                match lazecode_git::head_file_bytes(&root, &relative) {
-                    Ok(bytes) => {
-                        if let Some(project) = model.active_project_mut() {
-                            let label = format!("{label} (HEAD)");
-                            if let Err(err) = project.open_revision_snapshot(
-                                &root.join(&relative),
-                                &bytes,
-                                label,
-                                &settings,
-                            ) {
-                                model.toast(err, ToastKind::Error);
-                            }
+                let label = format!("{label} (HEAD)");
+                let job_root = root.clone();
+                let job_relative = relative.clone();
+                self.spawn(
+                    "repo-version",
+                    format!("repo-version:{root:?}:{relative}"),
+                    move || {
+                        let result = lazecode_git::head_file_bytes(&job_root, &job_relative)
+                            .map_err(|err| err.to_string());
+                        JobResult::RepositoryVersionLoaded {
+                            root: job_root,
+                            path: job_relative,
+                            label,
+                            result,
                         }
-                    }
-                    Err(err) => model.toast(err.to_string(), ToastKind::Error),
-                }
+                    },
+                );
             }
             Command::CherryPickStashPaths { stash, paths } => {
                 let root = model
@@ -2772,7 +2900,7 @@ impl JobQueue {
                     let key = format!("search:{}:{request_id}", root.display());
                     let job_root = root.clone();
                     let job_query = query.clone();
-                    self.spawn("search", key, move || {
+                    let status = self.spawn("search", key, move || {
                         let result = lazecode_fs::search_in_files(
                             &job_root,
                             &job_query,
@@ -2787,6 +2915,27 @@ impl JobQueue {
                             result,
                         }
                     });
+                    if status == SpawnStatus::Disconnected {
+                        // The UI set `searching` before queuing; put it back
+                        // when the worker channel is dead.
+                        if self
+                            .search_cancels
+                            .get(&root)
+                            .is_some_and(|(id, _)| *id == request_id)
+                        {
+                            self.search_cancels.remove(&root);
+                        }
+                        runtime.search.searching = false;
+                        runtime.search.searched = true;
+                        model.toast(
+                            if model.settings.language.is_zh() {
+                                "搜索未能启动，请重试"
+                            } else {
+                                "Search could not be queued; please retry"
+                            },
+                            ToastKind::Error,
+                        );
+                    }
                 }
             }
             Command::ReplaceInFiles {
@@ -2797,7 +2946,7 @@ impl JobQueue {
                 let zh = model.settings.language.is_zh();
                 if let Some(project) = model.active_project() {
                     let root = project.active_root().to_path_buf();
-                    let key = format!("replace-in-files:{}", root.display());
+                    let key = replace_key(&root, &query, &replacement, &format!("{options:?}"));
                     self.spawn("replace-in-files", key, move || {
                         let result = lazecode_fs::replace_in_files(
                             &root,
@@ -2969,40 +3118,41 @@ impl JobQueue {
                     );
                     return;
                 }
-                // 默认在当前项目的 .worktree 下，并且自动添加到 .gitignore
-                if destination.starts_with(&project_root) {
-                    let gitignore_path = project_root.join(".gitignore");
-                    let gitignore_entry = ".worktree/";
-                    let already_ignored = if gitignore_path.exists() {
-                        std::fs::read_to_string(&gitignore_path)
-                            .map(|c| {
-                                c.lines().any(|l| {
-                                    let t = l.trim();
-                                    t == ".worktree"
-                                        || t == ".worktree/"
-                                        || t == "/.worktree"
-                                        || t == "/.worktree/"
-                                })
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    if !already_ignored {
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&gitignore_path)
-                        {
-                            let _ = writeln!(f, "\n# worktree\n{}", gitignore_entry);
-                        }
-                    }
-                }
+                let append_gitignore = destination.starts_with(&project_root);
                 let key = format!("worktree-add:{}:{name}", project_root.display());
                 let job_name = name.clone();
                 let branch_clone = branch.clone();
                 self.spawn("worktree-add", key, move || {
+                    // 默认在当前项目的 .worktree 下，并且自动添加到 .gitignore
+                    if append_gitignore {
+                        let gitignore_path = project_root.join(".gitignore");
+                        let gitignore_entry = ".worktree/";
+                        let already_ignored = if gitignore_path.exists() {
+                            std::fs::read_to_string(&gitignore_path)
+                                .map(|c| {
+                                    c.lines().any(|l| {
+                                        let t = l.trim();
+                                        t == ".worktree"
+                                            || t == ".worktree/"
+                                            || t == "/.worktree"
+                                            || t == "/.worktree/"
+                                    })
+                                })
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if !already_ignored {
+                            use std::io::Write;
+                            if let Ok(mut f) = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&gitignore_path)
+                            {
+                                let _ = writeln!(f, "\n# worktree\n{}", gitignore_entry);
+                            }
+                        }
+                    }
                     let result = if branch_clone.trim().is_empty() {
                         lazecode_git::add_worktree_detached_at_head(&project_root, &destination)
                             .map_err(|err| err.to_string())
@@ -3071,59 +3221,93 @@ impl JobQueue {
                     );
                     return;
                 }
-                // Recheck right before removal; turn the failure into a
-                // force-confirmation prompt instead of a toast.
-                if !force {
-                    if let Ok(snapshot) = lazecode_git::snapshot(&worktree_path) {
-                        if !snapshot.changes.is_empty() {
-                            runtime.dialog = lazecode_ui::runtime::DialogState::RemoveWorktree {
-                                name: name.clone(),
-                                worktree_path,
-                                dirty: true,
-                                changes: snapshot.changes.len(),
-                            };
-                            return;
-                        }
-                    }
+                if force {
+                    self.finish_worktree_removal(
+                        model,
+                        runtime,
+                        project_root,
+                        name,
+                        worktree_path,
+                        true,
+                    );
+                    return;
                 }
-                // Drop consoles of the worktree being removed.
-                let terminal_ids: Vec<u64> = project
-                    .worktrees
-                    .iter()
-                    .find(|worktree| worktree.name == name)
-                    .map(|worktree| {
-                        worktree
-                            .terminals
-                            .iter()
-                            .flat_map(|tab| tab.panes.iter())
-                            .map(|pane| pane.id)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if let Some(project) = model.active_project_mut() {
-                    for id in terminal_ids {
-                        project.close_terminal(id);
-                        // `forget_terminal` covers every per-pane map and the
-                        // focus; hand-maintained subsets drift (kitty texture
-                        // caches used to leak here).
-                        runtime.forget_terminal(id);
-                    }
-                }
-                let key = format!("worktree-remove:{}:{name}", project_root.display());
+                // Snapshot on a worker: scanning a large worktree on the UI
+                // thread stalls input. `apply` decides between the force
+                // prompt and the removal once the result arrives.
+                let zh = model.settings.language.is_zh();
+                let key = format!("worktree-check:{}:{name}", project_root.display());
                 let job_name = name.clone();
-                self.spawn("worktree-remove", key, move || {
-                    let result =
-                        lazecode_git::remove_worktree(&project_root, &worktree_path, force)
-                            .map_err(|err| err.to_string());
-                    JobResult::WorktreeRemoved {
+                let job_path = worktree_path.clone();
+                let status = self.spawn("worktree-check", key, move || {
+                    let result = lazecode_git::snapshot(&job_path)
+                        .map(|snapshot| snapshot.changes.len())
+                        .map_err(|err| err.to_string());
+                    JobResult::WorktreeRemoveChecked {
                         project_root,
                         name: job_name,
+                        worktree_path: job_path,
+                        force,
                         result,
                     }
                 });
+                if status == SpawnStatus::Disconnected {
+                    model.toast(
+                        if zh {
+                            "无法检查工作树状态，未执行删除；请重试"
+                        } else {
+                            "Could not check the worktree; nothing was removed; please retry"
+                        },
+                        ToastKind::Error,
+                    );
+                }
             }
             Command::SaveWorkspace => model.save_workspace(),
             Command::Quit => model.should_quit = true,
         }
+    }
+
+    /// Close the doomed worktree's consoles and queue the actual removal.
+    /// Runs on the UI thread after the background snapshot has been checked.
+    pub(super) fn finish_worktree_removal(
+        &mut self,
+        model: &mut AppModel,
+        runtime: &mut UiRuntime,
+        project_root: PathBuf,
+        name: String,
+        worktree_path: PathBuf,
+        force: bool,
+    ) {
+        let terminal_ids: Vec<u64> = model
+            .active_project()
+            .and_then(|project| project.worktrees.iter().find(|wt| wt.name == name))
+            .map(|worktree| {
+                worktree
+                    .terminals
+                    .iter()
+                    .flat_map(|tab| tab.panes.iter())
+                    .map(|pane| pane.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(project) = model.active_project_mut() {
+            for id in terminal_ids {
+                project.close_terminal(id);
+                // `forget_terminal` covers every per-pane map and the focus;
+                // hand-maintained subsets drift (kitty texture caches leak).
+                runtime.forget_terminal(id);
+            }
+        }
+        let key = format!("worktree-remove:{}:{name}", project_root.display());
+        let job_name = name.clone();
+        self.spawn("worktree-remove", key, move || {
+            let result = lazecode_git::remove_worktree(&project_root, &worktree_path, force)
+                .map_err(|err| err.to_string());
+            JobResult::WorktreeRemoved {
+                project_root,
+                name: job_name,
+                result,
+            }
+        });
     }
 }

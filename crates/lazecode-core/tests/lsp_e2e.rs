@@ -2,10 +2,107 @@
 //! `cargo test -p lazecode-core --test lsp_e2e -- --ignored --nocapture`
 //! (needs `rust-analyzer`; not part of CI).
 
-use std::time::{Duration, Instant};
-
 use lazecode_core::lsp;
 use lazecode_core::{LspManager, ServerKey};
+use std::ffi::OsString;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+static PATH_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(unix)]
+struct PathGuard {
+    previous: Option<OsString>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl PathGuard {
+    fn set(dir: &std::path::Path) -> Self {
+        let lock = PATH_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os("PATH");
+        std::env::set_var("PATH", dir);
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PathGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var("PATH", value),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stdout_closed_while_server_alive_fails_requests_and_records_backoff() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Closes stdout immediately but stays alive: the reader sees EOF while
+    // the process exists, so this must not leave the key permanently Ready.
+    let script = bin.join("pyright-langserver");
+    std::fs::write(&script, "#!/bin/sh\nexec 1>&-\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _path_guard = PathGuard::set(&bin);
+
+    let key = ServerKey::new(dir.path(), "python");
+    let file = dir.path().join("sample.py");
+    std::fs::write(&file, "print(1)\n").unwrap();
+    let mut manager = LspManager::new(true, None);
+    let signature = 123;
+    assert!(manager.note_reconcile_signature(signature));
+    assert!(manager.ensure_server(&key), "mock python server must start");
+    manager.note_document(
+        key.clone(),
+        file.clone(),
+        "python",
+        1,
+        "print(1)".to_string(),
+    );
+
+    let mut stopped = false;
+    for _ in 0..200 {
+        manager.poll();
+        if manager.server_count() == 0 {
+            stopped = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stopped, "a closed stdout must stop the still-alive server");
+    assert!(
+        manager
+            .take_response(1)
+            .is_some_and(|response| response.is_err()),
+        "pending initialize must be failed when the reader dies"
+    );
+    assert!(
+        manager.document_needs_text(&key, &file, 1),
+        "its document must be reopened on the replacement server"
+    );
+    assert!(
+        manager.note_reconcile_signature(signature),
+        "the next frame must reconcile even with unchanged buffers"
+    );
+    assert!(
+        !manager.ensure_server(&key),
+        "the lost server must record backoff instead of respawning immediately"
+    );
+    manager.shutdown_all();
+}
+
 
 #[test]
 #[ignore = "requires rust-analyzer and cargo on PATH"]

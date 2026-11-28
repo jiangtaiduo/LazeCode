@@ -64,6 +64,56 @@ struct EditGroup {
     edits: Vec<Edit>,
     before: Cursor,
     after: Cursor,
+    /// First line touched by any edit in this group (in the buffer state
+    /// *after* the group), used to invalidate syntax state on undo/redo.
+    min_line: usize,
+}
+
+/// First line whose highlighting can change once `edits` have been applied.
+/// Edit offsets are recorded against the rope at the time of each edit; later
+/// edits before an offset shift where that edit's text ends up.
+fn min_line_for_edits(rope: &Rope, edits: &[Edit]) -> usize {
+    if edits.is_empty() {
+        return 0;
+    }
+    let deltas: Vec<i64> = edits
+        .iter()
+        .map(|edit| edit.inserted.chars().count() as i64 - edit.removed.chars().count() as i64)
+        .collect();
+    let max_offset = rope.len_chars() as i64;
+    let mut min_line = usize::MAX;
+    let descending = edits.windows(2).all(|pair| pair[0].start >= pair[1].start);
+    if descending {
+        let mut running_delta = 0i64;
+        let mut group_start = edits.last().expect("non-empty").start;
+        let mut group_delta = 0i64;
+        for (edit, delta) in edits.iter().zip(deltas.iter()).rev() {
+            if edit.start != group_start {
+                running_delta += group_delta;
+                group_start = edit.start;
+                group_delta = 0;
+            }
+            let offset = (edit.start as i64 + running_delta).clamp(0, max_offset) as usize;
+            min_line = min_line.min(rope.char_to_line(offset));
+            group_delta += *delta;
+        }
+    } else {
+        for (index, edit) in edits.iter().enumerate() {
+            let mut final_start = edit.start as i64;
+            for (later, delta) in edits[index + 1..].iter().zip(&deltas[index + 1..]) {
+                if later.start < edit.start {
+                    final_start += *delta;
+                }
+            }
+            let offset = final_start.clamp(0, max_offset) as usize;
+            min_line = min_line.min(rope.char_to_line(offset));
+        }
+    }
+    if min_line == usize::MAX {
+        0
+    } else {
+        min_line
+    }
 }
 
 /// A rope-backed editable document.
@@ -252,7 +302,7 @@ impl Document {
             }
             specs.push((start, end, edit.new_text.as_str()));
         }
-        specs.sort_by_key(|(start, _, _)| *start);
+        specs.sort_by_key(|(start, end, _)| (*start, *end));
         for pair in specs.windows(2) {
             if pair[0].1 > pair[1].0 {
                 return false;
@@ -281,6 +331,9 @@ impl Document {
         self.finish_multi_edit(undo_len, before);
         let mapped = mapped.max(0) as usize;
         self.cursor = self.cursor_at(mapped.min(self.rope.len_chars()));
+        if let Some(group) = self.undo.last_mut() {
+            group.after = self.cursor;
+        }
         self.selection = None;
         true
     }
@@ -576,12 +629,14 @@ impl Document {
         }
         let groups = self.undo.split_off(undo_len);
         let mut edits: Vec<Edit> = groups.into_iter().flat_map(|group| group.edits).collect();
+        let min_line = min_line_for_edits(&self.rope, &edits);
         edits.sort_by_key(|edit| std::cmp::Reverse(edit.start));
         let after = self.cursor;
         self.undo.push(EditGroup {
             edits,
             before,
             after,
+            min_line,
         });
     }
 
@@ -591,11 +646,15 @@ impl Document {
             Some((start, end)) => (self.rope.char_to_line(start), self.rope.char_to_line(end)),
             None => (self.cursor.line, self.cursor.line),
         };
-        let all_commented = (first..=last).all(|line| {
-            let content = self.line_content(line);
-            let trimmed = content.trim_start();
-            trimmed.starts_with(prefix) && (suffix.is_empty() || trimmed.ends_with(suffix))
-        });
+        let has_non_empty = (first..=last).any(|line| !self.line_content(line).trim().is_empty());
+        let all_commented = has_non_empty
+            && (first..=last).all(|line| {
+                let content = self.line_content(line);
+                let trimmed = content.trim_start();
+                trimmed.is_empty()
+                    || (trimmed.starts_with(prefix)
+                        && (suffix.is_empty() || trimmed.ends_with(suffix)))
+            });
         let undo_len = self.undo.len();
         let before = self.cursor;
         for line in (first..=last).rev() {
@@ -654,14 +713,17 @@ impl Document {
         let now = Instant::now();
         let merged = self.try_merge_edit(start, &removed, text, merge, now);
         if !merged {
+            let edits = vec![Edit {
+                start,
+                removed,
+                inserted: text.to_string(),
+            }];
+            let min_line = min_line_for_edits(&self.rope, &edits);
             self.undo.push(EditGroup {
-                edits: vec![Edit {
-                    start,
-                    removed,
-                    inserted: text.to_string(),
-                }],
+                edits,
                 before,
                 after,
+                min_line,
             });
             if self.undo.len() > 5_000 {
                 self.undo.remove(0);
@@ -700,6 +762,7 @@ impl Document {
                 if start == edit.start + inserted_len {
                     edit.inserted.push_str(inserted);
                     group.after = self.cursor;
+                    group.min_line = min_line_for_edits(&self.rope, &group.edits);
                     return true;
                 }
             }
@@ -710,6 +773,7 @@ impl Document {
                     next.push_str(&edit.removed);
                     edit.removed = next;
                     group.after = self.cursor;
+                    group.min_line = min_line_for_edits(&self.rope, &group.edits);
                     return true;
                 }
             }
@@ -717,6 +781,7 @@ impl Document {
                 if !removed.is_empty() && start == edit.start {
                     edit.removed.push_str(removed);
                     group.after = self.cursor;
+                    group.min_line = min_line_for_edits(&self.rope, &group.edits);
                     return true;
                 }
             }
@@ -740,8 +805,7 @@ impl Document {
         }
         self.cursor = group.before;
         self.selection = None;
-        self.highlighter
-            .invalidate_from(group.before.line.saturating_sub(1));
+        self.highlighter.invalidate_from(group.min_line);
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         self.merge_kind = MergeKind::None;
@@ -766,8 +830,7 @@ impl Document {
         }
         self.cursor = group.after;
         self.selection = None;
-        self.highlighter
-            .invalidate_from(group.after.line.saturating_sub(1));
+        self.highlighter.invalidate_from(group.min_line);
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         self.merge_kind = MergeKind::None;
@@ -871,6 +934,9 @@ impl Document {
         let cursor = self.char_index(self.cursor).min(formatted.chars().count());
         self.apply_edit(0, self.rope.len_chars(), &formatted, MergeKind::None);
         self.cursor = self.cursor_at(cursor);
+        if let Some(group) = self.undo.last_mut() {
+            group.after = self.cursor;
+        }
         self.selection = None;
         Ok(true)
     }
@@ -964,9 +1030,7 @@ impl Document {
                 let width = tab_width.max(1);
                 visual += width - (visual % width);
             } else {
-                visual += unicode_width::UnicodeWidthChar::width(ch)
-                    .unwrap_or(1)
-                    .max(1);
+                visual += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
             }
         }
         visual
@@ -1245,6 +1309,40 @@ mod comment_tests {
         assert_eq!(doc.line_content(0), "# target/");
         doc.toggle_comment();
         assert_eq!(doc.line_content(0), "target/");
+    }
+
+    #[test]
+    fn undo_and_redo_invalidate_cached_lines_from_the_edit_not_the_cursor() {
+        let mut text = String::from("fn main() {}\n");
+        for line in 1..12 {
+            text.push_str(&format!("filler-{line}\n"));
+        }
+        let mut doc = doc_at("test.rs", &text);
+        let has_keyword = |doc: &Document| {
+            doc.highlighter
+                .spans(0)
+                .iter()
+                .any(|span| span.kind == crate::syntax::TokenKind::Keyword)
+        };
+        // The caret is far below the line being edited: invalidation keyed to
+        // the caret would leave the cached first line stale after undo/redo.
+        doc.set_cursor(Cursor { line: 10, col: 0 }, false);
+        doc.ensure_highlight(0, 11);
+        assert!(has_keyword(&doc), "initial fn must be highlighted");
+
+        let edits = [crate::LspTextEdit::new(0, 0, 0, 12, "value_name = 1;")];
+        assert!(doc.apply_text_edits(&edits));
+        doc.ensure_highlight(0, 11);
+        assert!(!has_keyword(&doc), "the edited line must be re-highlighted");
+
+        assert!(doc.undo());
+        doc.ensure_highlight(0, 11);
+        assert_eq!(doc.line_content(0), "fn main() {}");
+        assert!(has_keyword(&doc), "undo left stale syntax spans on line 0");
+
+        assert!(doc.redo());
+        doc.ensure_highlight(0, 11);
+        assert!(!has_keyword(&doc), "redo left stale syntax spans on line 0");
     }
 }
 

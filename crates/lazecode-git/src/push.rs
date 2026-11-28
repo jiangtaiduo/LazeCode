@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use gix::hash::ObjectId;
 
 use crate::{discover, Result};
@@ -37,6 +37,32 @@ pub(crate) fn write_upstream(repo: &gix::Repository, branch: &str, remote: &str)
     Ok(())
 }
 
+/// Keep the remote a plain ref-name-like token so it can never be parsed as a
+/// git option or smuggled into a tracking ref path.
+fn validate_remote_name(remote: &str) -> Result<()> {
+    if remote.is_empty() {
+        bail!("remote name is empty");
+    }
+    if remote.starts_with('-') {
+        bail!("invalid remote name '{remote}': must not start with '-'");
+    }
+    if remote
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || "\\:?*[~^".contains(c))
+    {
+        bail!("invalid remote name '{remote}': contains a forbidden character");
+    }
+    if remote.starts_with('/')
+        || remote.ends_with('/')
+        || remote
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == ".." || part.ends_with(".lock"))
+    {
+        bail!("invalid remote name '{remote}': not a valid ref path");
+    }
+    Ok(())
+}
+
 pub fn push(
     root: &Path,
     remote_name: &str,
@@ -44,7 +70,7 @@ pub fn push(
     set_upstream: bool,
     force: bool,
 ) -> Result<String> {
-    // 本地快进检查（与稳定版 push 对话框一致，先给出可读的拒绝原因）。
+    validate_remote_name(remote_name)?;
     let repo = discover(root)?;
     let new: ObjectId = repo
         .find_reference(format!("refs/heads/{branch}").as_str())
@@ -76,6 +102,7 @@ pub fn push(
     if force {
         args.push("--force-with-lease".into());
     }
+    args.push("--".into());
     args.push(remote_name.to_string());
     args.push(format!("refs/heads/{branch}:refs/heads/{branch}"));
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();

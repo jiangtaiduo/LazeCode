@@ -13,6 +13,8 @@ mod menus;
 use dialogs::draw_dialog;
 use menus::draw_menu;
 
+pub use menus::shelf_rename_enabled;
+
 fn remotes_width(remotes: &[lazecode_git::RemoteInfo], available: f32) -> f32 {
     let longest = remotes
         .iter()
@@ -276,6 +278,14 @@ fn should_dismiss(ui: &Ui, rect: Rect, opened_frame: u64, current_frame: u64) ->
 fn used_worktree_branches(
     project: &lazecode_core::ProjectState,
 ) -> std::collections::HashMap<String, String> {
+    let worktrees = lazecode_git::list_worktrees(&project.root).unwrap_or_default();
+    used_worktree_branches_with(project, &worktrees)
+}
+
+fn used_worktree_branches_with(
+    project: &lazecode_core::ProjectState,
+    worktrees: &[lazecode_git::WorktreeInfo],
+) -> std::collections::HashMap<String, String> {
     let mut used = std::collections::HashMap::new();
     let main_branch = project.branch();
     if !main_branch.is_empty() && main_branch != "no branch" {
@@ -287,11 +297,9 @@ fn used_worktree_branches(
             used.insert(branch, worktree.name.clone());
         }
     }
-    if let Ok(worktrees) = lazecode_git::list_worktrees(&project.root) {
-        for worktree in worktrees {
-            if let Some(branch) = worktree.branch {
-                used.insert(branch, worktree.name);
-            }
+    for worktree in worktrees {
+        if let Some(branch) = &worktree.branch {
+            used.insert(branch.clone(), worktree.name.clone());
         }
     }
     used

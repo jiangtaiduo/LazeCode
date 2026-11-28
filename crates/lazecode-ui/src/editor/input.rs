@@ -282,14 +282,6 @@ pub(super) fn handle_editor_key(
     }
     if cmd {
         match key {
-            Key::Z => {
-                if modifiers.shift {
-                    doc.redo();
-                } else {
-                    doc.undo();
-                }
-                return true;
-            }
             Key::Y => {
                 doc.redo();
                 return true;

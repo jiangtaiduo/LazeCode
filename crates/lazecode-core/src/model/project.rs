@@ -264,8 +264,21 @@ impl ProjectState {
 
     /// Fill a folder's direct children when the bounded scan skipped them.
     pub fn ensure_tree_children(&mut self, rel: &Path, ignored_patterns: &[String]) -> bool {
-        let root = self.active_root().to_path_buf();
-        let tree = &mut self.active_worktree_mut().tree;
+        self.ensure_tree_children_at(self.active_worktree, rel, ignored_patterns)
+    }
+
+    /// Fill a specific worktree folder's direct children when the bounded scan skipped them.
+    pub fn ensure_tree_children_at(
+        &mut self,
+        wt_index: usize,
+        rel: &Path,
+        ignored_patterns: &[String],
+    ) -> bool {
+        let Some(worktree) = self.worktrees.get_mut(wt_index) else {
+            return false;
+        };
+        let root = worktree.path.clone();
+        let tree = &mut worktree.tree;
         let Some(node) = lazecode_fs::tree::find_mut(tree, rel) else {
             return false;
         };
@@ -354,24 +367,34 @@ impl ProjectState {
             self.git_loading = false;
             return;
         }
+        let root = self.active_root().to_path_buf();
         self.git_loading = true;
-        match lazecode_git::snapshot(&self.root) {
+        self.active_worktree_mut().git_loading = true;
+        match lazecode_git::snapshot(&root) {
             Ok(snapshot) => {
-                self.git = Some(snapshot);
+                self.git = Some(snapshot.clone());
                 self.git_error = None;
+                let wt = self.active_worktree_mut();
+                wt.git = Some(snapshot);
+                wt.git_error = None;
             }
             Err(err) => {
                 let message = err.to_string();
                 if is_not_a_git_repository(&message) {
                     self.git = None;
                     self.git_error = None;
+                    let wt = self.active_worktree_mut();
+                    wt.git = None;
+                    wt.git_error = None;
                 } else {
-                    self.git_error = Some(message);
+                    self.git_error = Some(message.clone());
+                    self.active_worktree_mut().git_error = Some(message);
                 }
             }
         }
         self.prune_unchecked();
         self.git_loading = false;
+        self.active_worktree_mut().git_loading = false;
     }
 
     /// Refresh the Git snapshot of one worktree by its path.
@@ -718,6 +741,9 @@ impl ProjectState {
         let Some(index) = self.worktrees.iter().position(|wt| wt.name == name) else {
             return;
         };
+        if index == 0 || self.worktrees[index].is_main {
+            return;
+        }
         let removed_path = self.worktrees[index].path.clone();
         self.worktrees.remove(index);
         self.tabs.retain(|tab| tab.worktree != removed_path);
@@ -750,11 +776,12 @@ impl ProjectState {
         let new = new.canonicalize().unwrap_or_else(|_| new.to_path_buf());
 
         // Tree-relative state belongs to the checkout that owns the renamed
-        // path; linked worktrees are not under `self.root`.
+        // path; pick the deepest prefix so nested worktrees resolve accurately.
         let owner_root = self
             .worktrees
             .iter()
-            .find(|worktree| old.starts_with(&worktree.path))
+            .filter(|worktree| old.starts_with(&worktree.path))
+            .max_by_key(|worktree| worktree.path.as_os_str().len())
             .map(|worktree| worktree.path.clone())
             .unwrap_or_else(|| self.root.clone());
         if old == new {
@@ -831,6 +858,13 @@ impl ProjectState {
         };
         changed |= retarget_set(&mut self.checked_paths);
         changed |= retarget_set(&mut self.change_selection);
+        if let Some(anchor) = self.change_anchor.clone() {
+            if let Some(updated) = retarget_relative(&anchor, old_rel.as_deref(), new_rel.as_deref())
+            {
+                changed |= updated != anchor;
+                self.change_anchor = Some(updated);
+            }
+        }
         let mut expanded = HashSet::with_capacity(self.expanded.len());
         for path in self.expanded.drain() {
             expanded

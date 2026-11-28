@@ -72,3 +72,35 @@ fn generated_patch_reverts_a_no_newline_file() {
     apply_patch(dir.path(), &patch, false, true).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"");
 }
+
+#[test]
+fn crlf_patch_body_applies_without_carriage_returns() {
+    let dir = repo();
+    let patch = "diff --git a/a.txt b/a.txt\r\n--- a/a.txt\r\n+++ b/a.txt\r\n@@ -1,3 +1,3 @@\r\n one\r\n-two\r\n+TWO\r\n three\r\n";
+    apply_patch(dir.path(), patch, false, false).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "one\nTWO\nthree\n"
+    );
+}
+
+#[test]
+fn hunk_context_outside_search_window_is_rejected() {
+    let dir = repo();
+    let mut content = String::new();
+    for line in 1..=200 {
+        if line == 150 {
+            content.push_str("unique-target\n");
+        } else {
+            content.push_str(&format!("line-{line}\n"));
+        }
+    }
+    std::fs::write(dir.path().join("a.txt"), &content).unwrap();
+    // The patch claims line 100, but its only match is 50 lines further down.
+    let patch = "--- a/a.txt\n+++ b/a.txt\n@@ -100,1 +100,1 @@\n unique-target\n+WRONG\n";
+    let error = apply_patch(dir.path(), patch, false, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("does not apply"), "{error}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), content);
+}

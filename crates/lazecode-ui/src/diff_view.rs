@@ -412,15 +412,21 @@ pub fn draw_unified(
                 body.top() + (offset_frac + frac).min(1.0) * body.height(),
             ),
         );
-        painter.rect_filled(
-            band,
-            0.0,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-        );
+        let viewport_fill = if theme.dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+        } else {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 14)
+        };
+        let viewport_stroke = if theme.dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+        } else {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 36)
+        };
+        painter.rect_filled(band, 0.0, viewport_fill);
         painter.rect_stroke(
             band,
             0.0,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+            Stroke::new(1.0, viewport_stroke),
             StrokeKind::Inside,
         );
     }

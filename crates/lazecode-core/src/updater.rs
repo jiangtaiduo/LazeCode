@@ -25,7 +25,7 @@ pub use install::*;
 use fetch::{current_os_version, ensure_platform, open_source, read_limited};
 use install::{create_new_no_follow, open_no_follow, private_dir, temp_path, TempTree};
 #[cfg(test)]
-use install::{install_with, prune_bundle_backups, verify_and_install_with};
+use install::{install_with, prune_bundle_backups};
 use version::{compare_versions, Version};
 
 use std::cmp::Ordering;

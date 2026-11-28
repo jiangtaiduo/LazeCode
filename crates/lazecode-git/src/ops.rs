@@ -1,4 +1,5 @@
 use std::path::{Component, Path, PathBuf};
+use std::collections::BTreeSet;
 
 use gix::bstr::ByteSlice;
 use gix::hash::ObjectId;
@@ -65,8 +66,9 @@ fn open_index_impl(repo: &gix::Repository, allow_unmerged: bool) -> Result<gix::
     Ok(file)
 }
 
-/// Reject absolute, `..` and other non-normal components before joining onto
-/// the worktree. Git paths use `/`; on Unix `\` is a legal filename char.
+/// Reject absolute, `..`, other non-normal components and Git internals
+/// before joining onto the worktree. Git paths use `/`; on Unix `\` is a
+/// legal filename char.
 pub(crate) fn validate_repo_path(path: &str) -> Result<PathBuf> {
     let relative = Path::new(path);
     if relative.as_os_str().is_empty() || relative.is_absolute() {
@@ -78,7 +80,32 @@ pub(crate) fn validate_repo_path(path: &str) -> Result<PathBuf> {
     {
         anyhow::bail!("refusing non-normal repository path {path:?}");
     }
+    // Git itself never allows paths inside its own administrative directory;
+    // a case-insensitive match closes the loophole on case-folding volumes.
+    if relative.components().any(|component| {
+        component
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(".git")
+    }) {
+        anyhow::bail!("refusing to write inside the repository metadata: {path:?}");
+    }
     Ok(relative.to_path_buf())
+}
+
+/// Like [`validate_repo_path`], but also rejects paths that resolve inside
+/// the repository's git dir (or its common dir, for linked worktrees),
+/// including via a symlinked ancestor.
+pub(crate) fn validate_repo_path_in(repo: &gix::Repository, path: &str) -> Result<PathBuf> {
+    let relative = validate_repo_path(path)?;
+    let candidate = workdir(repo)?.join(&relative);
+    let resolved = crate::filter::canonical_existing_prefix(&candidate)?;
+    let git_dir = std::fs::canonicalize(repo.git_dir())?;
+    let common_dir = std::fs::canonicalize(repo.common_dir())?;
+    if resolved.starts_with(&git_dir) || resolved.starts_with(&common_dir) {
+        anyhow::bail!("refusing to write inside Git metadata via '{path}'");
+    }
+    Ok(relative)
 }
 
 /// Verify every existing component below `workdir` is a real directory, not a
@@ -141,11 +168,29 @@ pub(crate) fn ensure_no_untracked_overwrite(
 }
 
 fn ensure_safe_ancestors(workdir: &Path, path: &str) -> Result<()> {
+    ensure_safe_ancestors_ignoring(workdir, path, &BTreeSet::new())
+}
+
+/// Like [`ensure_safe_ancestors`], but skips components that the checkout
+/// itself will remove as part of a file↔directory switch.
+fn ensure_safe_ancestors_ignoring(
+    workdir: &Path,
+    path: &str,
+    ignored: &BTreeSet<String>,
+) -> Result<()> {
     let relative = validate_repo_path(path)?;
     let mut current = workdir.to_path_buf();
     let components: Vec<_> = relative.components().collect();
-    for component in components.iter().take(components.len().saturating_sub(1)) {
+    for (index, component) in components
+        .iter()
+        .enumerate()
+        .take(components.len().saturating_sub(1))
+    {
         current.push(component.as_os_str());
+        let prefix: PathBuf = components[..=index].iter().collect();
+        if ignored.contains(&prefix.to_string_lossy().to_string()) {
+            continue;
+        }
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() {
@@ -161,11 +206,58 @@ fn ensure_safe_ancestors(workdir: &Path, path: &str) -> Result<()> {
                     );
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => anyhow::bail!("cannot inspect {}: {err}", current.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(())
+}
+
+/// True when `dir` contains no file or symlink outside `tracked`. Empty or
+/// absent directories are safe to replace with a file.
+fn directory_only_tracked(workdir: &Path, dir: &str, tracked: &BTreeSet<String>) -> Result<bool> {
+    fn walk(workdir: &Path, current: &Path, tracked: &BTreeSet<String>) -> Result<bool> {
+        let entries = match std::fs::read_dir(current) {
+            Ok(entries) => entries,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(20) =>
+            {
+                return Ok(true)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            let relative = path
+                .strip_prefix(workdir)
+                .map_err(|error| anyhow::anyhow!("cannot inspect {}: {error}", path.display()))?
+                .to_string_lossy()
+                .to_string();
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                if !walk(workdir, &path, tracked)? {
+                    return Ok(false);
+                }
+            } else if !tracked.contains(&relative) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    let start = workdir.join(validate_repo_path(dir)?);
+    match std::fs::symlink_metadata(&start) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Ok(false),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(20) =>
+        {
+            return Ok(true)
+        }
+        Err(error) => return Err(error.into()),
+    }
+    walk(workdir, &start, tracked)
 }
 
 pub(crate) fn remove_empty_parents(workdir: &Path, relative: &Path) {
@@ -224,14 +316,39 @@ impl<'repo> IndexLock<'repo> {
 /// Restore a pre-operation index through the git lock protocol so a
 /// concurrent writer cannot be clobbered by a rollback.
 pub(crate) fn restore_index(repo: &gix::Repository, old_index: Option<Vec<u8>>) {
+    let fail = gix::lock::acquire::Fail::Immediately;
     match old_index {
         Some(bytes) => {
-            if let Err(error) = lazecode_fs::file::write_atomic_locked(&repo.index_path(), &bytes) {
+            let result = (|| -> Result<()> {
+                let mut lock =
+                    gix::lock::File::acquire_to_update_resource(repo.index_path(), fail, None, 0)?;
+                std::io::Write::write_all(&mut lock, &bytes)?;
+                lock.commit().map_err(|error| error.error)?;
+                Ok(())
+            })();
+            if let Err(error) = result {
                 log::error!("index rollback failed: {error}");
             }
         }
         None => {
-            let _ = std::fs::remove_file(repo.index_path());
+            // Holding the lock marker is enough: readers see no index and
+            // concurrent writers cannot publish one while we remove it.
+            let result = (|| -> Result<()> {
+                let _lock = gix::lock::Marker::acquire_to_hold_resource(
+                    repo.index_path(),
+                    fail,
+                    None,
+                    0,
+                )?;
+                match std::fs::remove_file(repo.index_path()) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error.into()),
+                }
+            })();
+            if let Err(error) = result {
+                log::error!("index removal rollback failed: {error}");
+            }
         }
     }
 }
@@ -271,7 +388,7 @@ fn stage_state(
     let (mut state, _) = file.into_parts();
     let mut filters = crate::filter::FilterContext::new(repo)?;
     for path in paths {
-        validate_repo_path(path)?;
+        validate_repo_path_in(repo, path)?;
         let abs = safe_worktree_join(workdir, path)?;
         let meta = match std::fs::symlink_metadata(&abs) {
             Ok(meta) => meta,
@@ -342,8 +459,10 @@ pub fn unstage(root: &Path, paths: &[String]) -> Result<()> {
     let file = lock.open()?;
     let index_path = lock.path();
     let (mut state, _) = file.into_parts();
+    let mut pending_inserts = Vec::new();
+    let mut inserted_paths = std::collections::HashSet::new();
     for path in paths {
-        validate_repo_path(path)?;
+        validate_repo_path_in(&repo, path)?;
         if state.entries().iter().any(|entry| {
             entry.mode == Mode::COMMIT && entry.path(&state).as_bytes() == path.as_bytes()
         }) {
@@ -358,14 +477,8 @@ pub fn unstage(root: &Path, paths: &[String]) -> Result<()> {
                     current.id = entry.oid;
                     current.mode = mode;
                     current.stat = Stat::default();
-                } else {
-                    state.dangerously_push_entry(
-                        Stat::default(),
-                        entry.oid,
-                        Flags::empty(),
-                        mode,
-                        path.as_str().into(),
-                    );
+                } else if inserted_paths.insert(path.as_str()) {
+                    pending_inserts.push((entry.oid, mode, path.as_str()));
                 }
             }
             None => {
@@ -374,6 +487,9 @@ pub fn unstage(root: &Path, paths: &[String]) -> Result<()> {
                 });
             }
         }
+    }
+    for (oid, mode, path) in pending_inserts {
+        state.dangerously_push_entry(Stat::default(), oid, Flags::empty(), mode, path.into());
     }
     state.remove_tree();
     state.sort_entries();
@@ -441,7 +557,7 @@ fn commit_checked_inner(
     let mut tree_map = head_tree_map(&repo)?;
     let mut filters = crate::filter::FilterContext::new(&repo)?;
     for path in paths {
-        validate_repo_path(path)?;
+        validate_repo_path_in(&repo, path)?;
         let abs = safe_worktree_join(&workdir, path)?;
         let meta = match std::fs::symlink_metadata(&abs) {
             Ok(meta) => meta,
@@ -512,8 +628,10 @@ fn commit_checked_inner(
 
     // Make the checked paths clean relative to the new HEAD while leaving
     // every other index entry (including staged files) exactly as it was.
+    let mut pending_inserts = Vec::new();
+    let mut inserted_paths = std::collections::HashSet::new();
     for path in paths {
-        validate_repo_path(path)?;
+        validate_repo_path_in(&repo, path)?;
         let committed = tree_map.get(path);
         let existing =
             real_state.entry_index_by_path_and_stage(path.as_str().into(), Stage::Unconflicted);
@@ -525,19 +643,22 @@ fn commit_checked_inner(
                 current.stat = Stat::default();
             }
             (Some(entry), None) => {
-                real_state.dangerously_push_entry(
-                    Stat::default(),
-                    entry.oid,
-                    Flags::empty(),
-                    Mode::from_bits_truncate(entry.mode),
-                    path.as_str().into(),
-                );
+                if inserted_paths.insert(path.as_str()) {
+                    pending_inserts.push((
+                        entry.oid,
+                        Mode::from_bits_truncate(entry.mode),
+                        path.as_str(),
+                    ));
+                }
             }
             (None, Some(index)) => {
                 real_state.remove_entry_at_index(index);
             }
             (None, None) => {}
         }
+    }
+    for (oid, mode, path) in pending_inserts {
+        real_state.dangerously_push_entry(Stat::default(), oid, Flags::empty(), mode, path.into());
     }
     real_state.remove_tree();
     real_state.sort_entries();
@@ -846,6 +967,9 @@ pub(crate) struct CheckoutBackup {
     workdir: PathBuf,
     dir: PathBuf,
     entries: Vec<(PathBuf, BackupKind)>,
+    /// Paths whose type changes during this checkout; ancestor checks must
+    /// skip them because they are removed or created by the checkout itself.
+    switched: BTreeSet<String>,
 }
 
 impl CheckoutBackup {
@@ -853,6 +977,15 @@ impl CheckoutBackup {
         repo: &gix::Repository,
         workdir: &Path,
         paths: impl Iterator<Item = &'a String>,
+    ) -> Result<Self> {
+        Self::capture_with(repo, workdir, paths, &BTreeSet::new())
+    }
+
+    fn capture_with<'a>(
+        repo: &gix::Repository,
+        workdir: &Path,
+        paths: impl Iterator<Item = &'a String>,
+        switched: &BTreeSet<String>,
     ) -> Result<Self> {
         let unique: std::collections::BTreeSet<&String> = paths.collect();
         let stamp = std::time::SystemTime::now()
@@ -865,7 +998,8 @@ impl CheckoutBackup {
         std::fs::create_dir_all(&dir)?;
         let mut entries = Vec::with_capacity(unique.len());
         for (index, path) in unique.into_iter().enumerate() {
-            let abs = safe_worktree_join(workdir, path)?;
+            let _ = validate_repo_path_in(repo, path)?;
+            let abs = Self::join(workdir, path, switched)?;
             let kind = match std::fs::symlink_metadata(&abs) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     BackupKind::Symlink(std::fs::read_link(&abs)?)
@@ -880,7 +1014,12 @@ impl CheckoutBackup {
                     }
                 }
                 Ok(_) => BackupKind::Directory,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => BackupKind::Missing,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(20) =>
+                {
+                    BackupKind::Missing
+                }
                 Err(error) => anyhow::bail!("cannot stat '{path}': {error}"),
             };
             entries.push((PathBuf::from(path), kind));
@@ -889,12 +1028,61 @@ impl CheckoutBackup {
             workdir: workdir.to_path_buf(),
             dir,
             entries,
+            switched: switched.clone(),
         })
     }
 
+    fn join(workdir: &Path, path: &str, switched: &BTreeSet<String>) -> Result<PathBuf> {
+        let relative = validate_repo_path(path)?;
+        let components: Vec<_> = relative.components().collect();
+        let mut current = workdir.to_path_buf();
+        for (index, component) in components.iter().enumerate() {
+            current.push(component.as_os_str());
+            let prefix: PathBuf = components[..=index].iter().collect();
+            if switched.contains(&prefix.to_string_lossy().to_string()) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&current) {
+                Ok(metadata) if index + 1 < components.len() => {
+                    if metadata.file_type().is_symlink() {
+                        anyhow::bail!(
+                            "refusing to write through symlink {} while checking out {path}",
+                            current.display()
+                        );
+                    }
+                    if !metadata.is_dir() {
+                        anyhow::bail!(
+                            "{} is not a directory while checking out {path}",
+                            current.display()
+                        );
+                    }
+                }
+                Ok(metadata) if metadata.is_dir() => {
+                    anyhow::bail!(
+                        "refusing to replace directory {} with a file",
+                        current.display()
+                    );
+                }
+                Ok(metadata)
+                    if !metadata.is_file() && !metadata.file_type().is_symlink() =>
+                {
+                    anyhow::bail!("refusing to replace non-regular file {}", current.display());
+                }
+                Ok(_) => {}
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(20) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(workdir.join(relative))
+    }
+
     pub(crate) fn restore(&self) -> Result<()> {
+        // Pass 1 (deepest-first): remove newly created paths (`Missing`) and
+        // any non-directory blocker where a backed-up directory must live.
         for (path, kind) in self.entries.iter().rev() {
-            let abs = safe_worktree_join(&self.workdir, &path.to_string_lossy())?;
+            let abs = Self::join(&self.workdir, &path.to_string_lossy(), &self.switched)?;
             match kind {
                 BackupKind::Missing => {
                     if let Ok(metadata) = std::fs::symlink_metadata(&abs) {
@@ -905,22 +1093,61 @@ impl CheckoutBackup {
                         }
                     }
                 }
+                BackupKind::Directory => {
+                    if let Ok(metadata) = std::fs::symlink_metadata(&abs) {
+                        if !metadata.is_dir() {
+                            std::fs::remove_file(&abs)?;
+                        }
+                    }
+                }
+                BackupKind::File { .. } | BackupKind::Symlink(_) => {}
+            }
+        }
+        // Pass 2 (top-down): recreate directories first, then restore files and
+        // symlinks without ever following an existing symlink at the target.
+        for (path, kind) in &self.entries {
+            let abs = Self::join(&self.workdir, &path.to_string_lossy(), &self.switched)?;
+            match kind {
+                BackupKind::Missing => {}
+                BackupKind::Directory => {
+                    std::fs::create_dir_all(&abs)?;
+                }
                 BackupKind::File { copy, mode } => {
                     if let Some(parent) = abs.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    if abs.is_dir() {
-                        let _ = std::fs::remove_dir(&abs);
+                    match std::fs::symlink_metadata(&abs) {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            std::fs::remove_file(&abs)?;
+                        }
+                        Ok(metadata) if metadata.is_dir() => {
+                            if self.switched.contains(&path.to_string_lossy().to_string()) {
+                                std::fs::remove_dir_all(&abs)?;
+                            } else {
+                                let _ = std::fs::remove_dir(&abs);
+                            }
+                        }
+                        _ => {}
                     }
                     std::fs::copy(copy, &abs)?;
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(*mode))?;
                 }
                 BackupKind::Symlink(target) => {
-                    let _ = std::fs::remove_file(&abs);
+                    if let Some(parent) = abs.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    match std::fs::symlink_metadata(&abs) {
+                        Ok(metadata) if metadata.is_dir() => {
+                            let _ = std::fs::remove_dir_all(&abs);
+                        }
+                        Ok(_) => {
+                            let _ = std::fs::remove_file(&abs);
+                        }
+                        Err(_) => {}
+                    }
                     std::os::unix::fs::symlink(target, &abs)?;
                 }
-                BackupKind::Directory => {}
             }
         }
         Ok(())
@@ -964,8 +1191,8 @@ pub fn checkout_branch(root: &Path, name: &str) -> Result<()> {
                     );
                 }
                 create_local_ref(&repo, short, target, name)?;
-                if let Err(error) = crate::push::write_upstream(&repo, short, remote)
-                    .and_then(|_| checkout_branch(root, short))
+                if let Err(error) = checkout_branch(root, short)
+                    .and_then(|_| crate::push::write_upstream(&repo, short, remote))
                 {
                     let _ = repo.edit_reference(RefEdit::delete(
                         format!("refs/heads/{short}").try_into()?,
@@ -1019,7 +1246,7 @@ pub fn checkout_branch(root: &Path, name: &str) -> Result<()> {
     }
     let target_map = commit_tree_map(&repo, target_id)?;
     let head_map = head_tree_map(&repo)?;
-    let old_index = repo.open_index()?;
+    let old_index = open_index(&repo)?;
     if old_index
         .entries()
         .iter()
@@ -1029,23 +1256,50 @@ pub fn checkout_branch(root: &Path, name: &str) -> Result<()> {
     }
     let old_map = index_map(&old_index);
 
-    // Validate every path before mutating anything. This rejects `..`,
-    // absolute paths, and symlinked ancestors that would escape the worktree.
-    for path in target_map.keys().chain(old_map.keys()) {
-        ensure_safe_ancestors(&workdir, path)?;
+    // A tracked file can become a directory (and vice versa). Those paths
+    // must not trip the ancestor/overwrite guards: the checkout removes the
+    // old files first, but only when everything inside a replaced directory
+    // is tracked, so untracked content is never discarded.
+    let mut owned: BTreeSet<String> = old_map.keys().chain(head_map.keys()).cloned().collect();
+    let mut switched = BTreeSet::new();
+    for target in target_map.keys() {
+        for old in &owned {
+            if old.len() < target.len()
+                && target.starts_with(old)
+                && target.as_bytes()[old.len()] == b'/'
+                && match std::fs::symlink_metadata(workdir.join(old)) {
+                    Ok(metadata) => metadata.file_type().is_file(),
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                }
+            {
+                // A tracked symlink is not a plain file: replacing it with a
+                // directory must still trip the symlink ancestor guard so a
+                // tracked link cannot redirect writes outside the worktree.
+                switched.insert(old.clone());
+            }
+        }
+        if !owned.contains(target) && directory_only_tracked(&workdir, target, &owned)? {
+            owned.insert(target.clone());
+            for old in old_map.keys() {
+                if old.len() > target.len()
+                    && old.starts_with(target)
+                    && old.as_bytes()[target.len()] == b'/'
+                {
+                    switched.insert(target.clone());
+                }
+            }
+        }
     }
-    ensure_no_untracked_overwrite(&workdir, &target_map, |path| {
-        old_map.contains_key(path) || head_map.contains_key(path)
-    })?;
+    for path in target_map.keys().chain(old_map.keys()) {
+        ensure_safe_ancestors_ignoring(&workdir, path, &switched)?;
+    }
+    ensure_no_untracked_overwrite(&workdir, &target_map, |path| owned.contains(path))?;
 
     // Hold the index lock from here through the index write: a concurrent
     // stage must not be folded into this checkout from a stale snapshot.
     let lock = IndexLock::acquire(&repo)?;
-
-    // Delete stale paths, then prune empty dirs; this handles file↔directory
-    // changes without removing untracked content. Paths touched are recorded
-    // so a failure restores the pre-checkout tree.
-    let backup = CheckoutBackup::capture(&repo, &workdir, old_map.keys().chain(target_map.keys()))?;
+    let backup =
+        CheckoutBackup::capture_with(&repo, &workdir, old_map.keys().chain(target_map.keys()), &switched)?;
     let old_index_bytes = std::fs::read(repo.index_path()).ok();
     let old_head = repo
         .head_id()
@@ -1058,9 +1312,13 @@ pub fn checkout_branch(root: &Path, name: &str) -> Result<()> {
             if target_map.contains_key(path) {
                 continue;
             }
-            let relative = validate_repo_path(path)?;
+            let relative = validate_repo_path_in(&repo, path)?;
             let abs = workdir.join(&relative);
             match std::fs::symlink_metadata(&abs) {
+                Ok(metadata) if metadata.is_dir() && switched.contains(path) => {
+                    std::fs::remove_dir_all(&abs)?;
+                    remove_empty_parents(&workdir, &relative);
+                }
                 Ok(metadata) if metadata.is_dir() => {
                     anyhow::bail!(
                         "refusing to remove directory {} while switching branches",
@@ -1116,6 +1374,8 @@ fn _blob(repo: &gix::Repository, id: ObjectId) -> Vec<u8> {
 }
 
 /// Rename a local branch in place (`branch -m`). Refuses if the target exists.
+/// Every ref edit is prepared in one transaction, so a failed lock on any of
+/// them leaves the old branch, the new branch and HEAD untouched.
 pub fn rename_branch(root: &Path, from: &str, to: &str) -> Result<String> {
     let from = from.trim();
     let to = to.trim();
@@ -1137,26 +1397,28 @@ pub fn rename_branch(root: &Path, from: &str, to: &str) -> Result<String> {
         .map(|id| id.to_owned())
         .ok_or_else(|| anyhow::anyhow!("branch '{from}' has no target"))?;
     let log = format!("branch: renamed {from} to {to}");
-    repo.edit_reference(RefEdit::update(
-        to_full.clone(),
-        target,
-        PreviousValue::MustNotExist,
-        log.as_str(),
-    ))?;
-    repo.edit_reference(RefEdit::delete(from_full, PreviousValue::MustExist))?;
+    let mut edits = vec![
+        RefEdit::update(
+            to_full.clone(),
+            Target::Object(target),
+            PreviousValue::MustNotExist,
+            log.as_str(),
+        ),
+        RefEdit::delete(from_full, PreviousValue::MustExist),
+    ];
     // HEAD points at the old branch name; retarget it when we renamed the
     // currently checked-out branch.
     if head_branch_name(&repo).as_deref() == Some(from) {
-        let head_ref: FullName = "HEAD".try_into()?;
         let mut edit = RefEdit::update(
-            head_ref,
+            "HEAD".try_into()?,
             Target::Symbolic(to_full),
             PreviousValue::Any,
             format!("branch: updated HEAD to {to}").as_str(),
         );
         edit.deref = false;
-        repo.edit_reference(edit)?;
+        edits.push(edit);
     }
+    repo.edit_references(edits)?;
     Ok(to.to_string())
 }
 
@@ -1231,7 +1493,7 @@ pub fn apply_patch(root: &Path, patch: &str, cached: bool, reverse: bool) -> Res
         let index = lock.open()?;
         for file in &files {
             let (path, create, delete) = file.operation(reverse)?;
-            let relative = validate_repo_path(path)?;
+            let relative = validate_repo_path_in(&repo, path)?;
             let path = relative.to_string_lossy().to_string();
             let entry = index.entry_by_path(path.as_str().into());
             if create && entry.is_some() {
@@ -1292,9 +1554,9 @@ pub fn apply_patch(root: &Path, patch: &str, cached: bool, reverse: bool) -> Res
     let mut filters = crate::filter::FilterContext::new(&repo)?;
     for file in &files {
         let (path, create, delete) = file.operation(reverse)?;
-        let relative = validate_repo_path(path)?;
+        let relative = validate_repo_path_in(&repo, path)?;
         let path = relative.to_string_lossy().to_string();
-        let abs = worktree.join(&relative);
+        let abs = safe_worktree_join(&worktree, &path)?;
         let metadata = std::fs::symlink_metadata(&abs);
         if create && metadata.is_ok() {
             anyhow::bail!("patch creates '{path}', which already exists");
@@ -1398,31 +1660,64 @@ pub fn git_init(root: &Path) -> Result<()> {
 pub fn discard_file_changes(root: &Path, rel_path: &str) -> Result<()> {
     let repo = discover(root)?;
     let workdir = workdir(&repo)?;
-    let relative = validate_repo_path(rel_path)?;
+    let relative = validate_repo_path_in(&repo, rel_path)?;
     let rel_path = relative.to_string_lossy().to_string();
     let head_map = head_tree_map(&repo)?;
     let lock = IndexLock::acquire(&repo)?;
     let index_path = lock.path();
-    let mut state = if let Some(entry) = head_map.get(rel_path.as_str()) {
-        let mut map = TreeMap::new();
-        map.insert(rel_path.clone(), *entry);
-        materialize_tree(&repo, &map)?;
-        stage_state(
-            &repo,
-            &workdir,
-            lock.open()?,
-            std::slice::from_ref(&rel_path),
-        )?
+    let opened = lock.open()?;
+    let prefix = format!("{rel_path}/");
+    let head_matches: TreeMap = head_map
+        .iter()
+        .filter(|(path, _)| *path == &rel_path || path.starts_with(&prefix))
+        .map(|(path, entry)| (path.clone(), *entry))
+        .collect();
+    let mut state = if !head_matches.is_empty() {
+        // Delete any staged/newly tracked paths under `rel_path` that were not in HEAD.
+        let (mut old_state, _) = opened.into_parts();
+        let mut to_remove: Vec<String> = Vec::new();
+        for entry in old_state.entries() {
+            if let Ok(candidate) = entry.path(&old_state).to_str() {
+                if (candidate == rel_path || candidate.starts_with(&prefix))
+                    && !head_matches.contains_key(candidate)
+                {
+                    to_remove.push(candidate.to_string());
+                }
+            }
+        }
+        for stale in &to_remove {
+            let abs = safe_worktree_join(&workdir, stale)?;
+            if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+                if meta.is_dir() {
+                    let _ = std::fs::remove_dir_all(&abs);
+                } else {
+                    let _ = std::fs::remove_file(&abs);
+                }
+                remove_empty_parents(&workdir, Path::new(stale));
+            }
+        }
+        if !to_remove.is_empty() {
+            old_state.remove_entries(|_, candidate, _| {
+                candidate
+                    .to_str()
+                    .is_ok_and(|c| to_remove.iter().any(|item| item == c))
+            });
+        }
+        materialize_tree(&repo, &head_matches)?;
+        let restore_paths: Vec<String> = head_matches.keys().cloned().collect();
+        let file = gix::index::File::from_state(old_state, index_path.clone());
+        stage_state(&repo, &workdir, file, &restore_paths)?
     } else {
         ensure_safe_ancestors(&workdir, &rel_path)?;
         let full = workdir.join(&relative);
-        if full.is_dir() {
-            std::fs::remove_dir_all(&full)?;
-        } else if full.exists() || std::fs::symlink_metadata(&full).is_ok() {
-            std::fs::remove_file(&full)?;
+        if let Ok(metadata) = std::fs::symlink_metadata(&full) {
+            if metadata.is_dir() {
+                std::fs::remove_dir_all(&full)?;
+            } else {
+                std::fs::remove_file(&full)?;
+            }
         }
-        let (mut state, _) = lock.open()?.into_parts();
-        let prefix = format!("{rel_path}/");
+        let (mut state, _) = opened.into_parts();
         state.remove_entries(|_, candidate, _| {
             candidate
                 .to_str()

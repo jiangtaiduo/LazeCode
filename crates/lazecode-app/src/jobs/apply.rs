@@ -100,7 +100,11 @@ impl JobQueue {
                     // A fresh bounded scan can skip folders that are already
                     // open; keep their children loaded after a watcher refresh.
                     for rel in &expanded {
-                        project.ensure_tree_children(rel, &model.settings.ignored_patterns);
+                        project.ensure_tree_children_at(
+                            wt_index,
+                            rel,
+                            &model.settings.ignored_patterns,
+                        );
                     }
                 }
                 if self.pending_trees.remove(&root) {
@@ -474,9 +478,20 @@ impl JobQueue {
             JobResult::Discarded {
                 root,
                 paths,
+                failed,
                 message,
             } => {
-                model.toast(message, ToastKind::Success);
+                // `paths` holds only the successful subset; failed paths are
+                // reported rather than leaving ghost tabs or silent changes.
+                let partial = !failed.is_empty();
+                model.toast(
+                    message,
+                    if partial {
+                        ToastKind::Warning
+                    } else {
+                        ToastKind::Success
+                    },
+                );
                 if !root.as_os_str().is_empty() {
                     if let Some(project) = model.project_mut_for_git_root(&root) {
                         // Close tabs of rolled-back files (even dirty): the
@@ -531,6 +546,17 @@ impl JobQueue {
                 reload_files,
                 clear_commit_message,
             } => {
+                // The one-shot "commit and push" intent must not survive a
+                // rejected commit, even though failure results skip refresh.
+                let push_after_commit = completion.key.starts_with("commit")
+                    && model
+                        .project_for_git_root(&root)
+                        .is_some_and(|project| project.open_push_after_commit);
+                if completion.key.starts_with("commit") {
+                    if let Some(project) = model.project_mut_for_git_root(&root) {
+                        project.open_push_after_commit = false;
+                    }
+                }
                 // Stash jobs carry a `stash…` key: their result changes the
                 // stash list, so the drawer tab must reload it.
                 if completion.key.starts_with("stash") {
@@ -606,12 +632,9 @@ impl JobQueue {
                             // 稳定版 useCommitMessageHistory）。
                             let message = project.commit_message.trim().to_string();
                             model.settings.remember_commit_message(&message);
-                            if project.open_push_after_commit {
-                                project.open_push_after_commit = false;
+                            if push_after_commit {
                                 model.ui.open_push_dialog = true;
                             }
-                        } else {
-                            project.open_push_after_commit = false;
                         }
                         project.commit_message.clear();
                     }
@@ -674,9 +697,14 @@ impl JobQueue {
                 root,
                 path,
                 revision,
+                expected_stamp,
+                wrote_stamp,
                 result,
             } => {
-                let mut save_error = None;
+                if self.in_flight_saves.get(&path) == Some(&revision) {
+                    self.in_flight_saves.remove(&path);
+                }
+                let save_error = result.as_ref().err().cloned();
                 let mut saved = false;
                 if let Some(project) = model.project_mut_for_git_root(&root) {
                     if let Some(tab) = project.tabs.iter_mut().find(
@@ -684,7 +712,7 @@ impl JobQueue {
                     ) {
                         if let TabKind::File(file) = &mut tab.kind {
                             match result {
-                                Err(err) => save_error = Some(err),
+                                Err(_) => {}
                                 Ok(()) => {
                                     if file.doc.revision == revision {
                                         file.doc.dirty = false;
@@ -697,6 +725,7 @@ impl JobQueue {
                     }
                 }
                 if let Some(err) = save_error {
+                    self.pending_saves.remove(&path);
                     model.toast(
                         if model.settings.language.is_zh() {
                             format!("保存失败：{err}")
@@ -705,6 +734,11 @@ impl JobQueue {
                         },
                         ToastKind::Error,
                     );
+                } else if let Some(mut pending) = self.pending_saves.remove(&path) {
+                    if pending.data.disk_stamp == expected_stamp {
+                        pending.data.disk_stamp = wrote_stamp;
+                    }
+                    self.dispatch_save(pending.root, path, pending.data, pending.revision);
                 }
                 if saved {
                     let commit = model
@@ -726,6 +760,77 @@ impl JobQueue {
                         }
                         self.load_compare_local(root, commit);
                     }
+                }
+            }
+            JobResult::RepositoryVersionLoaded {
+                root,
+                path,
+                label,
+                result,
+            } => match result {
+                Ok(bytes) => {
+                    let settings = model.settings.clone();
+                    if let Some(project) = model.project_mut_for_git_root(&root) {
+                        if let Err(err) = project.open_revision_snapshot(
+                            &root.join(&path),
+                            &bytes,
+                            label,
+                            &settings,
+                        ) {
+                            model.toast(err, ToastKind::Error);
+                        }
+                    }
+                }
+                Err(err) => model.toast(err, ToastKind::Error),
+            },
+            JobResult::WorktreeRemoveChecked {
+                project_root,
+                name,
+                worktree_path,
+                force,
+                result,
+            } => match result {
+                Err(err) => model.toast(
+                    if model.settings.language.is_zh() {
+                        format!("无法检查工作树状态，未删除 {name}：{err}")
+                    } else {
+                        format!("Could not check worktree {name}; nothing was removed: {err}")
+                    },
+                    ToastKind::Error,
+                ),
+                Ok(changes) if changes > 0 && !force => {
+                    runtime.dialog = lazecode_ui::runtime::DialogState::RemoveWorktree {
+                        name,
+                        worktree_path,
+                        dirty: true,
+                        changes,
+                    };
+                }
+                Ok(_) => self.finish_worktree_removal(
+                    model,
+                    runtime,
+                    project_root,
+                    name,
+                    worktree_path,
+                    force,
+                ),
+            },
+            JobResult::ConflictContentLoaded { root, path, result } => {
+                // A checkout change while the read ran must not open a dialog
+                // for a file that no longer belongs to the active checkout.
+                if model.project_for_git_root(&root).is_none() {
+                    return;
+                }
+                match result {
+                    Ok(content) => {
+                        runtime.dialog = lazecode_ui::runtime::DialogState::ConflictResolve {
+                            path,
+                            ours: content.ours,
+                            theirs: content.theirs,
+                            worktree: content.worktree,
+                        };
+                    }
+                    Err(err) => model.toast(err, ToastKind::Error),
                 }
             }
             JobResult::WorktreeAdded {

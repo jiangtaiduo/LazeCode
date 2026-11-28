@@ -3,10 +3,43 @@
 //! is `#[ignore]`d.
 
 use ring::signature::KeyPair;
-use std::io::{Read, Write};
+use std::fs::OpenOptions;
 use std::net::TcpListener;
-use std::path::Path;
 use std::process::Command;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::ffi::OsString;
+use std::sync::{Mutex, MutexGuard};
+
+static CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
+struct ConfigGuard {
+    previous: Option<OsString>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl ConfigGuard {
+    fn set(dir: &Path) -> Self {
+        let lock = CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os("LAZECODE_CONFIG_DIR");
+        std::env::set_var("LAZECODE_CONFIG_DIR", dir);
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for ConfigGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var("LAZECODE_CONFIG_DIR", value),
+            None => std::env::remove_var("LAZECODE_CONFIG_DIR"),
+        }
+    }
+}
 
 use base64::Engine as _;
 use lazecode_core::updater::{self, ArtifactKind, Manifest, UpdateError, ARTIFACT_MAX_BYTES};
@@ -332,4 +365,109 @@ fn default_pinned_public_key() -> String {
     // Avoid a cyclic import of settings internals: the pinned key is also
     // asserted by the settings tests; here it is read from a fresh default.
     lazecode_core::Settings::default().update_public_key
+}
+
+fn sha256(path: &Path) -> String {
+    use ring::digest::{digest, SHA256};
+    hex(digest(&SHA256, &std::fs::read(path).unwrap()).as_ref())
+}
+
+#[test]
+fn bundle_install_rehashes_the_bytes_it_extracts() {
+    let dir = scratch("reverify");
+    let original = dir.join("original.tar.gz");
+    pack_bundle(&dir, &original, "updated binary");
+    let tampered = dir.join("tampered.tar.gz");
+    pack_bundle(&dir, &tampered, "tampered binary");
+
+    let mut manifest = Manifest {
+        version: "9.9.9".into(),
+        url: "file:///unused".into(),
+        sha256: sha256(&original),
+        signature: String::new(),
+        notes: String::new(),
+        date: None,
+        min_os: None,
+        arch: None,
+        kind: "app-bundle".into(),
+    };
+    let keys = dir.join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    let public = sign(&mut manifest, &keys);
+
+    let staged = dir.join("staged.tar.gz");
+    std::fs::copy(&original, &staged).unwrap();
+    let binary = dir.join("Applications/LazeCode.app/Contents/MacOS/LazeCode");
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    std::fs::write(&binary, "old binary").unwrap();
+
+    let replacement = std::fs::read(&tampered).unwrap();
+    let staged_path = staged.clone();
+    let err = updater::verify_and_install_with(&manifest, &public, &staged, &binary, || {
+        // Rewrite the same inode between the first hash and extraction. A
+        // bundle installer that trusts the earlier digest would install this.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&staged_path)
+            .unwrap();
+        file.write_all(&replacement).unwrap();
+    })
+    .expect_err("extraction must re-verify the bytes it consumed");
+    assert!(
+        matches!(err, UpdateError::ChecksumMismatch { .. }),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&binary).unwrap(),
+        "old binary",
+        "a tampered archive must never replace the running bundle"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn interrupted_bundle_swap_is_recovered_from_its_backup() {
+    let dir = scratch("recover");
+    let bundle = dir.join("Applications/LazeCode.app");
+    let backup = dir.join("Applications/.LazeCode.app.bak-123");
+    std::fs::create_dir_all(backup.join("Contents/MacOS")).unwrap();
+    std::fs::write(backup.join("Contents/MacOS/LazeCode"), "previous binary").unwrap();
+    let binary = bundle.join("Contents/MacOS/LazeCode");
+
+    assert_eq!(
+        updater::recover_bundle_install(&binary).unwrap(),
+        Some(bundle.clone()),
+        "a missing bundle with a backup is an interrupted swap"
+    );
+    assert_eq!(std::fs::read_to_string(&binary).unwrap(), "previous binary");
+    assert!(!backup.exists());
+    assert!(
+        updater::recover_bundle_install(&binary).unwrap().is_none(),
+        "a healthy bundle needs no recovery"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bundle_install_stages_next_to_the_target_not_in_the_config_dir() {
+    let dir = scratch("local-staging");
+    // An unusable config staging directory must not block a bundle swap: the
+    // extraction and the final rename both happen next to the target bundle.
+    let config_file = dir.join("config-is-a-file");
+    std::fs::write(&config_file, "not a directory").unwrap();
+    let _guard = ConfigGuard::set(&config_file);
+
+    let archive = dir.join("bundle.tar.gz");
+    pack_bundle(&dir, &archive, "new binary");
+    let binary = dir.join("Applications/LazeCode.app/Contents/MacOS/LazeCode");
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    std::fs::write(&binary, "old binary").unwrap();
+
+    updater::install_app_bundle(&archive, &binary).expect("install must not use config staging");
+    assert_eq!(
+        std::fs::read_to_string(&binary).unwrap(),
+        "new binary"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

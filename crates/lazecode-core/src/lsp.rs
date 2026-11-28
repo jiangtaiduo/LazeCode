@@ -200,6 +200,10 @@ impl LspManager {
         self.servers.len()
     }
 
+    pub fn is_backed_off(&self, key: &ServerKey) -> bool {
+        self.failed.contains_key(key)
+    }
+
     pub fn document_revision(&self, path: &Path) -> Option<u64> {
         self.documents.get(path).map(|doc| doc.revision)
     }
@@ -306,7 +310,7 @@ impl LspManager {
         let Some(doc) = self.documents.get_mut(path) else {
             return;
         };
-        let mut outgoing: Option<(&'static str, Value)> = None;
+        let mut outgoing: Option<(&'static str, Value, String, bool)> = None;
         if !doc.opened {
             if let Some(text) = doc.pending_text.take() {
                 doc.version = 1;
@@ -318,9 +322,11 @@ impl LspManager {
                             "uri": path_to_uri(path),
                             "languageId": doc.language,
                             "version": doc.version,
-                            "text": text,
+                            "text": &text,
                         }
                     }),
+                    text,
+                    true,
                 ));
             }
         } else if let Some(text) = doc.pending_text.take() {
@@ -329,12 +335,24 @@ impl LspManager {
                 "textDocument/didChange",
                 json!({
                     "textDocument": {"uri": path_to_uri(path), "version": doc.version},
-                    "contentChanges": [{"text": text}],
+                    "contentChanges": [{"text": &text}],
                 }),
+                text,
+                false,
             ));
         }
-        if let Some((method, params)) = outgoing {
-            self.send_notification(&key, method, params);
+        if let Some((method, params, text, open)) = outgoing {
+            if !self.send_notification(&key, method, params) {
+                if let Some(doc) = self.documents.get_mut(path) {
+                    if open {
+                        doc.opened = false;
+                        doc.version = 0;
+                    }
+                    if doc.pending_text.is_none() {
+                        doc.pending_text = Some(text);
+                    }
+                }
+            }
         }
     }
 
@@ -394,16 +412,30 @@ impl LspManager {
                 LspEvent::Message { key, value } => self.handle_message(&key, value, now),
                 LspEvent::ReaderClosed { key } => {
                     log::debug!("LSP[{}] stdout closed", key.language);
-                    if self.servers.contains_key(&key) {
-                        // The server is gone (or going). The next frame must
-                        // reconcile even if no buffer changed, otherwise a
-                        // crash would leave the editor without a server.
+                    let exited = self
+                        .servers
+                        .get_mut(&key)
+                        .and_then(|server| server.child.try_wait().ok().flatten())
+                        .is_some();
+                    if exited {
+                        // The reaping loop below turns an exit into a failure.
                         self.invalidate_reconcile();
+                    } else {
+                        // A server that closes stdout while still alive can
+                        // never answer another request. Treat it as lost now
+                        // instead of leaving the key Ready forever: fail its
+                        // requests, kill the process, record backoff and let
+                        // the next reconcile start a replacement.
+                        let message = format!(
+                            "language server for {} closed stdout while running",
+                            key.language
+                        );
+                        self.server_lost(&key, now, message);
                     }
                 }
                 LspEvent::WriterClosed { key, error } => {
                     log::warn!("LSP[{}] writer stopped: {error}", key.language);
-                    self.last_error = Some(error);
+                    self.server_lost(&key, now, format!("language server writer stopped: {error}"));
                 }
             }
         }
@@ -418,26 +450,13 @@ impl LspManager {
                 .map(|status| status.code());
             if let Some(code) = exited {
                 log::warn!("LSP[{}] exited ({code:?})", key.language);
-                self.servers.remove(&key);
                 let message = format!(
                     "language server for {} exited ({})",
                     key.language,
                     code.map(|code| code.to_string())
                         .unwrap_or_else(|| "signal".to_string())
                 );
-                self.last_error = Some(message.clone());
-                self.failed.insert(key.clone(), (now, message.clone()));
-                self.fail_key_requests(&key, &message);
-                for doc in self.documents.values_mut() {
-                    if doc.key == key {
-                        doc.opened = false;
-                        doc.version = 0;
-                        doc.pending_text = None;
-                    }
-                }
-                // A crashed server must be reconsidered by `sync_lsp` even
-                // when the document set and revisions are unchanged.
-                self.invalidate_reconcile();
+                self.server_lost(&key, now, message);
             }
         }
         // The first reconcile after a crash lands inside the 30s backoff and
@@ -451,22 +470,31 @@ impl LspManager {
             self.invalidate_reconcile();
         }
 
-        // Expire unanswered requests.
+        // Expire unanswered requests (give initialize a longer grace window, then tear down).
         let timed_out: Vec<(i64, &'static str, ServerKey)> = self
             .pending
             .iter()
             .filter(|(_, request)| {
-                request.method != "initialize" && now.duration_since(request.sent) > REQUEST_TIMEOUT
+                let limit = if request.method == "initialize" {
+                    REQUEST_TIMEOUT * 3
+                } else {
+                    REQUEST_TIMEOUT
+                };
+                now.duration_since(request.sent) > limit
             })
             .map(|(id, request)| (*id, request.method, request.key.clone()))
             .collect();
         for (id, method, key) in timed_out {
             self.pending.remove(&id);
             self.push_response(id, Err(format!("{method} timed out")));
-            let _ = self.send_json_to(
-                &key,
-                json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": id}}),
-            );
+            if method == "initialize" {
+                self.server_lost(&key, now, "language server initialize timed out".to_string());
+            } else {
+                let _ = self.send_json_to(
+                    &key,
+                    json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": id}}),
+                );
+            }
         }
 
         // Flush debounced document changes once the server is ready.
@@ -510,7 +538,7 @@ impl LspManager {
             }
         }
         for (key, path, language, version, text, open) in actions {
-            if open {
+            let sent = if open {
                 self.send_notification(
                     &key,
                     "textDocument/didOpen",
@@ -519,19 +547,32 @@ impl LspManager {
                             "uri": path_to_uri(&path),
                             "languageId": language,
                             "version": version,
-                            "text": text,
+                            "text": &text,
                         }
                     }),
-                );
+                )
             } else {
                 self.send_notification(
                     &key,
                     "textDocument/didChange",
                     json!({
                         "textDocument": {"uri": path_to_uri(&path), "version": version},
-                        "contentChanges": [{"text": text}],
+                        "contentChanges": [{"text": &text}],
                     }),
-                );
+                )
+            };
+            if !sent {
+                if let Some(doc) = self.documents.get_mut(&path) {
+                    if doc.key == key && doc.version == version {
+                        if open {
+                            doc.opened = false;
+                            doc.version = 0;
+                        }
+                        if doc.pending_text.is_none() {
+                            doc.pending_text = Some(text);
+                        }
+                    }
+                }
             }
         }
     }
@@ -709,6 +750,27 @@ impl LspManager {
                 doc.pending_text = None;
             }
         }
+    }
+
+    /// Common teardown for a server that can no longer serve requests: an
+    /// exited process or a closed stdout pipe. Both must fail in-flight
+    /// requests, reset their documents and record backoff so `sync_lsp` can
+    /// eventually start a replacement without changing any buffer.
+    fn server_lost(&mut self, key: &ServerKey, at: Instant, message: String) {
+        if let Some(server) = self.servers.remove(key) {
+            terminate(server.child);
+        }
+        self.fail_key_requests(key, &message);
+        for doc in self.documents.values_mut() {
+            if doc.key == *key {
+                doc.opened = false;
+                doc.version = 0;
+                doc.pending_text = None;
+            }
+        }
+        self.last_error = Some(message.clone());
+        self.failed.insert(key.clone(), (at, message));
+        self.invalidate_reconcile();
     }
 
     fn fail_key_requests(&mut self, key: &ServerKey, message: &str) {
@@ -940,10 +1002,14 @@ impl LspManager {
         }
     }
 
-    fn send_notification(&self, key: &ServerKey, method: &str, params: Value) {
+    fn send_notification(&self, key: &ServerKey, method: &str, params: Value) -> bool {
         let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        if let Err(error) = self.send_json_to(key, message) {
-            log::debug!("LSP[{}] {method} not sent: {error}", key.language);
+        match self.send_json_to(key, message) {
+            Ok(()) => true,
+            Err(error) => {
+                log::debug!("LSP[{}] {method} not sent: {error}", key.language);
+                false
+            }
         }
     }
 
@@ -1269,15 +1335,17 @@ fn read_frame(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
 }
 
 fn terminate(mut child: Child) {
-    #[cfg(unix)]
-    {
-        // Negative pid targets the process group created by `process_group(0)`,
-        // so servers that spawn analyzers/daemons do not outlive the app.
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGTERM);
+    if child.try_wait().ok().flatten().is_none() {
+        #[cfg(unix)]
+        {
+            // Negative pid targets the process group created by `process_group(0)`,
+            // so servers that spawn analyzers/daemons do not outlive the app.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGTERM);
+            }
         }
+        let _ = child.kill();
     }
-    let _ = child.kill();
     // `kill` leaves a zombie until reaped; the UI thread must not wait, so a
     // short-lived thread owns the Child and calls `wait`.
     let _ = std::thread::Builder::new()

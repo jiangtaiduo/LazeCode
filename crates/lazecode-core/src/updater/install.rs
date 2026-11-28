@@ -138,7 +138,7 @@ pub fn verify_and_install_artifact(
 /// Same as [`verify_and_install_artifact`] with a hook called right after the
 /// hash check. Used by tests to replace the staged path in the verify/install
 /// window; production callers pass a no-op.
-pub(super) fn verify_and_install_with<F: FnOnce()>(
+pub fn verify_and_install_with<F: FnOnce()>(
     manifest: &Manifest,
     public_key: &str,
     staged: &Path,
@@ -178,8 +178,12 @@ pub(super) fn verify_and_install_with<F: FnOnce()>(
             install_with(&copy, target, replace_file)
         }
         ArtifactKind::AppBundle => {
-            // The archive is decompressed from the same verified descriptor.
-            let extracted = extract_app_bundle_from(&mut file)?;
+            // Decompress from the same verified descriptor and re-hash every
+            // byte the archive actually consumed. The staged path can be
+            // replaced or written in place after the first hash; extraction
+            // must fail instead of installing those bytes.
+            let parent = bundle_parent(target)?;
+            let extracted = extract_app_bundle_from(&mut file, &parent, Some(&digest))?;
             let _cleanup = TempTree(extracted.root.clone());
             install_extracted_bundle(extracted, target)
         }
@@ -212,13 +216,54 @@ fn copy_verified<R: Read>(reader: &mut R, path: &Path, expected: &str) -> Result
     Ok(())
 }
 
+/// Hashes every byte an archive actually consumes. The gzip decoder can be
+/// fed from the same descriptor that was checked earlier; a writer that
+/// changes that inode after the first hash is caught here instead of being
+/// extracted into the installed bundle.
+struct HashingReader<R> {
+    inner: R,
+    hasher: ring::digest::Context,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: ring::digest::Context::new(&ring::digest::SHA256),
+        }
+    }
+
+    fn verify(mut self, expected: Option<&str>) -> Result<(), UpdateError> {
+        if let Some(expected) = expected {
+            io::copy(&mut self, &mut io::sink()).map_err(io_error)?;
+            let actual = to_hex(self.hasher.finish().as_ref());
+            if actual != expected {
+                return Err(UpdateError::ChecksumMismatch {
+                    expected: expected.to_string(),
+                    actual,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.hasher.update(&buffer[..read]);
+        Ok(read)
+    }
+}
+
 /// Swap the running `.app` bundle with the one in `staged` (gzipped tar, one
 /// `*.app` root, strict extraction policy), restoring the backup on failure.
 /// Swapping the whole bundle keeps `Info.plist`, resources and signature
 /// consistent.
 pub fn install_app_bundle(staged: &Path, target: &Path) -> Result<InstallReport, UpdateError> {
+    let parent = bundle_parent(target)?;
     let file = open_no_follow(staged).map_err(io_error)?;
-    let extracted = extract_app_bundle_from(file)?;
+    let extracted = extract_app_bundle_from(file, &parent, None)?;
     install_extracted_bundle(extracted, target)
 }
 
@@ -242,10 +287,13 @@ fn install_extracted_bundle(
         ));
     }
 
-    // The final rename must happen on one volume. Stage a copy in a private
-    // directory next to the target's staging area so both renames below are
-    // atomic and no other process can plant a path component.
-    let local = private_dir(&staging_dir(), "bundle-apply-").map_err(io_error)?;
+    // Keep extraction and both final renames on the target's volume so the
+    // bundle swap is a rename, never a cross-volume copy at swap time.
+    let parent = target_bundle
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let local = private_dir(parent, "bundle-apply-").map_err(io_error)?;
     let _local_cleanup = TempTree(local.clone());
     let local_bundle = local.join(
         target_bundle
@@ -330,12 +378,17 @@ struct ExtractedBundle {
 
 /// Extract a gzipped tar archive containing exactly one `*.app` directory
 /// into a fresh staging directory, rejecting anything that could escape it.
-fn extract_app_bundle_from<R: Read>(source: R) -> Result<ExtractedBundle, UpdateError> {
+fn extract_app_bundle_from<R: Read>(
+    source: R,
+    parent: &Path,
+    expected: Option<&str>,
+) -> Result<ExtractedBundle, UpdateError> {
     use tar::EntryType;
-    let decoder = flate2::read::GzDecoder::new(source);
+    let mut verified = HashingReader::new(source);
+    let decoder = flate2::read::GzDecoder::new(&mut verified);
     let mut archive = tar::Archive::new(decoder);
     archive.set_preserve_permissions(true);
-    let root = private_dir(&staging_dir(), "bundle-extract-").map_err(io_error)?;
+    let root = private_dir(parent, "bundle-extract-").map_err(io_error)?;
 
     let result = (|| -> Result<PathBuf, UpdateError> {
         let mut bundle_root: Option<PathBuf> = None;
@@ -406,7 +459,9 @@ fn extract_app_bundle_from<R: Read>(source: R) -> Result<ExtractedBundle, Update
                     "bundle archive contains more than one `.app` root".into(),
                 ));
             }
-            unpacked += entry.size();
+            unpacked = unpacked
+                .checked_add(entry.size())
+                .ok_or_else(|| UpdateError::Install("bundle archive exceeds the unpacked size limit".into()))?;
             if unpacked > BUNDLE_MAX_UNPACKED_BYTES {
                 return Err(UpdateError::Install(
                     "bundle archive exceeds the unpacked size limit".into(),
@@ -422,7 +477,15 @@ fn extract_app_bundle_from<R: Read>(source: R) -> Result<ExtractedBundle, Update
     })();
 
     match result {
-        Ok(bundle_path) => Ok(ExtractedBundle { root, bundle_path }),
+        Ok(bundle_path) => {
+            // The decoder may stop at the end of the gzip member; drain any
+            // remaining bytes so the hash covers the whole staged artifact.
+            verified.verify(expected).inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&root);
+            })?;
+
+            Ok(ExtractedBundle { root, bundle_path })
+        }
         Err(err) => {
             let _ = std::fs::remove_dir_all(&root);
             Err(err)
@@ -441,6 +504,61 @@ fn bundle_root(exe: &Path) -> Option<PathBuf> {
         current = path.parent();
     }
     None
+}
+
+/// Parent directory of a path, with the conventional `.` fallback for bare
+/// relative names.
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn bundle_parent(target: &Path) -> Result<PathBuf, UpdateError> {
+    let bundle = bundle_root(target).ok_or_else(|| {
+        UpdateError::Install(format!(
+            "{} is not inside a `.app` bundle",
+            target.display()
+        ))
+    })?;
+    Ok(parent_dir(&bundle).to_path_buf())
+}
+
+/// Restore a bundle that was renamed aside but never replaced: the swap has
+/// two renames, so a crash between them leaves no live bundle. Called at
+/// startup with the running executable; a healthy installation is a no-op.
+///
+/// Returns the restored bundle path when a backup was put back.
+pub fn recover_bundle_install(target: &Path) -> Result<Option<PathBuf>, UpdateError> {
+    let Some(bundle) = bundle_root(target) else {
+        return Ok(None);
+    };
+    if bundle.exists() {
+        return Ok(None);
+    }
+    let name = bundle
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| UpdateError::Install("target bundle has no file name".into()))?;
+    let prefix = format!(".{name}.bak-");
+    let backup = std::fs::read_dir(parent_dir(&bundle))
+        .map_err(io_error)?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|entry| entry.path().join("Contents/MacOS").is_dir())
+        .max_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok())
+        .map(|entry| entry.path());
+    let Some(backup) = backup else {
+        return Ok(None);
+    };
+    std::fs::rename(&backup, &bundle).map_err(|err| {
+        UpdateError::Install(format!(
+            "cannot recover {} from {}: {err}",
+            bundle.display(),
+            backup.display()
+        ))
+    })?;
+    Ok(Some(bundle))
 }
 
 fn unique_bundle_backup_path(bundle: &Path) -> PathBuf {

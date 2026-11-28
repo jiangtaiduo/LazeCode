@@ -14,6 +14,7 @@ use input::*;
 use search::*;
 
 pub use graphics::GraphicsCache;
+pub use search::presentable_search_hit;
 
 use egui::{Align2, Color32, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use lazecode_terminal::{
@@ -303,7 +304,7 @@ pub fn draw(
         Some((start, end)) => (Some(start), Some(end)),
         None => (None, None),
     };
-    let search_match = search.matches.get(search.index).copied();
+    let search_match = presentable_search_hit(search.matches.get(search.index).copied(), snapshot);
     let default_fg = p.text;
     let default_bg = p.terminal_bg;
 
@@ -381,6 +382,7 @@ pub fn draw(
             }
         }
 
+
         let mut run_start = 0usize;
         let mut run_text = String::new();
         let mut run_color = default_fg;
@@ -423,6 +425,22 @@ pub fn draw(
                 fg = brighten(fg, cell.fg, &p);
             }
             if attrs & ATTR_HIDDEN != 0 {
+                flush_run(
+                    &painter,
+                    &mut run_text,
+                    run_start,
+                    col,
+                    run_color,
+                    run_attrs,
+                    y,
+                    line_h,
+                    inner,
+                    char_w,
+                    font_size,
+                    &mut run_color,
+                );
+                run_start = col + 1;
+                run_attrs = attrs;
                 continue;
             }
             let wide = attrs & ATTR_WIDE != 0;
@@ -628,7 +646,7 @@ pub fn draw(
 
     // Terminal search overlay.
     if search.open {
-        draw_search(ui, theme, rect, session, search);
+        draw_search(ui, theme, rect, session, snapshot, search);
     }
 
     TerminalOutput {

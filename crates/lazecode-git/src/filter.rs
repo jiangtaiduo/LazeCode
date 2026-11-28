@@ -1,7 +1,9 @@
 //! Git clean/smudge pipeline: worktree bytes must match what Git would
 //! materialise, without invoking the `git` binary.
 
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -37,7 +39,9 @@ fn attributes(repo: &gix::Repository, path: &str) -> Result<Attributes> {
         let name = matched.assignment.name.as_str();
         match (name, &matched.assignment.state) {
             ("text", StateRef::Set) => attributes.text = Some(true),
-            ("text", StateRef::Unset | StateRef::Unspecified) => attributes.text = Some(false),
+            // gix synthesises `Unspecified` for attributes that were never
+            // declared; treating that as `-text` would disable core.autocrlf.
+            ("text", StateRef::Unset) => attributes.text = Some(false),
             ("text", StateRef::Value(value)) if value.as_bstr() == "auto" => {
                 attributes.text_auto = true;
             }
@@ -46,12 +50,13 @@ fn attributes(repo: &gix::Repository, path: &str) -> Result<Attributes> {
                 attributes.filter = Some(value.as_bstr().to_string())
             }
             ("ident", StateRef::Set) => attributes.ident = Some(true),
-            ("ident", StateRef::Unset | StateRef::Unspecified) => attributes.ident = Some(false),
+            ("ident", StateRef::Unset) => attributes.ident = Some(false),
             _ => {}
         }
     }
     Ok(attributes)
 }
+
 
 fn config_string(repo: &gix::Repository, key: &str) -> Option<String> {
     repo.config_snapshot()
@@ -253,7 +258,7 @@ fn lfs_pointer(data: &[u8]) -> Option<(String, u64)> {
 /// Resolve the deepest existing ancestor of `path`, then append the missing
 /// components. Canonicalising only the existing part keeps symlinked parents
 /// from redirecting a not-yet-created LFS object outside the object store.
-fn canonical_existing_prefix(path: &Path) -> Result<PathBuf> {
+pub(crate) fn canonical_existing_prefix(path: &Path) -> Result<PathBuf> {
     let mut current = path.to_path_buf();
     let mut missing = Vec::new();
     loop {
@@ -265,7 +270,10 @@ fn canonical_existing_prefix(path: &Path) -> Result<PathBuf> {
                 }
                 return Ok(resolved);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(20) =>
+            {
                 let name = current
                     .file_name()
                     .ok_or_else(|| anyhow!("cannot resolve LFS object path"))?
@@ -281,6 +289,78 @@ fn canonical_existing_prefix(path: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Reject a symlink in any component below `root`. Components that do not
+/// exist yet cannot be symlinks; they are rechecked after creation.
+fn ensure_no_symlink_below(root: &Path, path: &Path) -> Result<()> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| anyhow!("{} escapes {}", path.display(), root.display()))?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                anyhow::bail!("refusing to write through symlink {}", current.display());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn random_hex(bytes: usize) -> Result<String> {
+    let mut buffer = vec![0u8; bytes];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut buffer)
+        .map_err(|_| anyhow!("cannot generate a secure temporary name"))?;
+    let mut name = String::with_capacity(bytes * 2);
+    for byte in buffer {
+        use std::fmt::Write as _;
+        let _ = write!(name, "{byte:02x}");
+    }
+    Ok(name)
+}
+
+/// Create a private, unpredictable directory for a single temporary file.
+fn private_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
+    let dir = parent.join(format!("{prefix}-{}", random_hex(12)?));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+/// Create a new file with an unpredictable name inside `dir`. `create_new`
+/// refuses to follow a pre-existing symlink or reuse a predictable name.
+fn create_lfs_temp(dir: &Path, prefix: &str) -> Result<(PathBuf, std::fs::File)> {
+    let path = dir.join(format!("{prefix}-{}", random_hex(16)?));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    Ok((path, file))
+}
+
+/// Publish a temporary file only if its path still refers to the fd we wrote.
+fn commit_lfs_temp(path: &Path, file: std::fs::File, target: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    file.sync_all()?;
+    let held = file.metadata()?;
+    let current = std::fs::symlink_metadata(path)?;
+    if current.file_type().is_symlink()
+        || held.dev() != current.dev()
+        || held.ino() != current.ino()
+    {
+        anyhow::bail!("LFS temporary file was replaced; refusing to rename it");
+    }
+    drop(file);
+    std::fs::rename(path, target)?;
+    Ok(())
+}
+
 /// Resolve an object id strictly inside `<common_dir>/lfs/objects`. Both the
 /// object store itself and each existing path component are canonicalised so
 /// absolute ids, `..`, and symlink escapes are rejected instead of read.
@@ -290,19 +370,19 @@ fn lfs_object_path(repo: &gix::Repository, oid: &str) -> Result<PathBuf> {
     }
     let common = std::fs::canonicalize(repo.common_dir())?;
     let objects = common.join("lfs").join("objects");
-    let root = std::fs::canonicalize(&objects)?;
-    if root != objects {
+    let root = canonical_existing_prefix(&objects)?;
+    if !root.starts_with(&common) {
         return Err(anyhow!(
             "LFS object directory resolves outside of {}",
             objects.display()
         ));
     }
-    let candidate = root.join(&oid[..2]).join(&oid[2..4]).join(oid);
+    let candidate = objects.join(&oid[..2]).join(&oid[2..4]).join(oid);
     let parent = candidate
         .parent()
         .ok_or_else(|| anyhow!("LFS object has no parent directory"))?;
     let canonical_parent = canonical_existing_prefix(parent)?;
-    if !canonical_parent.starts_with(&root) {
+    if !canonical_parent.starts_with(&common) {
         return Err(anyhow!("LFS object path escapes the object directory"));
     }
     let resolved = match std::fs::canonicalize(&candidate) {
@@ -312,22 +392,54 @@ fn lfs_object_path(repo: &gix::Repository, oid: &str) -> Result<PathBuf> {
         }
         Err(error) => return Err(error.into()),
     };
-    if !resolved.starts_with(&root) {
+    if !resolved.starts_with(&common) {
         return Err(anyhow!("LFS object path escapes the object directory"));
     }
     Ok(resolved)
 }
 
-fn lfs_clean(repo: &gix::Repository, data: &[u8]) -> Result<Vec<u8>> {
+fn lfs_pointer_from_file(source: &Path) -> Result<Vec<u8>> {
+    let length = std::fs::metadata(source)?.len();
+    if length <= 1024 {
+        let small = std::fs::read(source)?;
+        if lfs_pointer(&small).is_some() {
+            return Ok(small);
+        }
+    }
+    let mut input = std::fs::File::open(source)?;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finish();
+    let mut oid = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(oid, "{byte:02x}");
+    }
+    Ok(format!("version {LFS_POINTER_VERSION}\noid sha256:{oid}\nsize {length}\n").into_bytes())
+}
+
+fn lfs_clean_bytes(repo: &gix::Repository, data: &[u8], store: bool) -> Result<Vec<u8>> {
     if lfs_pointer(data).is_some() {
         return Ok(data.to_vec());
     }
     let oid = sha256_hex(data);
-    let object_dir = repo.common_dir().join("lfs/objects");
-    std::fs::create_dir_all(&object_dir)?;
-    let path = lfs_object_path(repo, &oid)?;
-    if !path.exists() {
-        lazecode_fs::file::write_atomic(&path, data)?;
+    if store {
+        let object_dir = repo.common_dir().join("lfs/objects");
+        std::fs::create_dir_all(&object_dir)?;
+        let path = lfs_object_path(repo, &oid)?;
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            lazecode_fs::file::write_atomic(&path, data)?;
+        }
     }
     Ok(format!(
         "version {LFS_POINTER_VERSION}\noid sha256:{oid}\nsize {}\n",
@@ -344,46 +456,60 @@ fn lfs_clean_file(repo: &gix::Repository, source: &Path) -> Result<Vec<u8>> {
             return Ok(small);
         }
     }
-    let object_dir = repo.common_dir().join("lfs/objects");
-    let temp_dir = object_dir.join("tmp");
-    std::fs::create_dir_all(&temp_dir)?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let temp = temp_dir.join(format!("{}-{stamp}", std::process::id()));
-    let mut input = std::fs::File::open(source)?;
-    let mut output = std::fs::File::create(&temp)?;
-    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = input.read(&mut buffer)?;
-        if read == 0 {
-            break;
+    // The temporary file lives in a private, unpredictable directory below
+    // the object store. Every existing component is checked for symlinks
+    // before and after creation so a stale `tmp` symlink cannot redirect it.
+    let common = std::fs::canonicalize(repo.common_dir())?;
+    let temp_root = common.join("lfs/objects/tmp");
+    ensure_no_symlink_below(&common, &temp_root)?;
+    std::fs::create_dir_all(&temp_root)?;
+    ensure_no_symlink_below(&common, &temp_root)?;
+    let private = private_temp_dir(&temp_root, "clean")?;
+    let result = (|| -> Result<(String, PathBuf, std::fs::File)> {
+        let (temp, mut output) = create_lfs_temp(&private, "object")?;
+        let mut input = std::fs::File::open(source)?;
+        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = input.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            output.write_all(&buffer[..read])?;
         }
-        hasher.update(&buffer[..read]);
-        output.write_all(&buffer[..read])?;
-    }
-    output.sync_all()?;
-    drop(output);
-    let digest = hasher.finish();
-    let mut oid = String::with_capacity(64);
-    for byte in digest.as_ref() {
-        use std::fmt::Write as _;
-        let _ = write!(oid, "{byte:02x}");
-    }
-    let target = lfs_object_path(repo, &oid)?;
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if target.exists() {
-        let _ = std::fs::remove_file(&temp);
-    } else {
-        std::fs::rename(&temp, &target)?;
-    }
+        let digest = hasher.finish();
+        let mut oid = String::with_capacity(64);
+        for byte in digest.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(oid, "{byte:02x}");
+        }
+        Ok((oid, temp, output))
+    })();
+    let (oid, temp, output) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&private);
+            return Err(error);
+        }
+    };
+    let published = (|| -> Result<()> {
+        let target = lfs_object_path(repo, &oid)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if target.exists() {
+            std::fs::remove_file(&temp)?;
+        } else {
+            commit_lfs_temp(&temp, output, &target)?;
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&private);
+    published?;
     Ok(format!("version {LFS_POINTER_VERSION}\noid sha256:{oid}\nsize {length}\n").into_bytes())
-}
 
+}
 fn lfs_smudge(repo: &gix::Repository, data: &[u8]) -> Result<Vec<u8>> {
     let Some((oid, size)) = lfs_pointer(data) else {
         return Ok(data.to_vec());
@@ -451,32 +577,46 @@ fn smudge_lfs_to_file_with(
         log::warn!("LFS object {oid} is missing; leaving pointer text");
         return Ok(false);
     };
+    let workdir = workdir(repo)?;
+    let target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        workdir.join(target)
+    };
     let Some(parent) = target.parent() else {
         return Ok(false);
     };
+    // Symlinked ancestors would let the rename escape the worktree, and a
+    // symlinked temporary path could redirect the copy to an unrelated file.
+    if parent.strip_prefix(&workdir).is_err() {
+        anyhow::bail!("LFS target {} is outside the worktree", target.display());
+    }
+    ensure_no_symlink_below(&workdir, parent)?;
     std::fs::create_dir_all(parent)?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let temp = parent.join(format!(".lazecode-lfs-{}-{stamp}", std::process::id()));
-    let mut output = std::fs::File::create(&temp)?;
-    let copied = match std::io::copy(&mut input, &mut output) {
-        Ok(copied) => copied,
+    ensure_no_symlink_below(&workdir, parent)?;
+    let private = private_temp_dir(parent, ".lazecode-lfs")?;
+    let result = (|| -> Result<(PathBuf, std::fs::File, u64)> {
+        let (temp, mut output) = create_lfs_temp(&private, "smudge")?;
+        let copied = std::io::copy(&mut input, &mut output)?;
+        Ok((temp, output, copied))
+    })();
+    let (temp, output, copied) = match result {
+        Ok(result) => result,
         Err(error) => {
-            let _ = std::fs::remove_file(&temp);
-            return Err(error.into());
+            let _ = std::fs::remove_dir_all(&private);
+            return Err(error);
         }
     };
-    output.sync_all()?;
-    drop(output);
-    if copied != expected {
-        let _ = std::fs::remove_file(&temp);
-        log::warn!("LFS object {oid} has size {copied}, expected {expected}; leaving pointer text");
-        return Ok(false);
-    }
-    std::fs::rename(&temp, target)?;
-    Ok(true)
+    let published = (|| -> Result<bool> {
+        if copied != expected {
+            log::warn!("LFS object {oid} has size {copied}, expected {expected}; leaving pointer text");
+            return Ok(false);
+        }
+        commit_lfs_temp(&temp, output, &target)?;
+        Ok(true)
+    })();
+    let _ = std::fs::remove_dir_all(&private);
+    published
 }
 
 /// Canonical (repository) bytes for `data` staged from the worktree.
@@ -488,7 +628,7 @@ pub fn clean(root: &Path, path: &str, data: Vec<u8>) -> Result<Vec<u8>> {
 pub fn clean_in(repo: &gix::Repository, path: &str, data: Vec<u8>) -> Result<Vec<u8>> {
     let _ = workdir(repo)?;
     let attributes = attributes(repo, path)?;
-    clean_with(repo, path, &attributes, data)
+    clean_with(repo, path, &attributes, data, true)
 }
 
 /// Reusable attribute/filter session. Building the attributes stack once
@@ -528,7 +668,9 @@ impl<'repo> FilterContext<'repo> {
             let name = matched.assignment.name.as_str();
             match (name, &matched.assignment.state) {
                 ("text", StateRef::Set) => attributes.text = Some(true),
-                ("text", StateRef::Unset | StateRef::Unspecified) => attributes.text = Some(false),
+                // `Unspecified` means no attribute was declared; it must not
+                // be treated as an explicit `-text`.
+                ("text", StateRef::Unset) => attributes.text = Some(false),
                 ("text", StateRef::Value(value)) if value.as_bstr() == "auto" => {
                     attributes.text_auto = true;
                 }
@@ -539,9 +681,7 @@ impl<'repo> FilterContext<'repo> {
                     attributes.filter = Some(value.as_bstr().to_string())
                 }
                 ("ident", StateRef::Set) => attributes.ident = Some(true),
-                ("ident", StateRef::Unset | StateRef::Unspecified) => {
-                    attributes.ident = Some(false)
-                }
+                ("ident", StateRef::Unset) => attributes.ident = Some(false),
                 _ => {}
             }
         }
@@ -554,7 +694,7 @@ impl<'repo> FilterContext<'repo> {
 
     pub fn clean(&mut self, path: &str, data: Vec<u8>) -> Result<Vec<u8>> {
         let attributes = self.attributes(path)?;
-        clean_with(self.stack.repo, path, &attributes, data)
+        clean_with(self.stack.repo, path, &attributes, data, true)
     }
 
     pub fn clean_file(&mut self, path: &str, source: &Path) -> Result<Vec<u8>> {
@@ -563,7 +703,24 @@ impl<'repo> FilterContext<'repo> {
             return lfs_clean_file(self.stack.repo, source);
         }
         let data = std::fs::read(source)?;
-        clean_with(self.stack.repo, path, &attributes, data)
+        clean_with(self.stack.repo, path, &attributes, data, true)
+    }
+
+    /// Read-only canonicalization for status/diff: computes LFS pointer bytes
+    /// without mutating `.git/lfs/objects`.
+    pub fn inspect_clean(&mut self, path: &str, data: Vec<u8>) -> Result<Vec<u8>> {
+        let attributes = self.attributes(path)?;
+        clean_with(self.stack.repo, path, &attributes, data, false)
+    }
+
+    /// Streaming read-only canonicalization for status/diff.
+    pub fn inspect_clean_file(&mut self, path: &str, source: &Path) -> Result<Vec<u8>> {
+        let attributes = self.attributes(path)?;
+        if attributes.filter.as_deref() == Some("lfs") {
+            return lfs_pointer_from_file(source);
+        }
+        let data = std::fs::read(source)?;
+        clean_with(self.stack.repo, path, &attributes, data, false)
     }
 
     pub fn smudge(&mut self, path: &str, oid: &str, data: Vec<u8>) -> Result<Vec<u8>> {
@@ -639,7 +796,7 @@ pub fn clean_file_in(repo: &gix::Repository, path: &str, source: &Path) -> Resul
         return lfs_clean_file(repo, source);
     }
     let data = std::fs::read(source)?;
-    clean_with(repo, path, &attributes, data)
+    clean_with(repo, path, &attributes, data, true)
 }
 
 fn clean_with(
@@ -647,11 +804,12 @@ fn clean_with(
     path: &str,
     attributes: &Attributes,
     data: Vec<u8>,
+    store_lfs: bool,
 ) -> Result<Vec<u8>> {
     let mut data = data;
     if let Some(driver) = attributes.filter.as_deref() {
         if driver == "lfs" {
-            data = lfs_clean(repo, &data)?;
+            data = lfs_clean_bytes(repo, &data, store_lfs)?;
         } else if let Some(filtered) =
             run_driver_filter(repo, &workdir(repo)?, driver, "clean", path, &data)?
         {

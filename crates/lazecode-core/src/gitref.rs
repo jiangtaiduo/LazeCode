@@ -3,6 +3,19 @@
 
 use lazecode_git::BranchInfo;
 
+/// Key of a ref-tree section row (`Local`, `Remote`, `Tags`). Sections keep
+/// their display name so persisted/selected section keys stay readable.
+pub fn ref_section_key(name: &str) -> String {
+    name.to_string()
+}
+
+/// Key of an expanded directory row in the ref tree. The prefix keeps
+/// directory expansion in its own namespace, separate from section names and
+/// from leaf refs that happen to share the same text.
+pub fn ref_dir_key(path: &str) -> String {
+    format!("dir:{path}")
+}
+
 /// Folded node of the ref tree; `path` is the full prefix for keys.
 #[derive(Clone, Debug, Default)]
 pub struct RefTreeNode {
@@ -84,14 +97,14 @@ pub fn build_ref_tree(refs: &[BranchInfo]) -> RefTreeNode {
 }
 
 fn sort_entries(node: &mut RefTreeNode) {
-    node.entries.sort_by(|a, b| {
-        let key = |entry: &RefTreeEntry| match entry {
-            RefTreeEntry::Dir(dir) => (0u8, dir.name.clone()),
-            RefTreeEntry::Ref(branch) => (1, branch.name.clone()),
-            RefTreeEntry::Tag { name, .. } => (2, name.clone()),
-        };
-        key(a).cmp(&key(b))
-    });
+    fn key(entry: &RefTreeEntry) -> (u8, &str) {
+        match entry {
+            RefTreeEntry::Dir(dir) => (0, dir.name.as_str()),
+            RefTreeEntry::Ref(branch) => (1, branch.name.as_str()),
+            RefTreeEntry::Tag { name, .. } => (2, name.as_str()),
+        }
+    }
+    node.entries.sort_by(|a, b| key(a).cmp(&key(b)));
     for entry in &mut node.entries {
         if let RefTreeEntry::Dir(child) = entry {
             sort_entries(child);
@@ -115,11 +128,14 @@ fn ref_label(branch: &BranchInfo, depth: usize) -> String {
 /// Push tag rows into the tree root as individual entries (PyCharm shows tags
 /// in their own section, not folded by directory).
 pub fn push_tags(root: &mut RefTreeNode, tags: &[String], targets: &[(String, String)]) {
+    let target_map: std::collections::HashMap<&str, &str> = targets
+        .iter()
+        .map(|(name, target)| (name.as_str(), target.as_str()))
+        .collect();
     for tag in tags {
-        let target = targets
-            .iter()
-            .find(|(name, _)| name == tag)
-            .map(|(_, target)| target.clone())
+        let target = target_map
+            .get(tag.as_str())
+            .map(|target| (*target).to_string())
             .unwrap_or_default();
         root.entries.push(RefTreeEntry::Tag {
             name: tag.clone(),
@@ -158,7 +174,7 @@ fn walk(
                     tag: None,
                     is_tag: false,
                 });
-                if expanded.contains(&child.path) {
+                if expanded.contains(&ref_dir_key(&child.path)) {
                     walk(child, depth + 1, expanded, out);
                 }
             }
@@ -241,7 +257,7 @@ mod tests {
             "upstream/actions",
         ]
         .into_iter()
-        .map(str::to_string)
+        .map(ref_dir_key)
         .collect();
         let rows = flatten_ref_tree(&tree, &expanded);
         let labels: Vec<_> = rows.iter().map(|row| row.label.as_str()).collect();
@@ -263,7 +279,7 @@ mod tests {
         assert_eq!(depths, [0, 1, 2, 3, 3, 1, 0, 1, 2]);
 
         // A collapsed directory still shows as a row but hides its children.
-        let collapsed = ["origin".to_string()].into_iter().collect();
+        let collapsed = [ref_dir_key("origin")].into_iter().collect();
         let rows = flatten_ref_tree(&tree, &collapsed);
         let labels: Vec<_> = rows.iter().map(|row| row.label.as_str()).collect();
         assert_eq!(
@@ -285,7 +301,9 @@ mod tests {
             branch("upstream/beta"),
         ];
         let tree = build_ref_tree(&refs);
-        let expanded = ["origin".into(), "upstream".into()].into_iter().collect();
+        let expanded = [ref_dir_key("origin"), ref_dir_key("upstream")]
+            .into_iter()
+            .collect();
         let rows = flatten_ref_tree(&tree, &expanded);
         let paths: Vec<_> = rows.iter().map(|row| row.path.as_str()).collect();
         assert_eq!(

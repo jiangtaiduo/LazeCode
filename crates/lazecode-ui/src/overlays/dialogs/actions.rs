@@ -479,7 +479,7 @@ pub(super) fn finish_dialog(
                 // 稳定版删除架藏前有确认；删除进入「最近删除」（可恢复），
                 // purge = 彻底删除。确认后重新加载架藏数据。
                 if let Some(project) = model.active_project() {
-                    let root = project.root.clone();
+                    let root = project.active_root().to_path_buf();
                     let result = if *purge {
                         lazecode_git::shelf_purge_deleted(&root, name)
                     } else {

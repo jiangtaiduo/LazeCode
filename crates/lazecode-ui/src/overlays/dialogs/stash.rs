@@ -320,6 +320,7 @@ pub(super) fn draw_delete_changelist(
 pub(super) fn draw_unshelve(
     ui: &mut Ui,
     model: &mut AppModel,
+    rt: &mut crate::runtime::UiRuntime,
     theme: &Theme,
     rect: Rect,
     dialog: &mut DialogState,
@@ -381,14 +382,15 @@ pub(super) fn draw_unshelve(
         });
     // 目标 changelist：现有列表单选 + 新建输入（项目可能已关闭，
     // 不 unwrap；无项目时只剩新建输入）。
-    let existing_lists: Vec<String> = model
-        .active_project()
-        .map(|project| {
-            lazecode_git::Changelists::open(project.active_root())
-                .lists()
-                .to_vec()
-        })
-        .unwrap_or_default();
+    let existing_lists: Vec<String> = {
+        let root = model
+            .active_project()
+            .map(|project| project.active_root().to_path_buf());
+        match root {
+            Some(root) => rt.changelists(&root).lists().to_vec(),
+            None => Vec::new(),
+        }
+    };
     let mut y = rect.top() + 224.0;
     for name in existing_lists.iter() {
         let row = Rect::from_min_size(

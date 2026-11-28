@@ -180,6 +180,7 @@ pub(super) fn draw_pane(
     // 从右往左的按钮组（先画右侧固定组）。
     if cb_icon_btn(
         ui,
+        theme,
         refresh_rect,
         ("cb-refresh", side_index),
         Icon::Refresh,
@@ -204,6 +205,7 @@ pub(super) fn draw_pane(
     }
     if cb_icon_btn(
         ui,
+        theme,
         graph_rect,
         ("cb-graph", side_index),
         Icon::GitLog,
@@ -216,6 +218,7 @@ pub(super) fn draw_pane(
     if filter_count > 0
         && cb_icon_btn(
             ui,
+            theme,
             clear_rect,
             ("cb-clear", side_index),
             Icon::X,
@@ -271,6 +274,7 @@ pub(super) fn draw_pane(
 
     if cb_filter_btn(
         ui,
+        theme,
         paths_rect,
         ("cb-paths", side_index),
         paths_label,
@@ -286,6 +290,7 @@ pub(super) fn draw_pane(
     }
     if cb_filter_btn(
         ui,
+        theme,
         user_rect,
         ("cb-user", side_index),
         user_label,
@@ -299,6 +304,7 @@ pub(super) fn draw_pane(
     }
     if cb_filter_btn(
         ui,
+        theme,
         date_rect,
         ("cb-date", side_index),
         date_label,
@@ -313,6 +319,7 @@ pub(super) fn draw_pane(
     // Ref 过滤：仅图标按钮（GitBranchIcon 11）。
     if cb_icon_btn(
         ui,
+        theme,
         ref_rect,
         ("cb-ref", side_index),
         Icon::Branch,
@@ -398,7 +405,7 @@ pub(super) fn draw_pane(
             Vec2::new(toggle_w, 18.0),
         );
         let _ = has_side_data;
-        if cb_toggle(ui, regex_rect, ("cb-regex", side_index), ".*", use_regex) {
+        if cb_toggle(ui, theme, regex_rect, ("cb-regex", side_index), ".*", use_regex) {
             let view = if side_index == 0 {
                 &mut model.ui.compare_branches.left_view
             } else {
@@ -406,7 +413,7 @@ pub(super) fn draw_pane(
             };
             view.regex = !view.regex;
         }
-        if cb_toggle(ui, case_rect, ("cb-case", side_index), "Cc", match_case) {
+        if cb_toggle(ui, theme, case_rect, ("cb-case", side_index), "Cc", match_case) {
             let view = if side_index == 0 {
                 &mut model.ui.compare_branches.left_view
             } else {
@@ -476,9 +483,24 @@ pub(super) fn draw_pane(
     let footer_row = side.truncated;
     let row_total = visible.len() + usize::from(footer_row);
     let show_graph = rt.cb_show_graph[side_index_us];
-    // 稳定版每 pane 独立 graphLayout（computeGraphLayout）。
+    // 稳定版每 pane 独立 graphLayout（computeGraphLayout），按切片起止提交缓存。
     let dag = if show_graph {
-        lazecode_git::compute_dag(&side.commits)
+        let dag_key = (
+            side.commits.len(),
+            side.commits.first().map(|c| c.id.clone()).unwrap_or_default(),
+            side.commits.last().map(|c| c.id.clone()).unwrap_or_default(),
+        );
+        if rt.compare_dag_cache[side_index_us]
+            .as_ref()
+            .is_none_or(|(key, _)| *key != dag_key)
+        {
+            rt.compare_dag_cache[side_index_us] =
+                Some((dag_key, lazecode_git::compute_dag(&side.commits)));
+        }
+        rt.compare_dag_cache[side_index_us]
+            .as_ref()
+            .map(|(_, dag)| dag.clone())
+            .unwrap_or_default()
     } else {
         lazecode_git::DagLayout::default()
     };
@@ -1024,12 +1046,13 @@ fn state_reload(model: &mut AppModel) {
 /// h18 内嵌小开关（cb-toggle：.* / Cc，active accent-soft+蓝）。
 pub(super) fn cb_toggle(
     ui: &mut Ui,
+    theme: &Theme,
     rect: Rect,
     key: (&'static str, u8),
     label: &str,
     active: bool,
 ) -> bool {
-    let p = crate::theme::Palette::dark();
+    let p = theme.palette;
     let response = ui.interact(rect, ui.scope_id().with(key), Sense::click());
     if response.hovered() {
         ui.painter()

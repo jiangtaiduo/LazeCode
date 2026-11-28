@@ -56,8 +56,8 @@ pub(super) fn draw_find(
         rt.find.focus_requested = false;
     }
     let signature = format!(
-        "{}|{}|{}|{}|{}",
-        rt.find.query, rt.find.case_sensitive, rt.find.regex, rt.find.whole_word, doc.revision
+        "{}|{}|{}|{}|{}|{}",
+        tab_id, rt.find.query, rt.find.case_sensitive, rt.find.regex, rt.find.whole_word, doc.revision
     );
     if signature != rt.find.last_signature {
         rt.find.last_signature = signature;

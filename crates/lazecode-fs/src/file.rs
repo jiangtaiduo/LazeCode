@@ -100,7 +100,10 @@ pub fn read_text_file_with_limit(path: &Path, limit: u64) -> Result<TextFile> {
     })?;
 
     let has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
-    let has_utf16_bom = bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
+    let has_utf32_bom =
+        bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]);
+    let has_utf16_bom = !has_utf32_bom
+        && (bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]));
     if !has_utf8_bom && !has_utf16_bom {
         if let Some(index) = bytes.iter().position(|b| *b == 0) {
             // A NUL in the first 8 KiB is a solid binary signal; a stray NUL deep
@@ -119,7 +122,7 @@ pub fn read_text_file_with_limit(path: &Path, limit: u64) -> Result<TextFile> {
     let (had_bom, encoding, text, lossy) = if has_utf8_bom {
         let (cow, _, had_errors) = encoding_rs::UTF_8.decode(&bytes[3..]);
         (true, None, cow.into_owned(), had_errors)
-    } else if bytes.starts_with(&[0xFF, 0xFE]) {
+    } else if has_utf16_bom && bytes.starts_with(&[0xFF, 0xFE]) {
         let (cow, _, had_errors) = encoding_rs::UTF_16LE.decode(&bytes);
         (
             true,
@@ -127,7 +130,7 @@ pub fn read_text_file_with_limit(path: &Path, limit: u64) -> Result<TextFile> {
             cow.into_owned(),
             had_errors,
         )
-    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+    } else if has_utf16_bom && bytes.starts_with(&[0xFE, 0xFF]) {
         let (cow, _, had_errors) = encoding_rs::UTF_16BE.decode(&bytes);
         (
             true,
@@ -149,9 +152,9 @@ pub fn read_text_file_with_limit(path: &Path, limit: u64) -> Result<TextFile> {
     // byte-level scan cannot see a `0D 0A` pair.
     let eol = Eol::detect(text.as_bytes());
 
-    // Normalise CRLF to LF inside the buffer; the original style is remembered
-    // and restored on save.
-    let text = if eol == Eol::CrLf {
+    // Normalise CRLF to LF inside the buffer (even on mixed-EOL files); the
+    // remembered `eol` style is restored on save.
+    let text = if text.contains("\r\n") {
         text.replace("\r\n", "\n")
     } else {
         text

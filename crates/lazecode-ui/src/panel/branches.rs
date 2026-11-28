@@ -1,6 +1,101 @@
 //! Git panel branch list.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+
 use super::prelude::*;
+
+/// Section headers and directories previously shared one key set, so a
+/// `Local` folder could silently toggle the `Local` section. The core helpers
+/// namespace directory keys; these wrappers keep both lookups in one place.
+pub fn branch_section_key(name: &str) -> String {
+    lazecode_core::gitref::ref_section_key(name)
+}
+
+pub fn branch_dir_key(path: &str) -> String {
+    lazecode_core::gitref::ref_dir_key(path)
+}
+
+pub fn branch_section_expanded(expanded: &HashSet<String>, name: &str) -> bool {
+    expanded.contains(&branch_section_key(name))
+}
+
+pub fn branch_dir_expanded(expanded: &HashSet<String>, path: &str) -> bool {
+    expanded.contains(&branch_dir_key(path))
+}
+
+/// Mix a slice/set hash order-independently with zero heap allocation.
+fn hash_unordered<T, I: IntoIterator<Item = T>>(
+    iter: I,
+    hasher: &mut impl Hasher,
+    mut feed: impl FnMut(T, &mut DefaultHasher),
+) {
+    let mut xor = 0u64;
+    let mut sum = 0u64;
+    let mut count = 0usize;
+    for item in iter {
+        let mut item_hasher = DefaultHasher::new();
+        feed(item, &mut item_hasher);
+        let h = item_hasher.finish();
+        xor ^= h;
+        sum = sum.wrapping_add(h);
+        count += 1;
+    }
+    count.hash(hasher);
+    xor.hash(hasher);
+    sum.hash(hasher);
+}
+
+/// Stable fingerprint of everything the branch tree derives from. Order-
+/// independent across `HashSet` fields so switching views reuses the cache
+/// between identical frames without allocating or sorting.
+pub fn ref_list_cache_key(
+    branches: &[lazecode_git::BranchInfo],
+    current: &str,
+    tags: &[String],
+    query: &str,
+    project_root: &Path,
+    favorites: &HashSet<String>,
+    expanded_dirs: &HashSet<String>,
+) -> String {
+    let mut hasher = DefaultHasher::new();
+    current.hash(&mut hasher);
+    for ch in query.chars().flat_map(char::to_lowercase) {
+        ch.hash(&mut hasher);
+    }
+    project_root.as_os_str().to_string_lossy().hash(&mut hasher);
+    hash_unordered(branches.iter(), &mut hasher, |branch, h| {
+        branch.name.hash(h);
+        branch.remote.hash(h);
+        branch.ahead.hash(h);
+        branch.behind.hash(h);
+        branch.target.hash(h);
+    });
+    hash_unordered(tags.iter(), &mut hasher, |tag, h| tag.hash(h));
+    hash_unordered(favorites.iter(), &mut hasher, |fav, h| fav.hash(h));
+    hash_unordered(expanded_dirs.iter(), &mut hasher, |dir, h| dir.hash(h));
+    format!("{:016x}", hasher.finish())
+}
+
+/// Cmd+C only belongs to the branch tree when no text surface owns keyboard
+/// input; otherwise the focused `TextEdit` must handle its own copy.
+pub fn copy_selected_refs(
+    ui: &Ui,
+    selection: &[String],
+    editor_focus: Option<u64>,
+    terminal_focus: Option<u64>,
+) -> bool {
+    if selection.is_empty()
+        || ui.ctx().text_edit_focused()
+        || editor_focus.is_some()
+        || terminal_focus.is_some()
+    {
+        return false;
+    }
+    ui.ctx().copy_text(selection.join("\n"));
+    true
+}
 
 /// PyCharm branch-tree geometry: 20px rows, 16px indent, and the SVG tree
 /// columns measured from the reference (chevron / icon / text).
@@ -115,55 +210,76 @@ pub(super) fn draw_branch_list(
     }
     let needle = model.projects[index].branch_query.to_lowercase();
     let matches = |name: &str| needle.is_empty() || name.to_lowercase().contains(&needle);
-
-    // Build the ref tree from the branches that pass the filter.
-    let local: Vec<lazecode_git::BranchInfo> = branches
-        .iter()
-        .filter(|branch| !branch.remote && matches(&branch.name))
-        .cloned()
-        .collect();
-    let remote: Vec<lazecode_git::BranchInfo> = branches
-        .iter()
-        .filter(|branch| branch.remote && matches(&branch.name))
-        .cloned()
-        .collect();
-    let tags: Vec<String> = tags.iter().filter(|tag| matches(tag)).cloned().collect();
+    let expanded_dirs: HashSet<String> = model.projects[index].ref_dirs_expanded.clone();
+    let cache_key = ref_list_cache_key(
+        branches,
+        current,
+        tags,
+        &needle,
+        &favorite_root,
+        &model.favorite_branches,
+        &expanded_dirs,
+    );
+    // Filtering, recursive sorting and flattening used to run on every frame
+    // even when the branch list, filter and expansion state were unchanged.
+    let (local, remote, tags, local_flat, remote_flat) = match rt.ref_list_cache.take() {
+        Some(cached) if cached.key == cache_key => (
+            cached.local,
+            cached.remote,
+            cached.tags,
+            cached.local_flat,
+            cached.remote_flat,
+        ),
+        _ => {
+            let local: Vec<lazecode_git::BranchInfo> = branches
+                .iter()
+                .filter(|branch| !branch.remote && matches(&branch.name))
+                .cloned()
+                .collect();
+            let remote: Vec<lazecode_git::BranchInfo> = branches
+                .iter()
+                .filter(|branch| branch.remote && matches(&branch.name))
+                .cloned()
+                .collect();
+            let tags: Vec<String> = tags.iter().filter(|tag| matches(tag)).cloned().collect();
+            let mut local_tree = lazecode_core::gitref::build_ref_tree(&local);
+            sort_ref_entries(&mut local_tree, &|entry| match entry {
+                lazecode_core::gitref::RefTreeEntry::Ref(branch) if branch.name == current => 0,
+                lazecode_core::gitref::RefTreeEntry::Dir(_) => 1,
+                _ => 2,
+            });
+            let local_flat = lazecode_core::gitref::flatten_ref_tree(&local_tree, &expanded_dirs);
+            let mut remote_tree = lazecode_core::gitref::build_ref_tree(&remote);
+            sort_ref_entries(&mut remote_tree, &|entry| match entry {
+                lazecode_core::gitref::RefTreeEntry::Ref(branch) => {
+                    if model.is_favorite_branch(&favorite_root, &branch.name) {
+                        0
+                    } else {
+                        2
+                    }
+                }
+                lazecode_core::gitref::RefTreeEntry::Dir(_) => 1,
+                _ => 2,
+            });
+            let remote_flat = lazecode_core::gitref::flatten_ref_tree(&remote_tree, &expanded_dirs);
+            (local, remote, tags, local_flat, remote_flat)
+        }
+    };
+    let local_key = branch_section_key("Local");
+    let remote_key = branch_section_key("Remote");
+    let tags_key = branch_section_key("Tags");
+    let local_open = expanded_dirs.contains(&local_key);
+    let remote_open = expanded_dirs.contains(&remote_key);
+    let tags_open = expanded_dirs.contains(&tags_key);
 
     let rows_rect = Rect::from_min_max(
         Pos2::new(rect.left(), search_rect.top() + search_h),
         Pos2::new(rect.right(), rect.bottom()),
     );
-    // Sections: Local / Remote / Tags; the roots are pre-built above.
-    let expanded_dirs: std::collections::HashSet<String> =
-        model.projects[index].ref_dirs_expanded.clone();
     let mut toggle_dir: Option<String> = None;
     let mut toggle_section: Option<String> = None;
     let mut open_menu: Option<(String, bool, Rect)> = None; // branch name + remote flag + anchor
     let mut open_tag: Option<(String, Rect)> = None;
-
-    let local_open = expanded_dirs.contains("Local");
-    let remote_open = expanded_dirs.contains("Remote");
-    let tags_open = expanded_dirs.contains("Tags");
-    let mut local_tree = lazecode_core::gitref::build_ref_tree(&local);
-    sort_ref_entries(&mut local_tree, &|entry| match entry {
-        lazecode_core::gitref::RefTreeEntry::Ref(branch) if branch.name == current => 0,
-        lazecode_core::gitref::RefTreeEntry::Dir(_) => 1,
-        _ => 2,
-    });
-    let local_flat = lazecode_core::gitref::flatten_ref_tree(&local_tree, &expanded_dirs);
-    let mut remote_tree = lazecode_core::gitref::build_ref_tree(&remote);
-    sort_ref_entries(&mut remote_tree, &|entry| match entry {
-        lazecode_core::gitref::RefTreeEntry::Ref(branch) => {
-            if model.is_favorite_branch(&favorite_root, &branch.name) {
-                0
-            } else {
-                2
-            }
-        }
-        lazecode_core::gitref::RefTreeEntry::Dir(_) => 1,
-        _ => 2,
-    });
-    let remote_flat = lazecode_core::gitref::flatten_ref_tree(&remote_tree, &expanded_dirs);
 
     let mut total_h = ROW_H; // HEAD (Current Branch)
     if local_open {
@@ -238,7 +354,7 @@ pub(super) fn draw_branch_list(
                     );
                     let response = ui.interact(
                         row,
-                        ui.scope_id().with(("refdir", path.to_string())),
+                        ui.scope_id().with(("refdir", branch_dir_key(path))),
                         Sense::click(),
                     );
                     if response.hovered() {
@@ -289,8 +405,8 @@ pub(super) fn draw_branch_list(
                     p.text2,
                 );
                 y += ROW_H;
-                if draw_header(ui, crate::tr!(model, "Local", "本地"), "Local", &mut y) {
-                    toggle_section = Some("Local".to_string());
+                if draw_header(ui, crate::tr!(model, "Local", "本地"), &local_key, &mut y) {
+                    toggle_section = Some(local_key.clone());
                 }
                 if local_open {
                     for row_ref in local_flat.iter() {
@@ -300,10 +416,10 @@ pub(super) fn draw_branch_list(
                                 &row_ref.label,
                                 &row_ref.path,
                                 row_ref.depth,
-                                expanded_dirs.contains(&row_ref.path),
+                                branch_dir_expanded(&expanded_dirs, &row_ref.path),
                                 &mut y,
                             ) {
-                                toggle_dir = Some(row_ref.path.clone());
+                                toggle_dir = Some(branch_dir_key(&row_ref.path));
                             }
                         } else if row_ref.is_tag {
                             // Tags live in their own section below.
@@ -456,9 +572,9 @@ pub(super) fn draw_branch_list(
 
                 // Remote section.
                 if !remote.is_empty()
-                    && draw_header(ui, crate::tr!(model, "Remote", "远程"), "Remote", &mut y)
+                    && draw_header(ui, crate::tr!(model, "Remote", "远程"), &remote_key, &mut y)
                 {
-                    toggle_section = Some("Remote".to_string());
+                    toggle_section = Some(remote_key.clone());
                 }
                 if remote_open && !remote.is_empty() {
                     for row_ref in remote_flat.iter() {
@@ -468,10 +584,10 @@ pub(super) fn draw_branch_list(
                                 &row_ref.label,
                                 &row_ref.path,
                                 row_ref.depth,
-                                expanded_dirs.contains(&row_ref.path),
+                                branch_dir_expanded(&expanded_dirs, &row_ref.path),
                                 &mut y,
                             ) {
-                                toggle_dir = Some(row_ref.path.clone());
+                                toggle_dir = Some(branch_dir_key(&row_ref.path));
                             }
                         } else if let Some(branch) = row_ref.branch.as_ref() {
                             let row = Rect::from_min_size(
@@ -570,9 +686,9 @@ pub(super) fn draw_branch_list(
 
                 // Tags section：PyCharm 同样是可折叠 group row + 黄 tag 图标。
                 if !tags.is_empty()
-                    && draw_header(ui, crate::tr!(model, "Tags", "标签"), "Tags", &mut y)
+                    && draw_header(ui, crate::tr!(model, "Tags", "标签"), &tags_key, &mut y)
                 {
-                    toggle_section = Some("Tags".to_string());
+                    toggle_section = Some(tags_key.clone());
                 }
                 if tags_open && !tags.is_empty() {
                     for tag in tags.iter() {
@@ -635,12 +751,22 @@ pub(super) fn draw_branch_list(
             .iter()
             .any(|event| matches!(event, egui::Event::Copy))
     });
-    if copy_event && rt.editor_focus.is_none() && rt.terminal_focus.is_none() {
-        let selection = model.projects[index].ref_selection.clone();
-        if !selection.is_empty() {
-            ui.ctx().copy_text(selection.join("\n"));
-        }
+    if copy_event {
+        copy_selected_refs(
+            ui,
+            &model.projects[index].ref_selection,
+            rt.editor_focus,
+            rt.terminal_focus,
+        );
     }
+    rt.ref_list_cache = Some(crate::runtime::RefListCache {
+        key: cache_key,
+        local,
+        remote,
+        tags,
+        local_flat,
+        remote_flat,
+    });
     // Apply deferred actions.
     if let Some(dir) = toggle_dir {
         if expanded_dirs.contains(&dir) {

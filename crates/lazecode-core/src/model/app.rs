@@ -27,15 +27,36 @@ fn apply_first_run_layout(model: &mut AppModel) {
 
 impl AppModel {
     pub fn new(settings: Settings, notifier: Option<Arc<dyn Notifier>>) -> Self {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Err(err) = crate::updater::recover_bundle_install(&exe) {
+                log::warn!("cannot recover an interrupted update: {err}");
+            }
+        }
         let first_run = !WorkspaceFile::exists();
         let workspace = WorkspaceFile::load();
         let lsp = LspManager::new(settings.lsp_enabled, notifier.clone());
+        let clamp_dim = |value: Option<f32>, min: f32, max: f32, fallback: f32| -> f32 {
+            value
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(min, max))
+                .unwrap_or(fallback)
+        };
         let mut model = Self {
             ui: UiState {
-                sidebar_width: settings.sidebar_width,
-                commit_width: settings.commit_drawer_width,
+                sidebar_width: clamp_dim(
+                    workspace.sidebar_width,
+                    180.0,
+                    520.0,
+                    settings.sidebar_width,
+                ),
+                commit_width: clamp_dim(
+                    workspace.commit_drawer_width,
+                    240.0,
+                    640.0,
+                    settings.commit_drawer_width,
+                ),
                 compare_width: settings.compare_drawer_width,
-                panel_height: settings.panel_height,
+                panel_height: clamp_dim(workspace.panel_height, 120.0, 900.0, settings.panel_height),
                 show_minimap: settings.editor.show_minimap,
                 sidebar_visible: workspace.sidebar_visible.unwrap_or(true),
                 panel_visible: workspace.panel_visible.unwrap_or(true),
@@ -48,8 +69,8 @@ impl AppModel {
                     Some("right") => TerminalPlacement::Right,
                     _ => TerminalPlacement::Bottom,
                 },
-                terminal_width: workspace.terminal_width.unwrap_or(480.0),
-                terminal_height: workspace.terminal_height.unwrap_or(340.0),
+                terminal_width: clamp_dim(workspace.terminal_width, 240.0, 2400.0, 480.0),
+                terminal_height: clamp_dim(workspace.terminal_height, 120.0, 1600.0, 340.0),
                 git_subtab: GitSubtab::Log,
                 ..Default::default()
             },
@@ -113,11 +134,15 @@ impl AppModel {
             .active_project()
             .map(|project| project.root.clone())
             .or_else(|| self.projects.first().map(|project| project.root.clone()));
-        if let Some(root) = root {
-            for branch in legacy {
-                self.favorite_branches
-                    .insert(Self::favorite_branch_key(&root, &branch));
-            }
+        let Some(root) = root else {
+            // No checkout was restored. Keep the bare keys: dropping them
+            // here would silently lose favourites, and the next project we
+            // open migrates them via `add_loaded_project`.
+            return;
+        };
+        for branch in legacy {
+            self.favorite_branches
+                .insert(Self::favorite_branch_key(&root, &branch));
         }
         self.favorite_branches.retain(|key| key.contains('\u{1}'));
     }
@@ -158,8 +183,10 @@ impl AppModel {
                 let target = project
                     .tabs
                     .iter()
-                    .find(|tab| {
-                        matches!(&tab.kind, TabKind::File(file) if &file.doc.path == active_tab)
+                    .find(|tab| match &tab.kind {
+                        TabKind::File(file) => &file.doc.path == active_tab,
+                        TabKind::Image(img) => &img.path == active_tab,
+                        _ => false,
                     })
                     .map(|tab| (tab.id, tab.worktree.clone()));
                 if let Some((tab_id, worktree)) = target {
@@ -363,7 +390,11 @@ impl AppModel {
             }
         }
         if opened == 0 {
-            if self.projects[index].tabs.is_empty() {
+            let has_terminals = self.projects[index]
+                .worktrees
+                .iter()
+                .any(|wt| !wt.terminals.is_empty());
+            if self.projects[index].tabs.is_empty() && !has_terminals {
                 self.projects.remove(index);
                 self.active_project = self
                     .active_project
@@ -509,6 +540,9 @@ impl AppModel {
             self.ui.panel_visible = true;
         }
         self.active_project = Some(index);
+        // Legacy bare favourites may have survived startup with no project;
+        // scope them to this checkout as soon as one is available.
+        self.migrate_favorite_branches();
         self.recent.retain(|recent| recent != &path);
         self.recent.insert(0, path);
         self.recent.truncate(12);
@@ -679,14 +713,16 @@ impl AppModel {
         if let Some(previous) = self.ui.view_target.take() {
             self.ui.worktree_views.insert(previous, current);
         }
-        // Tree rows are relative paths scoped to the visible checkout. A
-        // selection carried into another worktree would highlight nothing and,
-        // worse, let batch actions (delete/discard) resolve same-named paths
-        // against the wrong checkout.
-        self.ui.tree_selection.clear();
-        self.ui.tree_selected = None;
-        self.ui.tree_reveal = None;
-        self.ui.locate_flash = None;
+        // Only a switch between two known checkouts can carry stale tree
+        // rows. The first sync has no previous checkout to leave behind, and
+        // clearing here would wipe navigation state saved before the first
+        // frame (including during a workspace save).
+        if !first_checkout {
+            self.ui.tree_selection.clear();
+            self.ui.tree_selected = None;
+            self.ui.tree_reveal = None;
+            self.ui.locate_flash = None;
+        }
         let Some(path) = target else {
             return;
         };
@@ -789,7 +825,8 @@ impl AppModel {
                     };
                     let root = lsp_root_for(project, &file.doc.path);
                     let key = ServerKey::new(root, language);
-                    if !lsp.ensure_server(&key) {
+                    let ready = lsp.ensure_server(&key);
+                    if !ready && !lsp.is_backed_off(&key) {
                         continue;
                     }
                     active.insert(file.doc.path.clone());
@@ -891,6 +928,7 @@ impl AppModel {
     }
 
     pub fn save_workspace(&mut self) {
+        self.sync_worktree_view();
         let active_view = self.active_project().map(|project| {
             (
                 project.active_worktree().path.clone(),
@@ -908,8 +946,12 @@ impl AppModel {
                     .tabs
                     .iter()
                     .filter_map(|tab| match &tab.kind {
-                        TabKind::File(file) => Some(file.doc.path.clone()),
-                        TabKind::Image(img) => Some(img.path.clone()),
+                        TabKind::File(file) => {
+                            (!is_revision_snapshot_path(&file.doc.path)).then(|| file.doc.path.clone())
+                        }
+                        TabKind::Image(img) => {
+                            (!is_revision_snapshot_path(&img.path)).then(|| img.path.clone())
+                        }
                         TabKind::Diff(_) | TabKind::Compare(_) => None,
                     })
                     .collect()
@@ -919,8 +961,12 @@ impl AppModel {
             let project = self.projects.get(index)?;
             let tab = project.tab_by_id(project.active_tab?)?;
             match &tab.kind {
-                TabKind::File(file) => Some(file.doc.path.clone()),
-                TabKind::Image(img) => Some(img.path.clone()),
+                TabKind::File(file) => {
+                    (!is_revision_snapshot_path(&file.doc.path)).then(|| file.doc.path.clone())
+                }
+                TabKind::Image(img) => {
+                    (!is_revision_snapshot_path(&img.path)).then(|| img.path.clone())
+                }
                 _ => None,
             }
         });
@@ -985,8 +1031,12 @@ impl AppModel {
                 .tabs
                 .iter()
                 .filter_map(|tab| match &tab.kind {
-                    TabKind::File(file) => Some(file.doc.path.clone()),
-                    TabKind::Image(img) => Some(img.path.clone()),
+                    TabKind::File(file) => {
+                        (!is_revision_snapshot_path(&file.doc.path)).then(|| file.doc.path.clone())
+                    }
+                    TabKind::Image(img) => {
+                        (!is_revision_snapshot_path(&img.path)).then(|| img.path.clone())
+                    }
                     TabKind::Diff(_) | TabKind::Compare(_) => None,
                 })
                 .collect();
@@ -994,11 +1044,13 @@ impl AppModel {
             if let Some(active) = project.active_tab {
                 if let Some(tab) = project.tab_by_id(active) {
                     match &tab.kind {
-                        TabKind::File(file_tab) => {
+                        TabKind::File(file_tab)
+                            if !is_revision_snapshot_path(&file_tab.doc.path) =>
+                        {
                             file.active_tabs
                                 .insert(project.root.clone(), file_tab.doc.path.clone());
                         }
-                        TabKind::Image(img) => {
+                        TabKind::Image(img) if !is_revision_snapshot_path(&img.path) => {
                             file.active_tabs
                                 .insert(project.root.clone(), img.path.clone());
                         }

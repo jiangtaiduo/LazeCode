@@ -3,6 +3,10 @@
 
 use anyhow::{anyhow, bail, Result};
 
+/// A hunk may drift a few lines as earlier hunks are applied, but a context
+/// match arbitrarily far away is a wrong location, not a relocated hunk.
+const HUNK_SEARCH_WINDOW: usize = 32;
+
 #[derive(Clone, Debug)]
 pub struct FilePatch {
     pub old_path: Option<String>,
@@ -104,11 +108,8 @@ pub fn parse(patch: &str) -> Result<Vec<FilePatch>> {
     }
 
     while let Some(line) = lines.next() {
-        let raw = line
-            .strip_suffix('\n')
-            .unwrap_or(line)
-            .strip_suffix('\r')
-            .unwrap_or(line);
+        let raw = line.strip_suffix('\n').unwrap_or(line);
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
         if let Some(rest) = raw.strip_prefix("diff --git ") {
             flush(&mut files, &mut current)?;
             let (old_path, new_path) = parse_diff_header(rest)?;
@@ -344,10 +345,20 @@ where
             strip_last_newline(hunk);
             continue;
         }
-        let (prefix, data) = match line.as_bytes().first() {
+        let (prefix, mut data) = match line.as_bytes().first() {
             Some(prefix) => (*prefix, line.as_bytes()[1..].to_vec()),
             None => (b' ', Vec::new()),
         };
+        // CRLF patch files carry `\r` as part of the line terminator;
+        // canonical file inputs use LF only.
+        let crlf = data.ends_with(b"\r\n");
+        let bare_cr = !crlf && data.ends_with(b"\r");
+        if crlf {
+            let index = data.len() - 2;
+            data.remove(index);
+        } else if bare_cr {
+            data.pop();
+        }
         match prefix {
             b' ' => {
                 old_seen += 1;
@@ -393,10 +404,16 @@ pub fn apply(input: &[u8], file: &FilePatch, reverse: bool) -> Result<Vec<u8>> {
     let mut cursor = 0usize;
     for hunk in &file.hunks {
         let (old_seq, new_seq, start) = hunk_sequences(hunk, reverse);
-        let expected = start.saturating_sub(1);
+        let expected = if old_seq.is_empty() {
+            start.min(lines.len())
+        } else {
+            start.saturating_sub(1)
+        };
         let mut position = expected.max(cursor);
         if !matches_at(&lines, position, &old_seq) {
-            position = (cursor..=lines.len())
+            let low = expected.saturating_sub(HUNK_SEARCH_WINDOW).max(cursor);
+            let high = (expected + HUNK_SEARCH_WINDOW).min(lines.len());
+            position = (low..=high)
                 .find(|candidate| matches_at(&lines, *candidate, &old_seq))
                 .ok_or_else(|| {
                     anyhow!(

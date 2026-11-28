@@ -18,7 +18,7 @@ use rio_vt::crosswords::square::{CellFlags, Square};
 use rio_vt::crosswords::{Crosswords, CrosswordsSize};
 use rio_vt::event::{VoidListener, WindowId};
 
-use crate::session::{CellData, ColorSpec, ATTR_LEADING_SPACER, ATTR_SPACER};
+use crate::session::{CellData, ColorSpec, ATTR_LEADING_SPACER, ATTR_SPACER, ATTR_WIDE};
 
 /// Compact once the dead bytes in the file exceed this and outnumber the live
 /// rows.
@@ -260,10 +260,16 @@ impl ColdStore {
     /// far past the payload budget (continuous output never pauses long enough
     /// for the async swap, and disk use must stay bounded).
     fn schedule_compaction(&mut self) {
-        if self.compact_job.is_some() {
-            return;
-        }
-        if self.dead_bytes > COMPACT_FORCE_FACTOR * self.byte_budget as u64 {
+        let force_ceiling = if self.compact_job.is_some() {
+            // While an async rewrite is already in flight, give it headroom
+            // before cancelling it for a blocking in-place rewrite.
+            COMPACT_FORCE_FACTOR * 16 * self.byte_budget as u64
+        } else {
+            COMPACT_FORCE_FACTOR * self.byte_budget as u64
+        };
+        if self.dead_bytes > force_ceiling {
+            // Force bounds even if an async rewrite is still running.
+            self.cancel_compaction();
             // A write rate that outruns the copier also makes the copy itself
             // the bottleneck. Cold history is evictable by design, so shed the
             // oldest half before the in-place rewrite: it holds the spool lock
@@ -286,6 +292,9 @@ impl ColdStore {
                 // retrying is safe; halving avoids firing on every eviction.
                 self.dead_bytes /= 2;
             }
+            return;
+        }
+        if self.compact_job.is_some() {
             return;
         }
         let entries: Vec<Entry> = self.entries.iter().copied().collect();
@@ -685,43 +694,57 @@ fn regex_spans(
     }
     {
         let row = &mut scratch.grid[Line(0)];
+        row.has_extras = false;
         for col in 0..row.len() {
             row[Column(col)] = Square::from_char(' ');
         }
     }
     let mut writes = Vec::with_capacity(cols);
     for (col, cell) in cells.iter().enumerate() {
-        if cell.attrs & (ATTR_SPACER | ATTR_LEADING_SPACER) != 0 {
+        let mut square = if cell.attrs & ATTR_SPACER != 0 {
+            let mut sp = Square::from_char(' ');
+            sp.set_wide(rio_vt::crosswords::square::Wide::Spacer);
+            writes.push((col, sp));
             continue;
-        }
-        let (base, zerowidth) = match cell.text.as_deref() {
-            Some(text) if !text.is_empty() => {
-                let mut chars = text.chars();
-                let base = chars.next().unwrap_or(' ');
-                (
-                    if base == '\0' { ' ' } else { base },
-                    chars.collect::<Vec<char>>(),
-                )
+        } else if cell.attrs & ATTR_LEADING_SPACER != 0 {
+            let mut sp = Square::from_char(' ');
+            sp.set_wide(rio_vt::crosswords::square::Wide::LeadingSpacer);
+            writes.push((col, sp));
+            continue;
+        } else {
+            let (base, zerowidth) = match cell.text.as_deref() {
+                Some(text) if !text.is_empty() => {
+                    let mut chars = text.chars();
+                    let base = chars.next().unwrap_or(' ');
+                    (
+                        if base == '\0' { ' ' } else { base },
+                        chars.collect::<Vec<char>>(),
+                    )
+                }
+                _ => (
+                    if cell.ch == '\0' { ' ' } else { cell.ch },
+                    Vec::<char>::new(),
+                ),
+            };
+            let mut square = Square::from_char(base);
+            if !zerowidth.is_empty() {
+                let id = scratch
+                    .grid
+                    .extras_table
+                    .alloc(rio_vt::crosswords::square::Extras {
+                        zerowidth,
+                        hyperlink: None,
+                    });
+                if id != 0 {
+                    square.set_extras_id(Some(id));
+                    square.insert_cell_flag(CellFlags::GRAPHEME);
+                    scratch.grid[Line(0)].has_extras = true;
+                }
             }
-            _ => (
-                if cell.ch == '\0' { ' ' } else { cell.ch },
-                Vec::<char>::new(),
-            ),
+            square
         };
-        let mut square = Square::from_char(base);
-        if !zerowidth.is_empty() {
-            let id = scratch
-                .grid
-                .extras_table
-                .alloc(rio_vt::crosswords::square::Extras {
-                    zerowidth,
-                    hyperlink: None,
-                });
-            if id != 0 {
-                square.set_extras_id(Some(id));
-                square.insert_cell_flag(CellFlags::GRAPHEME);
-                scratch.grid[Line(0)].has_extras = true;
-            }
+        if cell.attrs & ATTR_WIDE != 0 {
+            square.set_wide(rio_vt::crosswords::square::Wide::Wide);
         }
         writes.push((col, square));
     }

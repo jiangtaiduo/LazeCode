@@ -177,8 +177,8 @@ pub fn diff_text_with_context(old: &str, new: &str, context: usize) -> TextDiff 
         if lines.is_empty() {
             continue;
         }
-        let old_start = old_start.unwrap_or(0);
-        let new_start = new_start.unwrap_or(0);
+        let old_start = old_start.unwrap_or(1);
+        let new_start = new_start.unwrap_or(1);
         let old_last = lines.iter().filter_map(|line| line.old_lineno).max();
         let new_last = lines.iter().filter_map(|line| line.new_lineno).max();
         result.hunks.push(DiffHunk {

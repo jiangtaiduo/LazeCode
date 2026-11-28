@@ -23,6 +23,35 @@ pub use log::*;
 pub use menu::*;
 pub use search::*;
 pub use terminal::*;
+
+/// Derived Git-panel views reused across frames while their inputs are unchanged.
+pub(crate) struct RefListCache {
+    pub(crate) key: String,
+    pub(crate) local: Vec<lazecode_git::BranchInfo>,
+    pub(crate) remote: Vec<lazecode_git::BranchInfo>,
+    pub(crate) tags: Vec<String>,
+    pub(crate) local_flat: Vec<lazecode_core::gitref::FlatRefRow>,
+    pub(crate) remote_flat: Vec<lazecode_core::gitref::FlatRefRow>,
+}
+
+/// Derived commit-file tree/rows reused while the commit or expansion set is unchanged.
+pub(crate) struct CommitFileCache {
+    pub(crate) key: String,
+    pub(crate) tree: lazecode_git::CommitFileTreeNode,
+    pub(crate) flat: Vec<lazecode_git::FlatFileRow>,
+}
+
+pub(crate) type ChangelistsCacheEntry = (
+    PathBuf,
+    PathBuf,
+    Option<std::time::SystemTime>,
+    std::sync::Arc<lazecode_git::Changelists>,
+);
+pub(crate) type DiffRowCacheEntry = (
+    (u64, String, usize, usize, usize, u64),
+    std::sync::Arc<(Vec<crate::diff_view::DiffRow>, usize)>,
+);
+pub(crate) type CompareDagCacheEntry = ((usize, String, String), lazecode_git::DagLayout);
 use terminal::{PendingCloseProbe, PendingQuitProbe};
 
 /// Overlay state remembered after the previous frame's shortcut pass. Escape
@@ -119,6 +148,10 @@ pub struct UiRuntime {
     pub terminal_busy: HashMap<u64, TerminalBusyState>,
     /// Filtered Git-log view + lane layout, reused until its inputs change.
     pub(crate) git_log_cache: Option<GitLogCache>,
+    /// Filtered/sorted Git branch rows, rebuilt only when their inputs change.
+    pub(crate) ref_list_cache: Option<RefListCache>,
+    /// Commit file tree and flattened rows for the open commit details.
+    pub(crate) commit_file_cache: Option<CommitFileCache>,
     /// Set by the app shell: wakes the event loop when an off-thread close/
     /// quit probe finishes, so the confirmation dialog lands next frame
     /// instead of waiting for the next poll deadline.
@@ -135,6 +168,14 @@ pub struct UiRuntime {
     pub titlebar_controls: Vec<egui::Rect>,
     pub(crate) sidebar_drag: bool,
     pub(crate) panel_drag: bool,
+    pub(crate) terminal_drag: bool,
+    pub(crate) md_text_cache: Option<(u64, u64, String)>,
+    pub(crate) changelists_cache: Option<ChangelistsCacheEntry>,
+    pub(crate) diff_row_cache: Option<DiffRowCacheEntry>,
+    pub(crate) worktree_list_cache:
+        Option<(PathBuf, std::time::Instant, Vec<lazecode_git::WorktreeInfo>)>,
+    pub(crate) compare_dag_cache: [Option<CompareDagCacheEntry>; 2],
+    pub(crate) image_meta_cache: HashMap<PathBuf, (String, String)>,
     /// 分支比较页：pane 高度分隔条拖拽中（松手时落盘 settings）。
     /// Diff 页边缘气球：文案 + 出现时刻（1.8s 后消失）。
     pub(crate) diff_balloon: Option<(String, std::time::Instant)>,
@@ -265,6 +306,8 @@ impl Default for UiRuntime {
             terminal_graphics: HashMap::new(),
             terminal_busy: HashMap::new(),
             git_log_cache: None,
+            ref_list_cache: None,
+            commit_file_cache: None,
             wake_notifier: None,
             new_ignore_pattern: String::new(),
             editor_focus: None,
@@ -274,6 +317,13 @@ impl Default for UiRuntime {
             titlebar_controls: Vec::new(),
             sidebar_drag: false,
             panel_drag: false,
+            terminal_drag: false,
+            md_text_cache: None,
+            changelists_cache: None,
+            diff_row_cache: None,
+            worktree_list_cache: None,
+            compare_dag_cache: std::array::from_fn(|_| None),
+            image_meta_cache: HashMap::new(),
             diff_balloon: None,
             diff_scroll: None,
             diff_mode_open: None,
@@ -556,10 +606,48 @@ impl UiRuntime {
     }
     pub fn toggle_menu(&mut self, kind: MenuKind, anchor: egui::Rect, payload: Option<String>) {
         if matches!(&self.menu, Some(m) if m.kind == kind) {
-            self.menu = None;
+            self.close_menu();
         } else {
             self.open_menu(kind, anchor, payload);
         }
+    }
+
+    pub(crate) fn changelists(
+        &mut self,
+        root: &std::path::Path,
+    ) -> std::sync::Arc<lazecode_git::Changelists> {
+        if let Some((cached_root, store_path, cached_mtime, cached)) = &self.changelists_cache {
+            if cached_root == root {
+                let current_mtime = std::fs::metadata(store_path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok());
+                if current_mtime == *cached_mtime {
+                    return cached.clone();
+                }
+            }
+        }
+        let loaded = std::sync::Arc::new(lazecode_git::Changelists::open(root));
+        let store_path = loaded.store_path();
+        let mtime = std::fs::metadata(&store_path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        self.changelists_cache = Some((root.to_path_buf(), store_path, mtime, loaded.clone()));
+        loaded
+    }
+
+    pub(crate) fn worktrees_cached(
+        &mut self,
+        root: &std::path::Path,
+    ) -> Vec<lazecode_git::WorktreeInfo> {
+        if let Some((cached_root, at, list)) = &self.worktree_list_cache {
+            if cached_root == root && at.elapsed() < std::time::Duration::from_secs(2) {
+                return list.clone();
+            }
+        }
+        let list = lazecode_git::list_worktrees(root).unwrap_or_default();
+        self.worktree_list_cache =
+            Some((root.to_path_buf(), std::time::Instant::now(), list.clone()));
+        list
     }
 
     pub fn open_agent_menu(&mut self, anchor: egui::Rect) {
@@ -684,6 +772,8 @@ impl UiRuntime {
         }
 
         self.image_cache.retain_paths(&open_images);
+        self.image_meta_cache
+            .retain(|path, _| open_images.contains(path));
 
         if roots != self.media_project_roots
             || markdown != self.media_markdown_paths
@@ -1141,7 +1231,7 @@ impl UiRuntime {
     /// exhaustive; one retain per frame is cheap and idempotent, and keeps
     /// kitty texture caches from outliving their panes.
     pub fn prune_terminal_caches(&mut self, model: &AppModel) {
-        let mut live: Vec<u64> = Vec::new();
+        let mut live = std::collections::HashSet::new();
         for project in &model.projects {
             for worktree in &project.worktrees {
                 for tab in &worktree.terminals {

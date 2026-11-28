@@ -79,7 +79,7 @@ fn char_offset_for_position(
     }
     let start = starts[line];
     let end = starts.get(line + 1).copied().unwrap_or(text.len());
-    let content = &text[start..end];
+    let content = text[start..end].trim_end_matches(['\r', '\n']);
     let char_col = char_col_for_utf16(content, character);
     Ok(start
         + content
@@ -90,8 +90,8 @@ fn char_offset_for_position(
 }
 
 /// Apply LSP edits to a plain string, used for files that are not open in an
-/// editor buffer (workspace renames). Edits are validated and applied in
-/// reverse document order so earlier offsets stay valid.
+/// editor buffer (workspace renames). Edits are validated and applied in one
+/// linear forward pass.
 pub fn apply_text_edits(text: &str, edits: &[LspTextEdit]) -> Result<String, String> {
     if edits.is_empty() {
         return Ok(text.to_string());
@@ -115,10 +115,15 @@ pub fn apply_text_edits(text: &str, edits: &[LspTextEdit]) -> Result<String, Str
             return Err("text edits overlap".to_string());
         }
     }
-    let mut output = text.to_string();
-    for (start, end, new_text) in ranges.into_iter().rev() {
-        output.replace_range(start..end, new_text);
+    let extra: usize = ranges.iter().map(|(_, _, new_text)| new_text.len()).sum();
+    let mut output = String::with_capacity(text.len().saturating_add(extra));
+    let mut cursor = 0usize;
+    for (start, end, new_text) in ranges {
+        output.push_str(&text[cursor..start]);
+        output.push_str(new_text);
+        cursor = end;
     }
+    output.push_str(&text[cursor..]);
     Ok(output)
 }
 

@@ -62,6 +62,7 @@ pub(super) fn explorer(
             2 => {
                 if let Some(project) = model.active_project_mut() {
                     project.expanded.clear();
+                    project.root_expanded = false;
                 }
             }
             3 => {
@@ -143,17 +144,19 @@ pub(super) fn draw_tree(
                 depth: 0,
                 expanded: project.root_expanded,
             });
-            if project.root_expanded {
-                if filter.is_empty() {
+            if filter.is_empty() {
+                if project.root_expanded {
                     for mut r in visible_rows(tree, &project.expanded) {
                         r.depth += 1;
                         rows.push(r);
                     }
-                } else {
-                    let mut matches = Vec::new();
-                    collect_matches(&tree.nodes, &filter, 1, &mut matches);
-                    rows.extend(matches);
                 }
+            } else {
+                // Filtering searches the whole tree: the root being collapsed
+                // must not hide matches the user explicitly asked to see.
+                let mut matches = Vec::new();
+                collect_matches(&tree.nodes, &filter, 1, &mut matches);
+                rows.extend(matches);
             }
         }
         (rows, changes)
@@ -289,6 +292,7 @@ pub(super) fn draw_tree(
     // and clear the request after the frame.
     let reveal_offset = target_reveal
         .as_ref()
+        .filter(|(_, quiet)| !*quiet)
         .and_then(|(rel, _)| rows.iter().position(|row| &row.path == rel))
         .map(|index| crate::list_nav::centered_scroll(index, ROW_H, list_rect.height()));
     crate::app_ui::region(ui, list_rect, "tree-scroll", |ui| {

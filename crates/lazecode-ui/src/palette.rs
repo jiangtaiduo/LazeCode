@@ -6,6 +6,7 @@ use egui::{
 use lazecode_core::{AppModel, Command, TabKind, ToastKind};
 
 use crate::icons::{paint as paint_icon, Icon};
+use crate::keybindings;
 use crate::runtime::{PaletteAction, PaletteItem, UiRuntime};
 use crate::theme::Theme;
 use crate::widgets::{kbd, text_clipped};
@@ -104,6 +105,22 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     if ui.input(|input| input.key_pressed(Key::ArrowUp)) {
         rt.palette.selected = (rt.palette.selected + items.len() - 1) % items.len();
     }
+    let keyboard_navigation = ui.input(|input| {
+        input.key_pressed(Key::ArrowDown) || input.key_pressed(Key::ArrowUp)
+    });
+    // Hover may only claim the selection when the pointer actually moved.
+    // A stationary pointer must not undo an ArrowUp/ArrowDown choice.
+    let pointer_id = egui::Id::NULL.with(egui::IdSalt::new("lazecode-palette-pointer"));
+    let pointer_now = ui.input(|input| input.pointer.interact_pos());
+    let pointer_before = ui
+        .data(|data| data.get_temp::<Option<Pos2>>(pointer_id))
+        .flatten();
+    let pointer_moved = match (pointer_before, pointer_now) {
+        (Some(before), Some(now)) => before.distance(now) > 0.5,
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    ui.data_mut(|data| data.insert_temp(pointer_id, pointer_now));
     let mut activate = false;
     let list_rect = Rect::from_min_size(
         Pos2::new(panel.left() + 6.0, input_rect.bottom() + 6.0),
@@ -119,7 +136,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             ui.scope_id().with(("palette-item", index)),
             Sense::click(),
         );
-        if response.hovered() {
+        if response.hovered() && pointer_moved && !keyboard_navigation {
             rt.palette.selected = index;
         }
         let selected = rt.palette.selected == index;
@@ -218,6 +235,19 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     );
 }
 
+/// Hint shown on palette rows. Derived from the resolved binding so a user
+/// override in `settings.toml` is reflected instead of a stale hard-coded key.
+pub fn shortcut_hint(model: &AppModel, action: keybindings::Action) -> Option<String> {
+    let text = keybindings::binding_display(keybindings::resolved(model, action));
+    (!text.is_empty()).then_some(text)
+}
+
+/// The row the palette will activate, exposed for regression checks of the
+/// keyboard/hover arbitration.
+pub fn selected_index(rt: &UiRuntime) -> usize {
+    rt.palette.selected
+}
+
 fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
     let query = query.trim().to_lowercase();
     let single_mode = model
@@ -251,21 +281,21 @@ fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
         Icon::Sidebar,
         crate::tr!(model, "Toggle explorer", "切换资源管理器"),
         crate::tr!(model, "Show or hide the sidebar", "显示或隐藏侧栏"),
-        Some("⌘1"),
+        shortcut_hint(model, keybindings::Action::Files).as_deref(),
         PaletteAction::ToggleSidebar,
     );
     action(
         Icon::Panel,
         crate::tr!(model, "Toggle console", "切换控制台"),
         crate::tr!(model, "Show or hide the bottom panel", "显示或隐藏底部面板"),
-        Some("⌘4"),
+        shortcut_hint(model, keybindings::Action::Consoles).as_deref(),
         PaletteAction::ToggleConsole,
     );
     action(
         Icon::GitLog,
         crate::tr!(model, "Open Git log", "打开 Git 日志"),
         crate::tr!(model, "Commit graph and details", "提交图与详情"),
-        Some("⌘9"),
+        shortcut_hint(model, keybindings::Action::GitLog).as_deref(),
         PaletteAction::OpenGitLog,
     );
     action(
@@ -382,7 +412,7 @@ fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
             "Jump to line in active file",
             "跳转到当前文件的指定行"
         ),
-        Some("⌘L"),
+        shortcut_hint(model, keybindings::Action::GotoLine).as_deref(),
         PaletteAction::GoToLine,
     );
     action(
@@ -404,7 +434,7 @@ fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
             "Reformat JSON with the built-in formatter (no LSP)",
             "使用内置格式化器重新排版 JSON（不依赖 LSP）"
         ),
-        Some("⌥⇧F"),
+        shortcut_hint(model, keybindings::Action::FormatJson).as_deref(),
         PaletteAction::FormatJson,
     );
     action(
@@ -415,7 +445,7 @@ fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
             "Compress JSON to a single line",
             "将 JSON 压缩为单行"
         ),
-        Some("⌥⇧M"),
+        shortcut_hint(model, keybindings::Action::MinifyJson).as_deref(),
         PaletteAction::MinifyJson,
     );
     action(
@@ -455,14 +485,14 @@ fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
         Icon::Search,
         crate::tr!(model, "Find in files", "在文件中查找"),
         crate::tr!(model, "Search file contents", "搜索文件内容"),
-        Some("⌘⇧F"),
+        shortcut_hint(model, keybindings::Action::Search).as_deref(),
         PaletteAction::OpenSearch,
     );
     action(
         Icon::Settings,
         crate::tr!(model, "Settings", "设置"),
         crate::tr!(model, "Theme, editor and terminal", "主题、编辑器与终端"),
-        Some("⌘,"),
+        shortcut_hint(model, keybindings::Action::OpenSettings).as_deref(),
         PaletteAction::OpenSettings,
     );
     action(
@@ -491,7 +521,7 @@ fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
         Icon::Plus,
         crate::tr!(model, "New console", "新建控制台"),
         crate::tr!(model, "Start a shell in the project", "在项目中启动 shell"),
-        Some("⌘⇧T"),
+        shortcut_hint(model, keybindings::Action::NewTerminal).as_deref(),
         PaletteAction::NewTerminal,
     );
     action(
@@ -502,7 +532,7 @@ fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
             "Write the active editor buffer",
             "写入当前编辑器缓冲区"
         ),
-        Some("⌘S"),
+        shortcut_hint(model, keybindings::Action::Save).as_deref(),
         PaletteAction::SaveFile,
     );
     action(

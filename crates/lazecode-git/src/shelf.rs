@@ -248,6 +248,45 @@ pub fn stash_push(
         .new_commit(&stash_message, work_tree, parents)?
         .id()
         .detach();
+    let mut touched: std::collections::BTreeSet<String> = snapshot
+        .iter()
+        .map(|change| change.path.clone())
+        .collect();
+    for path in head_map.keys() {
+        if head_map.get(path) != index_map.get(path) {
+            touched.insert(path.clone());
+        }
+    }
+    for path in untracked_map.keys() {
+        touched.insert(path.clone());
+    }
+    // Back up only what cleanup can touch, then actually perform cleanup
+    // before publishing refs/stash. A failed stash must not leave an entry
+    // claiming changes that are still in the worktree.
+    let backup = CheckoutBackup::capture(&repo, &workdir, touched.iter())?;
+    let old_index = std::fs::read(repo.index_path()).ok();
+    let cleanup = (|| -> Result<()> {
+        if keep_index {
+            switch_worktree(&repo, &workdir, &index_map, &head_map)?;
+        } else {
+            crate::history::reset(root, "HEAD", crate::history::ResetMode::Hard)?;
+        }
+        if include_untracked {
+            for path in untracked_map.keys() {
+                let absolute = safe_worktree_join(&workdir, path)?;
+                let _ = std::fs::remove_file(&absolute);
+                remove_empty_parents(&workdir, Path::new(path));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = cleanup {
+        if let Err(restore_error) = backup.restore() {
+            log::error!("stash push rollback failed: {restore_error}");
+        }
+        crate::ops::restore_index(&repo, old_index.clone());
+        anyhow::bail!("cannot stash: worktree cleanup failed ({error}); local changes were restored");
+    }
     let edit = RefEdit::update_with_log(
         "refs/stash".try_into()?,
         Target::Object(stash_id),
@@ -258,20 +297,14 @@ pub fn stash_push(
             message: stash_message.clone().into(),
         },
     );
-    repo.edit_reference(edit)?;
-
-    if keep_index {
-        switch_worktree(&repo, &workdir, &index_map, &head_map)?;
-    } else {
-        crate::history::reset(root, "HEAD", crate::history::ResetMode::Hard)?;
-    }
-    if include_untracked {
-        for path in untracked_map.keys() {
-            let absolute = safe_worktree_join(&workdir, path)?;
-            let _ = std::fs::remove_file(&absolute);
-            remove_empty_parents(&workdir, Path::new(path));
+    if let Err(error) = repo.edit_reference(edit) {
+        if let Err(restore_error) = backup.restore() {
+            log::error!("stash push rollback failed: {restore_error}");
         }
+        crate::ops::restore_index(&repo, old_index);
+        anyhow::bail!("cannot record stash: {error}; local changes were restored");
     }
+    backup.discard();
     Ok(format!(
         "Saved working directory and index state {stash_message}"
     ))
@@ -485,10 +518,7 @@ fn lfs_entry(
     match filters.lfs_object_path(&oid) {
         Ok(path) if path.is_file() => Ok(Some((data, oid, size))),
         Ok(_) => Ok(None),
-        Err(error) => {
-            log::warn!("LFS object path is unsafe ({error}); leaving pointer text");
-            Ok(None)
-        }
+        Err(error) => Err(anyhow!("unsafe LFS object path for {path}: {error}")),
     }
 }
 
@@ -562,39 +592,6 @@ fn ours_entry(
         })),
         None => Ok(None),
     }
-}
-
-fn write_conflict_index(repo: &gix::Repository, conflicts: &[StashConflict]) -> Result<()> {
-    let lock = IndexLock::acquire(repo)?;
-    let file = lock.open()?;
-    let index_path = lock.path();
-    let (mut state, _) = file.into_parts();
-    for conflict in conflicts {
-        state.remove_entries(|_, candidate, _| {
-            candidate
-                .to_str()
-                .map(|path| path == conflict.path)
-                .unwrap_or(false)
-        });
-        for (stage, entry) in [
-            (Stage::Base, conflict.base),
-            (Stage::Ours, conflict.ours),
-            (Stage::Theirs, conflict.theirs),
-        ] {
-            if let Some(entry) = entry {
-                state.dangerously_push_entry(
-                    Stat::default(),
-                    entry.oid,
-                    Flags::from_stage(stage),
-                    Mode::from_bits_truncate(entry.mode),
-                    conflict.path.as_str().into(),
-                );
-            }
-        }
-    }
-    state.remove_tree();
-    state.sort_entries();
-    lock.commit(&gix::index::File::from_state(state, index_path))
 }
 
 fn merge_contents(ancestor: &[u8], current: &[u8], other: &[u8]) -> Option<(Vec<u8>, bool)> {
@@ -729,8 +726,13 @@ pub fn stash_apply_with(root: &Path, stash: &str, options: &StashApplyOptions) -
             continue;
         }
 
-        // Modified on both sides: perform a real three-way merge and write
-        // conflict markers when gix cannot resolve it automatically.
+        // Modified on both sides: never 3-way text merge when either side is a symlink.
+        let involves_symlink = old_data.as_ref().is_some_and(|(_, mode)| *mode == 0o120000)
+            || current.as_ref().is_some_and(|(_, mode)| *mode == 0o120000)
+            || new_data.as_ref().is_some_and(|(_, mode)| *mode == 0o120000);
+        // Untracked stash additions (`old == None`) that collide with disk must
+        // conflict rather than 3-way merging against an empty base.
+        let untracked_collision = old.is_none() && current.is_some();
         let merge_base = old_data
             .as_ref()
             .map(|(data, _)| data.as_slice())
@@ -739,30 +741,32 @@ pub fn stash_apply_with(root: &Path, stash: &str, options: &StashApplyOptions) -
             .as_ref()
             .map(|(data, _)| data.as_slice())
             .unwrap_or(&[]);
-        if let Some((data, conflict)) = new_entry
-            .and_then(|entry| new_data.as_ref().map(|(data, _)| (entry, data)))
-            .and_then(|(entry, data)| {
-                merge_contents(merge_base, current_data, data).map(|(merged, conflict)| {
-                    (
-                        StashAction::Write {
-                            mode: entry.mode,
-                            payload: WritePayload::Merged(merged),
-                        },
-                        conflict,
-                    )
+        if !involves_symlink && !untracked_collision {
+            if let Some((data, conflict)) = new_entry
+                .and_then(|entry| new_data.as_ref().map(|(data, _)| (entry, data)))
+                .and_then(|(entry, data)| {
+                    merge_contents(merge_base, current_data, data).map(|(merged, conflict)| {
+                        (
+                            StashAction::Write {
+                                mode: entry.mode,
+                                payload: WritePayload::Merged(merged),
+                            },
+                            conflict,
+                        )
+                    })
                 })
-            })
-        {
-            actions.push((path.clone(), data));
-            if conflict {
-                conflicts.push(StashConflict {
-                    path: path.clone(),
-                    base: old.copied(),
-                    ours: ours_entry(&repo, &index, path, current.as_ref())?,
-                    theirs: new_entry.copied(),
-                });
+            {
+                actions.push((path.clone(), data));
+                if conflict {
+                    conflicts.push(StashConflict {
+                        path: path.clone(),
+                        base: old.copied(),
+                        ours: ours_entry(&repo, &index, path, current.as_ref())?,
+                        theirs: new_entry.copied(),
+                    });
+                }
+                continue;
             }
-            continue;
         }
 
         // Delete/modify or binary add/add: keep the current side and report a
@@ -778,6 +782,16 @@ pub fn stash_apply_with(root: &Path, stash: &str, options: &StashApplyOptions) -
         return Ok("stash applied".to_string());
     }
     let applied_paths: Vec<String> = actions.iter().map(|(path, _)| path.clone()).collect();
+    // Conflicts/index reinstatement need index.lock. Take it before any
+    // worktree write so a lock failure cannot leave a half-applied stash.
+    let index_lock = if !conflicts.is_empty() || options.reinstate_index {
+        Some(
+            IndexLock::acquire(&repo)
+                .map_err(|error| anyhow!("cannot lock the index before applying stash: {error}"))?,
+        )
+    } else {
+        None
+    };
     let backup = CheckoutBackup::capture(&repo, &workdir, actions.iter().map(|(path, _)| path))?;
     let result = (|| -> Result<()> {
         let mut filters = crate::filter::FilterContext::new(&repo)?;
@@ -844,18 +858,24 @@ pub fn stash_apply_with(root: &Path, stash: &str, options: &StashApplyOptions) -
         }
         return Err(error);
     }
-    backup.discard();
-    let conflicted: Vec<String> = conflicts.iter().map(|c| c.path.clone()).collect();
-    if !conflicts.is_empty() {
-        write_conflict_index(&repo, &conflicts)?;
-        conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+    if let Some(lock) = index_lock {
+        if let Err(error) = commit_applied_index(
+            lock,
+            &base,
+            &index,
+            &conflicts,
+            &applied_paths,
+            options.reinstate_index,
+        ) {
+            if let Err(restore_error) = backup.restore() {
+                log::error!("stash apply rollback failed: {restore_error}");
+            }
+            return Err(error);
+        }
     }
-    if options.reinstate_index {
-        let reinstate: Vec<String> = applied_paths
-            .into_iter()
-            .filter(|path| !conflicted.contains(path))
-            .collect();
-        write_stash_index(&repo, &base, &index, &reinstate)?;
+    backup.discard();
+    if !conflicts.is_empty() {
+        conflicts.sort_by(|a, b| a.path.cmp(&b.path));
     }
     if !conflicts.is_empty() {
         let paths: std::collections::BTreeSet<&str> = conflicts
@@ -870,30 +890,61 @@ pub fn stash_apply_with(root: &Path, stash: &str, options: &StashApplyOptions) -
     Ok("stash applied".to_string())
 }
 
-/// Restore the staged state the stash recorded: for each applied path whose
-/// stash-index entry differs from the stash base, write that entry (or its
-/// removal) into the real index. Paths without staged changes are left alone,
-/// so the user's current staging is preserved — `git stash apply --index`.
-fn write_stash_index(
-    repo: &gix::Repository,
+/// Commit conflict stages and reinstated index entries under one lock, after
+/// the worktree has been written successfully.
+fn commit_applied_index(
+    lock: IndexLock<'_>,
     base: &TreeMap,
-    index: &TreeMap,
-    paths: &[String],
+    stash_index: &TreeMap,
+    conflicts: &[StashConflict],
+    applied_paths: &[String],
+    reinstate_index: bool,
 ) -> Result<()> {
-    let relevant: Vec<&String> = paths
+    let conflicted: std::collections::BTreeSet<&str> = conflicts
         .iter()
-        .filter(|path| base.get(*path) != index.get(*path))
+        .map(|conflict| conflict.path.as_str())
         .collect();
-    if relevant.is_empty() {
+    let relevant: Vec<&String> = if reinstate_index {
+        applied_paths
+            .iter()
+            .filter(|path| !conflicted.contains(path.as_str()))
+            .filter(|path| base.get(*path) != stash_index.get(*path))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if conflicts.is_empty() && relevant.is_empty() {
+        // Nothing to write; dropping the lock leaves the index untouched.
         return Ok(());
     }
-    let lock = IndexLock::acquire(repo)?;
-    let file = lock.open()?;
     let index_path = lock.path();
-    let (mut state, _) = file.into_parts();
+    let (mut state, _) = lock.open()?.into_parts();
+    for conflict in conflicts {
+        state.remove_entries(|_, candidate, _| {
+            candidate
+                .to_str()
+                .map(|path| path == conflict.path)
+                .unwrap_or(false)
+        });
+        for (stage, entry) in [
+            (Stage::Base, conflict.base),
+            (Stage::Ours, conflict.ours),
+            (Stage::Theirs, conflict.theirs),
+        ] {
+            if let Some(entry) = entry {
+                state.dangerously_push_entry(
+                    Stat::default(),
+                    entry.oid,
+                    Flags::from_stage(stage),
+                    Mode::from_bits_truncate(entry.mode),
+                    conflict.path.as_str().into(),
+                );
+            }
+        }
+    }
     for path in relevant {
         state.remove_entries(|_, candidate, _| candidate.to_str().ok() == Some(path.as_str()));
-        if let Some(entry) = index.get(path) {
+        if let Some(entry) = stash_index.get(path) {
             state.dangerously_push_entry(
                 Stat::default(),
                 entry.oid,
@@ -958,36 +1009,90 @@ pub fn stash_pop(root: &Path, stash: &str) -> Result<String> {
 }
 
 pub fn stash_drop(root: &Path, stash: &str) -> Result<String> {
+    use std::io::Write;
+
     let index = parse_stash_index(stash).ok_or_else(|| anyhow!("invalid stash name '{stash}'"))?;
     let repo = discover(root)?;
     let common = repo.common_dir();
     let log_path = common.join("logs/refs/stash");
+    let ref_path = common.join("refs/stash");
     let content =
         std::fs::read_to_string(&log_path).map_err(|_| anyhow!("no stash reflog entries"))?;
-    let mut lines: Vec<&str> = content.lines().collect();
+    let lines: Vec<&str> = content.lines().collect();
     if index >= lines.len() {
         anyhow::bail!("stash entry {stash} does not exist");
     }
-    lines.remove(lines.len() - 1 - index);
-    let ref_path = common.join("refs/stash");
-    if lines.is_empty() {
-        // Delete through gix first so a packed refs/stash cannot reappear
-        // when only the loose file is removed.
-        if let Ok(reference) = repo.find_reference("refs/stash") {
-            let _ = reference.delete();
-        }
-        let _ = std::fs::remove_file(&log_path);
-        let _ = std::fs::remove_file(&ref_path);
-        return Ok(format!("Dropped {stash}"));
-    }
-    let mut log = lines.join("\n");
-    log.push('\n');
-    lazecode_fs::file::write_atomic(&log_path, log.as_bytes())?;
+    let current = repo
+        .find_reference("refs/stash")
+        .ok()
+        .and_then(|reference| reference.target().try_id().map(|id| id.to_owned()))
+        .ok_or_else(|| anyhow!("refs/stash has no object target"))?;
     let top = lines
         .last()
         .and_then(|line| line.split_whitespace().nth(1))
         .ok_or_else(|| anyhow!("corrupt stash reflog"))?;
-    lazecode_fs::file::write_atomic(&ref_path, format!("{top}\n").as_bytes())?;
+    if !top.eq_ignore_ascii_case(&current.to_string()) {
+        anyhow::bail!("stash reflog and refs/stash disagree; stash changed concurrently");
+    }
+    if lines.len() == 1 {
+        // Git-compatible atomic deletion: the ref edit carries the oid we
+        // just verified, so a concurrent push/drop cannot be overwritten.
+        repo.edit_reference(RefEdit::delete_with_log(
+            "refs/stash".try_into()?,
+            PreviousValue::MustExistAndMatch(Target::Object(current)),
+            RefLog::AndReference,
+        ))
+        .map_err(|error| anyhow!("cannot drop stash: {error}"))?;
+        return Ok(format!("Dropped {stash}"));
+    }
+
+    let mut ref_lock = gix::lock::File::acquire_to_update_resource(
+        &ref_path,
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        0,
+    )
+    .map_err(|error| anyhow!("cannot lock refs/stash: {error}"))?;
+    let mut log_lock = gix::lock::File::acquire_to_update_resource(
+        &log_path,
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        0,
+    )
+    .map_err(|error| anyhow!("cannot lock the stash reflog: {error}"))?;
+
+    // Re-read while both locks are held and verify the expected old value
+    // again; another process cannot change either file until we commit.
+    let fresh = std::fs::read_to_string(&log_path).map_err(|_| anyhow!("no stash reflog entries"))?;
+    let mut lines: Vec<&str> = fresh.lines().collect();
+    if lines.len() != content.lines().count()
+        || index >= lines.len()
+        || !lines
+            .last()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .is_some_and(|oid| oid.eq_ignore_ascii_case(&current.to_string()))
+    {
+        anyhow::bail!("stash changed concurrently while dropping {stash}");
+    }
+    lines.remove(lines.len() - 1 - index);
+    let top = lines
+        .last()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or_else(|| anyhow!("corrupt stash reflog"))?;
+    let mut log = lines.join("\n");
+    log.push('\n');
+    log_lock
+        .write_all(log.as_bytes())
+        .map_err(|error| anyhow!("cannot write stash reflog: {error}"))?;
+    ref_lock
+        .write_all(format!("{top}\n").as_bytes())
+        .map_err(|error| anyhow!("cannot write refs/stash: {error}"))?;
+    log_lock
+        .commit()
+        .map_err(|error| anyhow!("cannot publish stash reflog: {error}"))?;
+    ref_lock
+        .commit()
+        .map_err(|error| anyhow!("cannot publish refs/stash: {error}"))?;
     Ok(format!("Dropped {stash}"))
 }
 
@@ -1073,6 +1178,8 @@ pub fn shelf_save(root: &Path, name: &str) -> Result<()> {
 }
 
 pub fn shelf_save_paths(root: &Path, name: &str, paths: &[String]) -> Result<()> {
+    let repo = discover(root)?;
+    let workdir = workdir(&repo)?;
     let name = sanitize_shelf_name(name)?;
     let name = name.as_str();
     let selected: Vec<String> = if paths.is_empty() {
@@ -1091,34 +1198,45 @@ pub fn shelf_save_paths(root: &Path, name: &str, paths: &[String]) -> Result<()>
     if !output.ends_with('\n') {
         output.push('\n');
     }
+    let retract: Vec<String> = if paths.is_empty() {
+        patch_paths(&output)
+    } else {
+        paths.to_vec()
+    };
     let dir = shelves_dir(root);
     std::fs::create_dir_all(&dir)?;
     let file = dir.join(format!("{name}.patch"));
     if file.exists() {
         anyhow::bail!("shelf '{name}' already exists");
     }
+    let backup = CheckoutBackup::capture(&repo, &workdir, retract.iter())?;
+    let old_index = std::fs::read(repo.index_path()).ok();
     lazecode_fs::file::write_atomic(&file, output.as_bytes())
         .map_err(|err| anyhow!("cannot write shelf: {err}"))?;
     // Retract exactly the shelved paths; reuse single-file discard so
     // staged-new files leave both disk and index.
-    let retract: Vec<String> = if paths.is_empty() {
-        patch_paths(&output)
-    } else {
-        paths.to_vec()
-    };
     let mut first_error: Option<anyhow::Error> = None;
     for path in &retract {
         if let Err(err) = crate::ops::discard_file_changes(root, path) {
-            // 部分撤回失败时不中断其余路径（与稳定版逐文件回滚一致），
-            // 但必须把首错误暴露给调用方，避免「看起来架藏成功」。
             if first_error.is_none() {
                 first_error = Some(err);
             }
         }
     }
     if let Some(err) = first_error {
-        return Err(err);
+        // The shelf file is only kept when every path was retracted. Restore
+        // the worktree and index, then remove the shelf so the user does not
+        // see a "saved" shelf with only half of its changes removed.
+        if let Err(restore_error) = backup.restore() {
+            log::error!("shelf save rollback failed: {restore_error}");
+        }
+        crate::ops::restore_index(&repo, old_index);
+        let _ = std::fs::remove_file(&file);
+        return Err(anyhow!(
+            "shelf '{name}' was rolled back because retracting failed: {err}"
+        ));
     }
+    backup.discard();
     Ok(())
 }
 

@@ -659,17 +659,9 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             if continue_resp.clicked() {
                 if op_conflicts {
                     if let Some(first) = conflicts.first() {
-                        if let Some(proj) = model.active_project() {
-                            let root = proj.root.clone();
-                            if let Ok(c) = lazecode_git::merge_file_content(&root, &first.path) {
-                                rt.dialog = crate::runtime::DialogState::ConflictResolve {
-                                    path: first.path.clone(),
-                                    ours: c.ours,
-                                    theirs: c.theirs,
-                                    worktree: c.worktree,
-                                };
-                            }
-                        }
+                        model.queue(Command::LoadConflictContent {
+                            path: first.path.clone(),
+                        });
                     }
                 } else {
                     match &sequencer {

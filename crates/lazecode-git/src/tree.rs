@@ -204,9 +204,19 @@ pub fn blob_bytes(repo: &gix::Repository, oid: ObjectId) -> Result<Vec<u8>> {
 
 /// Materialise a tree map into the worktree (only files, no submodules).
 pub fn materialize_tree(repo: &gix::Repository, map: &TreeMap) -> Result<()> {
-    let workdir = workdir(repo)?;
-    for (path, entry) in map {
-        let target = safe_worktree_join(&workdir, path)?;
+    fn is_gitattributes(path: &str) -> bool {
+        path == ".gitattributes" || path.ends_with("/.gitattributes")
+    }
+
+    fn write_entry(
+        repo: &gix::Repository,
+        workdir: &std::path::Path,
+        filters: &mut crate::filter::FilterContext<'_>,
+        path: &str,
+        entry: TreeEntry,
+    ) -> Result<()> {
+        crate::ops::validate_repo_path_in(repo, path)?;
+        let target = safe_worktree_join(workdir, path)?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -220,11 +230,11 @@ pub fn materialize_tree(repo: &gix::Repository, map: &TreeMap) -> Result<()> {
                 std::os::unix::fs::symlink(target_path, &target)?;
             }
             mode => {
-                let streamed = crate::filter::smudge_lfs_to_file_in(repo, path, &data, &target)?;
+                let streamed = filters.smudge_lfs_to_file(path, &data, &target)?;
                 let data = if streamed {
                     Vec::new()
                 } else {
-                    crate::filter::smudge_in(repo, path, &entry.oid.to_string(), data)?
+                    filters.smudge(path, &entry.oid.to_string(), data)?
                 };
                 let existing = if streamed {
                     None
@@ -241,6 +251,27 @@ pub fn materialize_tree(repo: &gix::Repository, map: &TreeMap) -> Result<()> {
                 let perms = if mode == 0o100755 { 0o755 } else { 0o644 };
                 let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(perms));
             }
+        }
+        Ok(())
+    }
+
+    let workdir = workdir(repo)?;
+    let mut filters = crate::filter::FilterContext::new(repo)?;
+    // Materialize .gitattributes files first and refresh the attribute stack
+    // before smudging any siblings in the same directory.
+    let mut updated_attrs = false;
+    for (path, entry) in map {
+        if is_gitattributes(path) {
+            write_entry(repo, &workdir, &mut filters, path, *entry)?;
+            updated_attrs = true;
+        }
+    }
+    if updated_attrs {
+        filters = crate::filter::FilterContext::new(repo)?;
+    }
+    for (path, entry) in map {
+        if !is_gitattributes(path) {
+            write_entry(repo, &workdir, &mut filters, path, *entry)?;
         }
     }
     Ok(())

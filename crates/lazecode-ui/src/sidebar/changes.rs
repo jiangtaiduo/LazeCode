@@ -12,6 +12,32 @@ fn file_row_index(
 ) -> Option<usize> {
     rows.position(|change| change == Some(file_index))
 }
+
+/// Command produced by the conflict header's Resolve link. Keeping the
+/// mapping pure makes the deferred read testable without synthesising egui
+/// pointer coordinates.
+pub fn conflict_resolve_command(
+    first: Option<usize>,
+    changes: &[lazecode_git::Change],
+) -> Option<Command> {
+    first
+        .and_then(|index| changes.get(index))
+        .map(|change| Command::LoadConflictContent {
+            path: change.path.clone(),
+        })
+}
+
+/// A Shift click without an anchor starts a fresh single selection instead
+/// of extending stale entries left over from an earlier range.
+pub fn start_fresh_selection(
+    selection: &mut HashSet<String>,
+    anchor: &mut Option<String>,
+    path: &str,
+) {
+    selection.clear();
+    selection.insert(path.to_string());
+    *anchor = Some(path.to_string());
+}
 #[allow(clippy::too_many_arguments)]
 pub(super) fn change_row(
     ui: &mut Ui,
@@ -122,6 +148,7 @@ pub(super) fn change_row(
     let mut discard_clicked = false;
     if response.hovered()
         && !change.untracked
+        && !is_ignored
         && icon_button(ui, rollback_rect, Icon::Undo, false, theme).clicked()
     {
         discard_clicked = true;
@@ -559,7 +586,7 @@ pub(super) fn source_control(
 
     // ----- 分组构建：Default（含冲突子组）→ 自定义列表 → Unversioned -----
     // 每帧从 JSON 重载归属（读取廉价；写入路径已统一走后台任务）。
-    let lists = lazecode_git::Changelists::open(&active(model).root);
+    let lists = rt.changelists(active(model).active_root());
     let default_name = lists
         .lists()
         .first()
@@ -998,7 +1025,14 @@ pub(super) fn source_control(
                             Pos2::new(rect.left() + 4.0, rect.top()),
                             Pos2::new(rect.right() - 4.0, rect.bottom()),
                         );
-                        let is_group_selected = selection.contains(&group.name);
+                        let group_paths: Vec<String> = group
+                            .files
+                            .iter()
+                            .chain(group.conflicts.iter())
+                            .map(|index| changes[*index].path.clone())
+                            .collect();
+                        let is_group_selected = !group_paths.is_empty()
+                            && group_paths.iter().all(|path| selection.contains(path));
                         let response = ui.interact(
                             rect,
                             ui.scope_id().with(("sc_header_row", row_index)),
@@ -1017,12 +1051,6 @@ pub(super) fn source_control(
                                 p.hover,
                             );
                         }
-                        let group_paths: Vec<String> = group
-                            .files
-                            .iter()
-                            .chain(group.conflicts.iter())
-                            .map(|index| changes[*index].path.clone())
-                            .collect();
                         if response.secondary_clicked() {
                             menu_open = Some((
                                 crate::runtime::MenuKind::ChangelistHeaderContext {
@@ -1036,7 +1064,7 @@ pub(super) fn source_control(
                             ));
                         }
                         // 组头三态勾选：有未勾项→全勾，否则全不勾。
-                        let mut paths: Vec<String> = group_paths;
+                        let mut paths: Vec<String> = group_paths.clone();
                         let state = group_check_state(&checked, &paths);
                         let checkbox_rect = Rect::from_center_size(
                             Pos2::new(rect.left() + 26.0, rect.center().y),
@@ -1102,7 +1130,10 @@ pub(super) fn source_control(
                             } else {
                                 let project = active_mut(model);
                                 project.change_selection.clear();
-                                project.change_selection.insert(group.name.clone());
+                                for path in &group_paths {
+                                    project.change_selection.insert(path.clone());
+                                }
+                                project.change_anchor = group_paths.first().cloned();
                             }
                         }
                     }
@@ -1158,32 +1189,27 @@ pub(super) fn source_control(
                             FontId::proportional(12.5),
                             p.rose,
                         );
-                        // Resolve 链接：打开首个冲突的三方解决对话框。
+                        // Resolve defers the 3-way read to a job: a failed
+                        // read must surface a toast instead of silently doing
+                        // nothing, and the click must not toggle folding.
                         let resolve_right = rect.right() - 12.0;
                         let resolve_rect = Rect::from_min_size(
                             Pos2::new(resolve_right - 60.0, rect.center().y - 9.0),
                             Vec2::new(60.0, 18.0),
                         );
-                        if ui
+                        let resolve_clicked = ui
                             .interact(
                                 resolve_rect,
                                 ui.scope_id().with(("resolve", group.key.clone())),
                                 Sense::click(),
                             )
-                            .clicked()
-                        {
-                            if let Some(first) = group.conflicts.first() {
-                                let path = changes[*first].path.clone();
-                                let root = active(model).active_root().to_path_buf();
-                                if let Ok(content) = lazecode_git::merge_file_content(&root, &path)
-                                {
-                                    rt.dialog = crate::runtime::DialogState::ConflictResolve {
-                                        path,
-                                        ours: content.ours,
-                                        theirs: content.theirs,
-                                        worktree: content.worktree,
-                                    };
-                                }
+                            .clicked();
+                        if resolve_clicked {
+                            if let Some(command) = conflict_resolve_command(
+                                group.conflicts.first().copied(),
+                                &changes,
+                            ) {
+                                model.queue(command);
                             }
                         }
                         ui.painter().text(
@@ -1193,7 +1219,7 @@ pub(super) fn source_control(
                             FontId::proportional(11.5),
                             p.accent,
                         );
-                        if response.clicked() && !chk_resp.clicked() {
+                        if response.clicked() && !chk_resp.clicked() && !resolve_clicked {
                             let project = active_mut(model);
                             if !project.collapsed_lists.remove(&conflict_key) {
                                 project.collapsed_lists.insert(conflict_key);
@@ -1430,13 +1456,20 @@ pub(super) fn source_control(
                                                 .insert(changes[flat_order[pos]].path.clone());
                                         }
                                     } else {
-                                        project.change_selection.clear();
-                                        project.change_selection.insert(path.clone());
-                                        project.change_anchor = Some(path.clone());
+                                        start_fresh_selection(
+                                            &mut project.change_selection,
+                                            &mut project.change_anchor,
+                                            &path,
+                                        );
                                     }
                                 } else {
-                                    project.change_selection.insert(path.clone());
-                                    project.change_anchor = Some(path.clone());
+                                    // No anchor means there is no range to
+                                    // extend: start a fresh single selection.
+                                    start_fresh_selection(
+                                        &mut project.change_selection,
+                                        &mut project.change_anchor,
+                                        &path,
+                                    );
                                 }
                             } else if modifiers.command || modifiers.ctrl {
                                 if !project.change_selection.remove(&path) {
@@ -1713,6 +1746,11 @@ pub(super) fn draw_commit_dock(
     let label = crate::tr!(model, "Commit", "提交").to_string();
     let response = primary_button(ui, commit_rect, &label, None, enabled, theme);
     if response.clicked() && enabled {
+        // A plain Commit must not inherit the push intent left over from a
+        // failed "Commit and Push…" attempt.
+        if let Some(project) = model.active_project_mut() {
+            project.open_push_after_commit = false;
+        }
         model.queue(Command::Commit);
     }
     let push_label = crate::tr!(model, "Commit and Push...", "提交并推送…").to_string();

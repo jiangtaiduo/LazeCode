@@ -6,6 +6,18 @@ All notable changes to LazeCode are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.15] - 2026-11-30
+
+### Fixed
+
+- Background work rejected by the full job queue is deferred and retried instead of being dropped; submission failures now surface an error and roll back busy state, and quitting waits for deferred jobs and the updater thread. Job keys include the operation payload, so two different edits or Git commands to the same target are no longer deduplicated into one.
+- Saving the same file twice no longer races: writes are serialized per path, keep the newest revision, and recheck disk identity before each write.
+- The updater hashes the bytes it actually extracts, recovers a bundle left without a live copy after an interrupted swap, and stages installs beside the target instead of in the config directory.
+- Find-in-files and Replace-in-files share one walk, so a display limit can no longer truncate a replacement; literal replacements keep `$` verbatim while regex replacements still expand captures. File-watcher overflow raised during the debounce window is no longer lost.
+- Git operations validate repo paths and remote names, reject symlink escapes, and write LFS snapshots through private temp files; checkout-and-rebase now runs as one atomic job that respects dirty editors, worktree removal checks local changes off-thread, and conflict resolution loads three-way content in the background.
+- Git graph lanes and ref-tree keys no longer collide when branch names share a section or directory name; diffs normalize CRLF, `ident` worktree bytes and LFS pointers, and ref-worktree diffs select the first real change among candidate paths.
+- Shortcuts yield to focused text fields, cascade menus close when the pointer leaves them, Go to Line opens its dialog, and terminal search in the alternate screen no longer highlights or scrolls cold hits. Single-file consoles use a real cwd, and temporary revision snapshots are no longer persisted in the workspace.
+
 ## [0.4.14] - 2026-11-27
 
 ### Changed

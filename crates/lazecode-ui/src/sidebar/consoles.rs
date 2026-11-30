@@ -264,10 +264,12 @@ pub(super) fn consoles(
                                 Vec2::new(ui.available_width(), 44.0),
                                 Sense::click(),
                             );
-                            let active = model.active_project == Some(row.project)
-                                && model.projects[row.project].worktrees[row.worktree]
-                                    .active_terminal
-                                    == Some(row.terminal);
+                            let active = console_row_active(
+                                model,
+                                row.project,
+                                row.worktree,
+                                row.terminal,
+                            );
                             if active {
                                 ui.painter().rect_filled(
                                     row_rect.shrink2(Vec2::new(6.0, 2.0)),
@@ -370,6 +372,20 @@ pub(super) fn consoles(
     );
 }
 
+/// Highlight only the pane the terminal dock actually shows. Every worktree
+/// remembers its own active pane, so checking only `active_terminal` leaves
+/// rows from non-focused checkouts highlighted at the same time.
+fn console_row_active(
+    model: &AppModel,
+    project: usize,
+    worktree: usize,
+    terminal: u64,
+) -> bool {
+    model.active_project == Some(project)
+        && model.projects[project].active_worktree == worktree
+        && model.projects[project].worktrees[worktree].active_terminal == Some(terminal)
+}
+
 /// 组头右侧的状态摘要：只统计控制台条目前面红色转圈（正在输出）的数量。
 /// 没有红圈时显示灰色 `idle`。
 fn group_summary(
@@ -435,5 +451,62 @@ fn format_elapsed(seconds: u64) -> String {
         format!("{}m {:02}s", seconds / 60, seconds % 60)
     } else {
         format!("{}h {:02}m", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lazecode_core::{ProjectState, Settings, UiState, WorktreeState};
+    use std::collections::HashSet;
+
+    #[test]
+    fn only_the_active_worktree_console_is_highlighted() {
+        let settings = Settings::default();
+        let stamp = format!("lazecode-consoles-active-{}", std::process::id());
+        let root = std::env::temp_dir().join(&stamp);
+        let other = root.join("feature");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&other).unwrap();
+
+        let mut model = AppModel {
+            settings: settings.clone(),
+            projects: Vec::new(),
+            active_project: None,
+            ui: UiState::default(),
+            toasts: Vec::new(),
+            recent: Vec::new(),
+            recent_files: Vec::new(),
+            commands: Vec::new(),
+            notifier: None,
+            lsp: lazecode_core::LspManager::new(false, None),
+            should_quit: false,
+            version: "test",
+            favorite_branches: HashSet::new(),
+            git_cmd_log: Vec::new(),
+        };
+        model.projects.push(ProjectState::open(root.clone(), &settings, None).unwrap());
+        model.projects[0].worktrees.push(WorktreeState::load(
+            "feature".to_string(),
+            other,
+            false,
+            &[],
+        ));
+        model.active_project = Some(0);
+        model.projects[0].active_worktree = 0;
+        model.projects[0].worktrees[0].active_terminal = Some(10);
+        model.projects[0].worktrees[1].active_terminal = Some(20);
+
+        assert!(console_row_active(&model, 0, 0, 10));
+        assert!(!console_row_active(&model, 0, 1, 20));
+
+        model.projects[0].active_worktree = 1;
+        assert!(!console_row_active(&model, 0, 0, 10));
+        assert!(console_row_active(&model, 0, 1, 20));
+
+        model.active_project = None;
+        assert!(!console_row_active(&model, 0, 1, 20));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

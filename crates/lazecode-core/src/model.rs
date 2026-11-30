@@ -1089,7 +1089,10 @@ pub struct ProjectState {
     /// True if the history walk has reached the root commit (no more commits to load).
     pub log_reached_end: bool,
     pub log_branch: Option<String>,
+    /// Active commit. The Git-log list paints this and `selected_commits`, so
+    /// writers must keep it inside that list whenever the list is non-empty.
     pub selected_commit: Option<String>,
+    /// Current multi-selection; empty means no explicit selection.
     pub selected_commits: Vec<String>,
     pub is_single_file: bool,
     pub commit_details: Option<CommitDetails>,

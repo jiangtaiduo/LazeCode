@@ -23,6 +23,13 @@ fn shelf_date(seconds: u64) -> String {
     }
 }
 
+/// File rows come from every shelf; a path selection only resolves inside
+/// the shelf that owns the row, never across shelves.
+fn shelf_file_selected(rt: &UiRuntime, shelf: &str, path: &str) -> bool {
+    rt.shelf_selected.as_deref() == Some(shelf)
+        && rt.shelf_file_sel.iter().any(|selected| selected == path)
+}
+
 /// 稳定版 Shelf 页签：架藏列表（可展开文件）+ Recently Deleted + 右键。
 pub(super) fn shelf_view(
     ui: &mut Ui,
@@ -265,7 +272,7 @@ pub(super) fn shelf_view(
                             Pos2::new(rect.left() + 22.0, rect.top() + 1.0),
                             Pos2::new(rect.right() - 2.0, rect.bottom() - 1.0),
                         );
-                        let selected = rt.shelf_file_sel.contains(path);
+                        let selected = shelf_file_selected(rt, shelf, path);
                         if selected || response.hovered() {
                             ui.painter().rect_filled(
                                 row_rect,
@@ -343,4 +350,19 @@ pub(super) fn shelf_view(
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_selection_does_not_leak_across_shelves() {
+        let mut rt = UiRuntime::default();
+        rt.shelf_selected = Some("A".to_string());
+        rt.shelf_file_sel.push("src/lib.rs".to_string());
+
+        assert!(shelf_file_selected(&rt, "A", "src/lib.rs"));
+        assert!(!shelf_file_selected(&rt, "B", "src/lib.rs"));
+    }
 }

@@ -1644,6 +1644,10 @@ pub(super) fn draw_git_log(
                             model.queue(Command::LogLoadMore);
                             model.ui.git_jump_to_commit = Some(arrow.peer_id.clone());
                         } else {
+                            // The row list paints both selection fields; a
+                            // stale multi-selection would highlight two rows.
+                            model.projects[index].selected_commits =
+                                vec![arrow.peer_id.clone()];
                             select_commit = Some(arrow.peer_id.clone());
                             jump_to = Some(arrow.peer_id.clone());
                         }

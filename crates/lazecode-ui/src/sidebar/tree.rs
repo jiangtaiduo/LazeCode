@@ -588,12 +588,11 @@ pub(super) fn draw_tree(
                     let cmd_down = ui.input(|i| i.modifiers.command);
                     let shift_down = ui.input(|i| i.modifiers.shift);
                     if cmd_down {
-                        if model.ui.tree_selection.contains(&row.path) {
-                            model.ui.tree_selection.remove(&row.path);
-                        } else {
-                            model.ui.tree_selection.insert(row.path.clone());
-                        }
-                        model.ui.tree_selected = Some(row.path.clone());
+                        cmd_toggle_tree_row(
+                            &mut model.ui.tree_selection,
+                            &mut model.ui.tree_selected,
+                            &row.path,
+                        );
                     } else if shift_down {
                         let anchor = model.ui.tree_selected.clone();
                         if let Some(anchor) = anchor {
@@ -669,6 +668,27 @@ fn collect_matches(
                 }
             }
         }
+    }
+}
+
+/// Cmd/Ctrl-click toggles one row. Removing the last row must clear the
+/// single selection too: the draw fallback would otherwise re-highlight the
+/// row the user just deselected.
+fn cmd_toggle_tree_row(
+    selection: &mut std::collections::HashSet<std::path::PathBuf>,
+    selected: &mut Option<std::path::PathBuf>,
+    path: &Path,
+) {
+    if selection.remove(path) {
+        if selected.as_deref() == Some(path) {
+            *selected = selection.iter().next().cloned();
+        }
+        if selection.is_empty() {
+            *selected = None;
+        }
+    } else {
+        selection.insert(path.to_path_buf());
+        *selected = Some(path.to_path_buf());
     }
 }
 
@@ -759,5 +779,23 @@ mod tests {
         assert_eq!(node.children.len(), 1);
         assert_eq!(node.children[0].path, Path::new("late/child.txt"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cmd_click_removing_a_row_keeps_selection_in_sync() {
+        let mut selection = std::collections::HashSet::from([std::path::PathBuf::from("a.rs")]);
+        let mut selected = Some(std::path::PathBuf::from("a.rs"));
+
+        cmd_toggle_tree_row(&mut selection, &mut selected, Path::new("a.rs"));
+        assert!(selection.is_empty());
+        assert_eq!(selected, None);
+
+        cmd_toggle_tree_row(&mut selection, &mut selected, Path::new("b.rs"));
+        cmd_toggle_tree_row(&mut selection, &mut selected, Path::new("a.rs"));
+        assert_eq!(selection.len(), 2);
+        assert_eq!(selected.as_deref(), Some(Path::new("a.rs")));
+
+        cmd_toggle_tree_row(&mut selection, &mut selected, Path::new("a.rs"));
+        assert_eq!(selected.as_deref(), Some(Path::new("b.rs")));
     }
 }

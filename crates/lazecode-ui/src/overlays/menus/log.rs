@@ -471,6 +471,7 @@ pub(super) fn draw_commit_menu(
             2 => {
                 if let Some(parent) = commit.parents.first() {
                     let parent = parent.clone();
+                    model.projects[index].selected_commits = vec![parent.clone()];
                     model.projects[index].selected_commit = Some(parent.clone());
                     model.queue(Command::SelectCommit(parent));
                 }
@@ -482,6 +483,7 @@ pub(super) fn draw_commit_menu(
                     .find(|probe| probe.parents.iter().any(|parent| parent == &commit.id))
                     .map(|child| child.id.clone())
                 {
+                    model.projects[index].selected_commits = vec![child.clone()];
                     model.projects[index].selected_commit = Some(child.clone());
                     model.queue(Command::SelectCommit(child));
                 }

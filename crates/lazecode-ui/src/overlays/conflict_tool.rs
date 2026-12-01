@@ -24,20 +24,22 @@ pub(super) fn draw_conflict_tool(
     let font = FontId::monospace(10.5);
 
     // Top action bar
-    let header_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 44.0));
-    ui.painter()
-        .rect_filled(header_rect, egui::CornerRadius::same(6), p.tabstrip);
-    ui.painter().hline(
-        header_rect.x_range(),
-        header_rect.bottom() - 0.5,
-        Stroke::new(1.0, p.border_soft),
-    );
+    let header_rect = crate::overlays::dialog_header(ui.painter(), rect, theme);
 
+    crate::icons::paint(
+        ui.painter(),
+        Rect::from_center_size(
+            Pos2::new(header_rect.left() + 18.0, header_rect.center().y),
+            Vec2::splat(14.0),
+        ),
+        crate::icons::Icon::Bolt,
+        p.amber,
+    );
     ui.painter().text(
-        Pos2::new(header_rect.left() + 16.0, header_rect.center().y),
+        Pos2::new(header_rect.left() + 30.0, header_rect.center().y),
         Align2::LEFT_CENTER,
         format!(
-            "⚡ {} — {}",
+            "{} — {}",
             if zh {
                 "三方冲突解决"
             } else {

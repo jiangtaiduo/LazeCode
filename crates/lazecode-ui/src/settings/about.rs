@@ -16,11 +16,15 @@ pub(super) fn about(ui: &mut Ui, model: &AppModel, theme: &Theme, rect: Rect) {
             "纯 Rust 的代码、Git 与终端工作空间。"
         ),
     );
-    let mut y = rect.top() + 72.0;
     let rows = [
         (
             crate::tr!(model, "Version", "版本"),
             model.version.to_string(),
+        ),
+        (
+            crate::tr!(model, "Interface style", "界面风格"),
+            crate::skins::scheme_name(model.settings.ui_scheme, model.settings.language.is_zh())
+                .to_string(),
         ),
         (
             crate::tr!(model, "UI", "界面"),
@@ -37,24 +41,45 @@ pub(super) fn about(ui: &mut Ui, model: &AppModel, theme: &Theme, rect: Rect) {
         ),
         (crate::tr!(model, "License", "许可证"), "MIT".to_string()),
     ];
-    for (label, value) in rows {
+    let card_r = theme.style.control_radius.max(8);
+    let card = Rect::from_min_size(
+        Pos2::new(rect.left(), rect.top() + 62.0),
+        Vec2::new(rect.width().min(540.0), rows.len() as f32 * 28.0 + 18.0),
+    );
+    ui.painter()
+        .rect_filled(card, egui::CornerRadius::same(card_r), p.surface_card);
+    ui.painter().rect_stroke(
+        card,
+        egui::CornerRadius::same(card_r),
+        Stroke::new(1.0, p.border_soft),
+        StrokeKind::Inside,
+    );
+    let mut y = card.top() + 23.0;
+    for (idx, (label, value)) in rows.iter().enumerate() {
+        if idx > 0 {
+            ui.painter().hline(
+                (card.left() + 14.0)..=(card.right() - 14.0),
+                y - 14.0,
+                Stroke::new(1.0, p.hairline),
+            );
+        }
         ui.painter().text(
-            Pos2::new(rect.left(), y),
+            Pos2::new(card.left() + 16.0, y),
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(11.0),
             p.text3,
         );
         ui.painter().text(
-            Pos2::new(rect.left() + 130.0, y),
+            Pos2::new(card.left() + 146.0, y),
             Align2::LEFT_CENTER,
             value,
             FontId::monospace(10.5),
-            p.text2,
+            p.text,
         );
         y += 28.0;
     }
-    y += 16.0;
+    let mut y = card.bottom() + 22.0;
     ui.painter().text(
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,

@@ -1,7 +1,7 @@
 //! Branch / worktree / tab dialog bodies: create, checkout, delete, rename,
 //! remove worktree and close-dirty-tab.
 
-use egui::{Align2, FontId, Key, Pos2, Rect, Stroke, StrokeKind, TextEdit, Ui, Vec2};
+use egui::{Align2, FontId, Key, Pos2, Rect, TextEdit, Ui, Vec2};
 use lazecode_core::AppModel;
 
 use crate::runtime::{DialogState, UiRuntime};
@@ -46,14 +46,7 @@ pub(super) fn draw_new_branch(
         Pos2::new(rect.left() + 22.0, rect.top() + 112.0),
         Vec2::new(rect.width() - 44.0, 30.0),
     );
-    ui.painter()
-        .rect_filled(input, egui::CornerRadius::same(5), p.panel2);
-    ui.painter().rect_stroke(
-        input,
-        egui::CornerRadius::same(5),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    crate::widgets::input_frame(ui.painter(), input, false, theme);
     let response = ui.put(
         input.shrink2(Vec2::new(8.0, 4.0)),
         TextEdit::singleline(value)
@@ -113,14 +106,7 @@ pub(super) fn draw_checkout_revision(
         Pos2::new(rect.left() + 22.0, rect.top() + 94.0),
         Vec2::new(rect.width() - 44.0, 30.0),
     );
-    ui.painter()
-        .rect_filled(input, egui::CornerRadius::same(5), p.panel2);
-    ui.painter().rect_stroke(
-        input,
-        egui::CornerRadius::same(5),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    crate::widgets::input_frame(ui.painter(), input, false, theme);
     let response = ui.put(
         input.shrink2(Vec2::new(8.0, 4.0)),
         TextEdit::singleline(value)
@@ -234,14 +220,7 @@ pub(super) fn draw_rename_branch(
         Pos2::new(rect.left() + 22.0, rect.top() + 90.0),
         Vec2::new(rect.width() - 44.0, 30.0),
     );
-    ui.painter()
-        .rect_filled(input, egui::CornerRadius::same(5), p.panel2);
-    ui.painter().rect_stroke(
-        input,
-        egui::CornerRadius::same(5),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    crate::widgets::input_frame(ui.painter(), input, false, theme);
     let response = ui.put(
         input.shrink2(Vec2::new(8.0, 4.0)),
         TextEdit::singleline(value)

@@ -58,9 +58,25 @@ const HEAD_H: f32 = 28.0;
 
 pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme, rect: Rect) {
     let p = theme.palette;
-    ui.painter().rect_filled(rect, 0.0, p.panel);
+    let r = theme.style.island_radius;
+    if r == 0 {
+        ui.painter().rect_filled(rect, 0.0, p.panel);
+    }
     let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEAD_H));
-    ui.painter().rect_filled(head, 0.0, p.panel);
+    if r > 0 {
+        ui.painter().rect_filled(
+            head,
+            egui::CornerRadius {
+                nw: r,
+                ne: r,
+                sw: 0,
+                se: 0,
+            },
+            p.surface_card,
+        );
+    } else {
+        ui.painter().rect_filled(head, 0.0, p.panel);
+    }
     ui.painter().hline(
         head.x_range(),
         head.bottom() - 0.5,
@@ -78,9 +94,23 @@ pub fn draw_terminal_dock(
     rect: Rect,
 ) {
     let p = theme.palette;
+    let r = theme.style.island_radius;
     // 稳定版 `.terminal-header-bar`（30px，双击最大化）。
     let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 30.0));
-    ui.painter().rect_filled(head, 0.0, p.titlebar);
+    if r > 0 {
+        ui.painter().rect_filled(
+            head,
+            egui::CornerRadius {
+                nw: r,
+                ne: r,
+                sw: 0,
+                se: 0,
+            },
+            p.tabstrip,
+        );
+    } else {
+        ui.painter().rect_filled(head, 0.0, p.titlebar);
+    }
     ui.painter().hline(
         head.x_range(),
         head.bottom() - 0.5,
@@ -134,40 +164,45 @@ pub fn draw_terminal_dock(
             Sense::click(),
         );
         if *is_active {
-            ui.painter().rect_filled(
-                tab,
-                egui::CornerRadius {
-                    nw: 4,
-                    ne: 4,
-                    se: 0,
-                    sw: 0,
-                },
-                p.terminal_bg,
-            );
-            ui.painter().rect_filled(
-                Rect::from_min_max(tab.min, Pos2::new(tab.right(), tab.top() + 2.0)),
-                egui::CornerRadius::ZERO,
-                p.accent,
-            );
+            if theme.style.pill_tabs {
+                let pill = tab.shrink2(Vec2::new(2.0, 2.0));
+                let cr = egui::CornerRadius::same(theme.style.control_radius);
+                ui.painter().rect_filled(pill, cr, p.terminal_bg);
+                ui.painter().rect_stroke(
+                    pill,
+                    cr,
+                    Stroke::new(1.0, p.border_soft),
+                    StrokeKind::Inside,
+                );
+            } else {
+                ui.painter().rect_filled(
+                    tab,
+                    egui::CornerRadius {
+                        nw: 4,
+                        ne: 4,
+                        se: 0,
+                        sw: 0,
+                    },
+                    p.terminal_bg,
+                );
+                ui.painter().rect_filled(
+                    Rect::from_min_max(tab.min, Pos2::new(tab.right(), tab.top() + 2.0)),
+                    egui::CornerRadius::ZERO,
+                    p.accent,
+                );
+            }
         } else if response.hovered() || close_response.hovered() {
             ui.painter().rect_filled(
                 tab,
-                egui::CornerRadius {
-                    nw: 4,
-                    ne: 4,
-                    se: 0,
-                    sw: 0,
-                },
+                egui::CornerRadius::same(theme.style.control_radius.min(5)),
                 p.hover,
             );
         }
-        // `>_` 等宽 10px accent（稳定版 tab-term-icon）。
-        ui.painter().text(
-            Pos2::new(tab.left() + 10.0, tab.center().y),
-            Align2::LEFT_CENTER,
-            ">_",
-            FontId::monospace(10.0),
-            p.accent,
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(Pos2::new(tab.left() + 14.0, tab.center().y), Vec2::splat(12.0)),
+            Icon::Terminal,
+            if *is_active { p.accent } else { p.text3 },
         );
         text_clipped(
             ui.painter(),
@@ -185,11 +220,10 @@ pub fn draw_terminal_dock(
                 .circle_filled(close_rect_inner.center(), 7.0, p.hover);
         }
         if close_response.hovered() || *is_active {
-            ui.painter().text(
-                close_rect_inner.center(),
-                Align2::CENTER_CENTER,
-                "×",
-                FontId::proportional(10.0),
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(close_rect_inner.center(), Vec2::splat(10.0)),
+                Icon::X,
                 if close_response.hovered() {
                     p.text_bright
                 } else {
@@ -434,11 +468,10 @@ pub fn draw_terminal_dock(
                     ),
                     StrokeKind::Inside,
                 );
-                ui.painter().text(
-                    close_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "×",
-                    FontId::proportional(10.0),
+                paint_icon(
+                    ui.painter(),
+                    Rect::from_center_size(close_rect.center(), Vec2::splat(10.0)),
+                    Icon::X,
                     if close_response.hovered() {
                         p.text_bright
                     } else {
@@ -646,7 +679,21 @@ fn draw_git_panel(
 
 fn draw_git_console(ui: &mut Ui, model: &AppModel, theme: &Theme, body: Rect) {
     let p = theme.palette;
-    ui.painter().rect_filled(body, 0.0, p.terminal_bg);
+    if theme.style.island_radius == 0 {
+        ui.painter().rect_filled(body, 0.0, p.terminal_bg);
+    } else {
+        let r = theme.style.island_radius;
+        ui.painter().rect_filled(
+            body,
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: r,
+                se: r,
+            },
+            p.terminal_bg,
+        );
+    }
     super::app_ui::region(ui, body.shrink(10.0), "git-console-region", |ui| {
         egui::ScrollArea::vertical()
             .id_salt("git-console-scroll")

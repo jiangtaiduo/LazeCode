@@ -387,7 +387,7 @@ pub fn compare_drawer(
                         icon_rect,
                         Icon::File,
                         if row.selected {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 230)
+                            p.accent_on_fill.gamma_multiply(0.90)
                         } else {
                             p.text3
                         },
@@ -418,7 +418,7 @@ pub fn compare_drawer(
                     let text_left = row_rect.left() + indent + 12.0;
                     let text_right = num_left - if num_w > 0.0 { 8.0 } else { 2.0 };
                     let name_color = if row.selected {
-                        Color32::WHITE
+                        p.accent_on_fill
                     } else if row.status == 'A' || row.status == '?' || row.status == 'R' {
                         p.green
                     } else if row.status == 'D' {
@@ -460,7 +460,7 @@ pub fn compare_drawer(
                                         parent,
                                         path_font,
                                         if row.selected {
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 165)
+                                            p.accent_on_fill.gamma_multiply(0.75)
                                         } else {
                                             p.text3
                                         },
@@ -479,7 +479,7 @@ pub fn compare_drawer(
                             label,
                             num_font.clone(),
                             if row.selected {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 220)
+                                p.accent_on_fill.gamma_multiply(0.88)
                             } else {
                                 p.green
                             },
@@ -495,7 +495,7 @@ pub fn compare_drawer(
                             label,
                             num_font,
                             if row.selected {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 220)
+                                p.accent_on_fill.gamma_multiply(0.88)
                             } else {
                                 p.rose
                             },

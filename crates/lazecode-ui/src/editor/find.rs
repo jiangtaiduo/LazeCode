@@ -23,11 +23,13 @@ pub(super) fn draw_find(
         Pos2::new(rect.right() - 446.0, rect.top() + 8.0),
         Vec2::new(434.0, 106.0),
     );
+    let r = theme.style.modal_radius.min(10);
+    crate::overlays::dialog_shadow(ui.painter(), panel, theme, r as f32, 6.0, 20.0, 56);
     ui.painter()
-        .rect_filled(panel, egui::CornerRadius::same(8), p.elev);
+        .rect_filled(panel, egui::CornerRadius::same(r), p.elev);
     ui.painter().rect_stroke(
         panel,
-        egui::CornerRadius::same(8),
+        egui::CornerRadius::same(r),
         Stroke::new(1.0, p.border_strong),
         StrokeKind::Inside,
     );
@@ -37,8 +39,7 @@ pub(super) fn draw_find(
         Pos2::new(panel.left() + 10.0, panel.top() + 8.0),
         Vec2::new(panel.width() - 44.0, 24.0),
     );
-    ui.painter()
-        .rect_filled(input_rect, egui::CornerRadius::same(5), p.panel2);
+    crate::widgets::input_frame(ui.painter(), input_rect, false, theme);
     let query_rect = Rect::from_min_max(
         Pos2::new(input_rect.left() + 8.0, input_rect.top() + 2.0),
         Pos2::new(input_rect.right() - 70.0, input_rect.bottom() - 2.0),
@@ -100,8 +101,7 @@ pub(super) fn draw_find(
         Pos2::new(panel.left() + 10.0, panel.top() + 38.0),
         Vec2::new(panel.width() - 176.0, 24.0),
     );
-    ui.painter()
-        .rect_filled(replace_rect, egui::CornerRadius::same(5), p.panel2);
+    crate::widgets::input_frame(ui.painter(), replace_rect, false, theme);
     let field = Rect::from_min_max(
         Pos2::new(replace_rect.left() + 8.0, replace_rect.top() + 2.0),
         Pos2::new(replace_rect.right() - 8.0, replace_rect.bottom() - 2.0),

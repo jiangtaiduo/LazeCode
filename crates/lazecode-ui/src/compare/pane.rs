@@ -71,13 +71,13 @@ pub(super) fn draw_pane(
         Align2::LEFT_CENTER,
     );
     if side_index == 0 {
-        // 稳定版 Swap 只出现在 left（上）pane：cb-swap-btn [⇄ Swap Branches]。
         let label = if zh {
-            "⇄ 交换分支"
+            "交换分支"
         } else {
-            "⇄ Swap Branches"
+            "Swap Branches"
         };
-        let w = label.chars().count() as f32 * 6.0 + 18.0;
+        let label_w = crate::widgets::text_width(ui.painter(), label, FontId::proportional(12.0));
+        let w = label_w + 30.0;
         let swap = Rect::from_min_size(
             Pos2::new(banner.right() - 8.0 - w, banner.center().y - 10.0),
             Vec2::new(w, 20.0),
@@ -93,11 +93,17 @@ pub(super) fn draw_pane(
                 StrokeKind::Inside,
             );
         }
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(Pos2::new(swap.left() + 12.0, swap.center().y), Vec2::splat(12.0)),
+            Icon::Swap,
+            if resp.hovered() { p.text_bright } else { p.text2 },
+        );
         ui.painter().text(
-            swap.center(),
-            Align2::CENTER_CENTER,
+            Pos2::new(swap.left() + 22.0, swap.center().y),
+            Align2::LEFT_CENTER,
             label,
-            FontId::proportional(12.5),
+            FontId::proportional(12.0),
             if resp.hovered() {
                 p.text_bright
             } else {
@@ -635,6 +641,13 @@ pub(super) fn draw_pane(
 
                     // DAG cell（26px，与行高等高）。
                     if show_graph {
+                        let row_bg = if is_selected {
+                            p.selected_row
+                        } else if response.hovered() {
+                            p.hover
+                        } else {
+                            p.editor
+                        };
                         let cell_rect = Rect::from_min_size(row.min, Vec2::new(36.0, ROW_H));
                         crate::panel::draw_dag_cell(
                             ui.painter(),
@@ -642,6 +655,8 @@ pub(super) fn draw_pane(
                             dag.rows.get(&commit.id),
                             dag.breaks.get(&commit.id),
                             commit,
+                            theme,
+                            row_bg,
                         );
                     }
 

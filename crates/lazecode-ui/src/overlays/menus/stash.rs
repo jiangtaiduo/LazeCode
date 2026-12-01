@@ -57,7 +57,7 @@ pub(super) fn draw_stash_entry_menu(
             stash.is_some(),
         ),
         (
-            crate::tr!(model, "Unstash…", "Unstash…"),
+            crate::tr!(model, "Unstash…", "从贮藏恢复…"),
             2,
             false,
             stash.is_some(),

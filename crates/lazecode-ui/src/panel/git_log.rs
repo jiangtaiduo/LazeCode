@@ -127,6 +127,8 @@ pub(crate) fn draw_dag_cell(
     layout: Option<&GraphRowLayout>,
     brk: Option<&GraphBreak>,
     commit: &CommitInfo,
+    theme: &Theme,
+    row_bg: Color32,
 ) {
     let node = layout.map(|l| l.node).unwrap_or(commit.lane);
     let has_in_node = layout.map(|l| l.has_in_node).unwrap_or(true);
@@ -149,6 +151,7 @@ pub(crate) fn draw_dag_cell(
     let stroke_w = 2.0;
 
     let to_x = |lane: usize| -> f32 { start_x + lane_x(lane) };
+    let lane_rgb = |lane: usize| -> Color32 { theme.palette.lane[lane % theme.palette.lane.len()] };
     let xm = to_x(node);
 
     // 1. Straight vertical lines (continuous, extending by 0.5px to bridge subpixel gaps)
@@ -166,10 +169,9 @@ pub(crate) fn draw_dag_cell(
         } else {
             y_bottom + 0.5
         };
-        let c = lane_color(lane);
         painter.line_segment(
             [Pos2::new(to_x(lane), y1), Pos2::new(to_x(lane), y2)],
-            Stroke::new(stroke_w, Color32::from_rgb(c.0, c.1, c.2)),
+            Stroke::new(stroke_w, lane_rgb(lane)),
         );
     }
 
@@ -180,24 +182,22 @@ pub(crate) fn draw_dag_cell(
         } else {
             y_top
         };
-        let c = lane_color(node);
         painter.line_segment(
             [Pos2::new(xm, y1), Pos2::new(xm, half_y)],
-            Stroke::new(stroke_w, Color32::from_rgb(c.0, c.1, c.2)),
+            Stroke::new(stroke_w, lane_rgb(node)),
         );
     }
 
     // 3. Incoming merge curves (ins)
     for &src in ins {
         if src != node {
-            let c = lane_color(src);
             let src_x = to_x(src);
             paint_quad_bezier(
                 painter,
                 Pos2::new(src_x, y_top),
                 Pos2::new(src_x, half_y),
                 Pos2::new(xm, half_y),
-                Stroke::new(stroke_w, Color32::from_rgb(c.0, c.1, c.2)),
+                Stroke::new(stroke_w, lane_rgb(src)),
             );
         }
     }
@@ -205,7 +205,6 @@ pub(crate) fn draw_dag_cell(
     // 4. Outgoing fork curves (outs)
     for &(from, to) in outs {
         let _ = from;
-        let c = lane_color(to);
         if to == node {
             let y2 = if gap_below.contains(&node) {
                 y_bottom - GRAPH_BREAK_GAP
@@ -214,7 +213,7 @@ pub(crate) fn draw_dag_cell(
             };
             painter.line_segment(
                 [Pos2::new(xm, half_y), Pos2::new(xm, y2)],
-                Stroke::new(stroke_w, Color32::from_rgb(c.0, c.1, c.2)),
+                Stroke::new(stroke_w, lane_rgb(to)),
             );
         } else {
             let target_x = to_x(to);
@@ -228,32 +227,26 @@ pub(crate) fn draw_dag_cell(
                 Pos2::new(xm, half_y),
                 Pos2::new(target_x, half_y),
                 Pos2::new(target_x, y2),
-                Stroke::new(stroke_w, Color32::from_rgb(c.0, c.1, c.2)),
+                Stroke::new(stroke_w, lane_rgb(to)),
             );
         }
     }
 
-    // 5. Commit node circle: solid filled color with 1.5px white border
-    let node_c = lane_color(node);
-    painter.circle_filled(
-        Pos2::new(xm, half_y),
-        NODE_R,
-        Color32::from_rgb(node_c.0, node_c.1, node_c.2),
-    );
+    // 5. Commit node circle: theme-fitted lane colour with row-background ring.
+    painter.circle_filled(Pos2::new(xm, half_y), NODE_R, lane_rgb(node));
     painter.circle_stroke(
         Pos2::new(xm, half_y),
         NODE_R,
-        Stroke::new(1.5, Color32::WHITE),
+        Stroke::new(1.5, row_bg),
     );
 
-    // 6. Fold break arrows (Image #2)
+    // 6. Fold break arrows
     if let Some(brk) = brk {
         for arrow in &brk.below {
             let x = to_x(arrow.lane);
             let tip = Pos2::new(x, y_bottom - GRAPH_BREAK_GAP);
             let base_y = tip.y - 6.0;
-            let c = lane_color(arrow.lane);
-            let color = Color32::from_rgb(c.0, c.1, c.2);
+            let color = lane_rgb(arrow.lane);
             let poly = vec![Pos2::new(x - 4.5, base_y), Pos2::new(x + 4.5, base_y), tip];
             painter.add(egui::Shape::convex_polygon(poly, color, Stroke::NONE));
         }
@@ -262,8 +255,7 @@ pub(crate) fn draw_dag_cell(
             let x = to_x(arrow.lane);
             let tip = Pos2::new(x, y_top + GRAPH_BREAK_GAP);
             let base_y = tip.y + 6.0;
-            let c = lane_color(arrow.lane);
-            let color = Color32::from_rgb(c.0, c.1, c.2);
+            let color = lane_rgb(arrow.lane);
             let poly = vec![Pos2::new(x - 4.5, base_y), Pos2::new(x + 4.5, base_y), tip];
             painter.add(egui::Shape::convex_polygon(poly, color, Stroke::NONE));
         }
@@ -1492,6 +1484,13 @@ pub(super) fn draw_git_log(
 
                 // 1. DAG cell (100% continuous vertical lines, zero inter-row gaps)
                 if show_graph {
+                    let row_bg = if is_selected {
+                        p.selected_row
+                    } else if response.hovered() {
+                        p.hover
+                    } else {
+                        p.panel
+                    };
                     let cell_rect = Rect::from_min_size(row.min, Vec2::new(dag_width, row_h));
                     draw_dag_cell(
                         ui.painter(),
@@ -1499,6 +1498,8 @@ pub(super) fn draw_git_log(
                         dag.rows.get(&commit.id),
                         dag.breaks.get(&commit.id),
                         commit,
+                        theme,
+                        row_bg,
                     );
                 }
 

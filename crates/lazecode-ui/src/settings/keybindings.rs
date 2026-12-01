@@ -115,17 +115,23 @@ pub(super) fn keybindings_section(
                 );
                 let display = keybindings::binding_display(keybindings::resolved(model, action));
                 let empty = display.is_empty();
-                ui.painter().text(
-                    Pos2::new(row.right() - 190.0, row.center().y),
-                    Align2::RIGHT_CENTER,
-                    if empty {
-                        crate::tr!(model, "unbound", "未设置").to_string()
-                    } else {
-                        display
-                    },
-                    FontId::monospace(11.5),
-                    if empty { p.text3 } else { p.text2 },
-                );
+                if empty {
+                    ui.painter().text(
+                        Pos2::new(row.right() - 190.0, row.center().y),
+                        Align2::RIGHT_CENTER,
+                        crate::tr!(model, "unbound", "未设置"),
+                        FontId::proportional(11.0),
+                        p.text3,
+                    );
+                } else {
+                    let kw = (text_width(ui.painter(), &display, FontId::monospace(11.0)) + 14.0)
+                        .max(28.0);
+                    let kbd_rect = Rect::from_min_size(
+                        Pos2::new(row.right() - 190.0 - kw, row.center().y - 10.0),
+                        Vec2::new(kw, 20.0),
+                    );
+                    kbd(ui.painter(), kbd_rect, &display, theme);
+                }
                 let change_rect = Rect::from_min_size(
                     Pos2::new(row.right() - 128.0, row.center().y - 10.0),
                     Vec2::new(58.0, 20.0),

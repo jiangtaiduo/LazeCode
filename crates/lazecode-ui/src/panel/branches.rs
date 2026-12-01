@@ -452,7 +452,7 @@ pub(super) fn draw_branch_list(
                             // PyCharm: favourite → amber star, current → amber tag,
                             // every other branch → muted fork glyph.
                             let is_fav = model.is_favorite_branch(&favorite_root, &branch.name);
-                            let amber = Color32::from_rgb(0xe3, 0xb3, 0x41);
+                            let amber = p.amber;
                             let (icon, tint) = if is_fav && !is_current {
                                 (Icon::Star, amber)
                             } else if is_current {
@@ -616,7 +616,7 @@ pub(super) fn draw_branch_list(
                             }
                             let is_fav = model.is_favorite_branch(&favorite_root, &branch.name);
                             let is_current = branch.name == current;
-                            let amber = Color32::from_rgb(0xe3, 0xb3, 0x41);
+                            let amber = p.amber;
                             let (icon, tint) = if is_fav && !is_current {
                                 (Icon::Star, amber)
                             } else if is_current {

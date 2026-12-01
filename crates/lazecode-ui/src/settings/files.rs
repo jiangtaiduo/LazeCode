@@ -35,14 +35,7 @@ pub(super) fn files(
         Pos2::new(rect.left() + 160.0, y - 13.0),
         Vec2::new(200.0, 26.0),
     );
-    ui.painter()
-        .rect_filled(input_field, egui::CornerRadius::same(5), p.panel2);
-    ui.painter().rect_stroke(
-        input_field,
-        egui::CornerRadius::same(5),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    input_frame(ui.painter(), input_field, false, theme);
     let text_resp = ui.put(
         input_field.shrink2(Vec2::new(7.0, 3.0)),
         TextEdit::singleline(&mut rt.new_ignore_pattern)
@@ -115,11 +108,22 @@ pub(super) fn files(
         egui::ScrollArea::vertical()
             .id_salt("ignored-patterns-scroll")
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let row_r = theme.style.control_radius.min(5);
                 for (idx, pat) in model.settings.ignored_patterns.iter().enumerate() {
                     let (row, _) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(row, egui::CornerRadius::same(4), p.panel2);
+                    ui.painter().rect_filled(
+                        row,
+                        egui::CornerRadius::same(row_r),
+                        p.surface_card,
+                    );
+                    ui.painter().rect_stroke(
+                        row,
+                        egui::CornerRadius::same(row_r),
+                        Stroke::new(1.0, p.border_soft),
+                        StrokeKind::Inside,
+                    );
                     ui.painter().text(
                         Pos2::new(row.left() + 10.0, row.center().y),
                         Align2::LEFT_CENTER,
@@ -139,11 +143,10 @@ pub(super) fn files(
                     if del_resp.hovered() {
                         ui.painter().circle_filled(del_btn.center(), 8.0, p.hover);
                     }
-                    ui.painter().text(
-                        del_btn.center(),
-                        Align2::CENTER_CENTER,
-                        "×",
-                        FontId::proportional(11.0),
+                    paint_icon(
+                        ui.painter(),
+                        Rect::from_center_size(del_btn.center(), Vec2::splat(10.0)),
+                        Icon::X,
                         if del_resp.hovered() {
                             p.text_bright
                         } else {

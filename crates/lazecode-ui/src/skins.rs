@@ -10,7 +10,7 @@
 //! and a small temperature shift are fitted per mode.
 
 use egui::Color32;
-use lazecode_core::ThemeSkin;
+use lazecode_core::{ThemeSkin, UiScheme};
 
 use crate::theme::Palette;
 
@@ -98,22 +98,70 @@ pub fn display_name(skin: ThemeSkin, zh: bool) -> &'static str {
     }
 }
 
-/// Build the palette for `skin` in the requested mode.
-pub fn palette(skin: ThemeSkin, dark: bool) -> Palette {
-    // 14 palettes at ~320 bytes each; derive once, then index. This keeps
-    // the per-frame theme lookup free of colour-space work.
-    static CACHE: std::sync::LazyLock<Vec<Palette>> = std::sync::LazyLock::new(|| {
-        ThemeSkin::ALL
-            .into_iter()
-            .flat_map(|skin| [compute(skin, true), compute(skin, false)])
-            .collect()
-    });
-    CACHE[skin as usize * 2 + if dark { 0 } else { 1 }]
+/// Localised scheme names for the settings picker & command palette.
+pub fn scheme_name(scheme: UiScheme, zh: bool) -> &'static str {
+    if zh {
+        match scheme {
+            UiScheme::PrecisionCockpit => "精密驾驶舱",
+            UiScheme::CupertinoCraft => "静谧原生",
+            UiScheme::FloatingBento => "浮岛极简",
+            UiScheme::InkSanctuary => "东方书墨",
+        }
+    } else {
+        match scheme {
+            UiScheme::PrecisionCockpit => "Precision Cockpit",
+            UiScheme::CupertinoCraft => "Cupertino Craft",
+            UiScheme::FloatingBento => "Floating Bento",
+            UiScheme::InkSanctuary => "Ink & Sanctuary",
+        }
+    }
 }
 
-fn compute(skin: ThemeSkin, dark: bool) -> Palette {
+/// Short subtitle describing each UI scheme's character.
+pub fn scheme_subtitle(scheme: UiScheme, zh: bool) -> &'static str {
+    if zh {
+        match scheme {
+            UiScheme::PrecisionCockpit => "暗边亮码，高效紧凑，保留专业 Git 与多窗格肌肉记忆",
+            UiScheme::CupertinoCraft => "macOS 磨砂透光、居中指挥胶囊与圆润原生工艺",
+            UiScheme::FloatingBento => "深底浮岛卡片留白、焦点光晕边界与 Bento 仪表盘",
+            UiScheme::InkSanctuary => "低眩光温润纸墨色温、柔和语法与 Zen 专注模式",
+        }
+    } else {
+        match scheme {
+            UiScheme::PrecisionCockpit => "Dark chrome, crisp canvas, segmented cockpit controls",
+            UiScheme::CupertinoCraft => "Translucent macOS chrome, centered Omni-bar & capsule tabs",
+            UiScheme::FloatingBento => "Separated floating islands, focus halo & Bento home",
+            UiScheme::InkSanctuary => "Low-glare ink & paper tones, serene spacing & Zen mode",
+        }
+    }
+}
+
+/// Build the default (`InkSanctuary`) palette for `skin` in `dark`.
+pub fn palette(skin: ThemeSkin, dark: bool) -> Palette {
+    palette_for(skin, dark, UiScheme::default())
+}
+
+/// Build the palette for `skin`, `dark`, and `scheme`.
+pub fn palette_for(skin: ThemeSkin, dark: bool, scheme: UiScheme) -> Palette {
+    // 56 palettes (4 schemes × 7 skins × 2 modes); derive once, then index.
+    static CACHE: std::sync::LazyLock<Vec<Palette>> = std::sync::LazyLock::new(|| {
+        UiScheme::ALL
+            .into_iter()
+            .flat_map(|scheme| {
+                ThemeSkin::ALL
+                    .into_iter()
+                    .flat_map(move |skin| [compute(skin, true, scheme), compute(skin, false, scheme)])
+            })
+            .collect()
+    });
+    let idx = ((scheme as usize * ThemeSkin::ALL.len()) + skin as usize) * 2
+        + if dark { 0 } else { 1 };
+    CACHE[idx]
+}
+
+fn compute(skin: ThemeSkin, dark: bool, scheme: UiScheme) -> Palette {
     let spec = spec(skin);
-    build(if dark { spec.dark } else { spec.light }, dark)
+    build(if dark { spec.dark } else { spec.light }, dark, scheme)
 }
 
 // ---------------------------------------------------------------------------
@@ -336,50 +384,93 @@ fn ansi_palette(
     ]
 }
 
-fn build(seed: ModeSpec, dark: bool) -> Palette {
+fn build(seed: ModeSpec, dark: bool, scheme: UiScheme) -> Palette {
+    let chroma_boost = match scheme {
+        UiScheme::PrecisionCockpit => 1.0,
+        UiScheme::CupertinoCraft => 0.85,
+        UiScheme::FloatingBento => 1.08,
+        UiScheme::InkSanctuary => {
+            if dark {
+                1.40
+            } else {
+                1.65
+            }
+        }
+    };
     let surface = |l: f32, chroma_scale: f32| {
         lch_color(Lch {
             l,
-            c: seed.chroma * chroma_scale,
+            c: seed.chroma * chroma_scale * chroma_boost,
             h: seed.hue,
         })
     };
     let neutral = |l: f32, c: f32| lch_color(Lch { l, c, h: seed.hue });
 
-    // Shared surface ladder: panel < canvas < editor < raised. Light mode
-    // keeps the same relationship, just mirrored in lightness.
-    let (panel_l, canvas_l, editor_l, raised_l, border_l) = if dark {
-        (0.190, 0.220, 0.245, 0.285, 0.360)
-    } else {
-        (0.925, 0.952, 0.988, 0.995, 0.855)
+    // Surface ladder per scheme: shell_bg < panel < canvas < editor < raised (mirrored in light mode).
+    let (shell_l, panel_l, canvas_l, editor_l, raised_l, border_l) = match (scheme, dark) {
+        (UiScheme::PrecisionCockpit, true) => (0.165, 0.172, 0.205, 0.242, 0.285, 0.355),
+        (UiScheme::PrecisionCockpit, false) => (0.892, 0.916, 0.946, 0.988, 0.996, 0.755),
+        (UiScheme::CupertinoCraft, true) => (0.180, 0.185, 0.212, 0.240, 0.286, 0.360),
+        (UiScheme::CupertinoCraft, false) => (0.900, 0.922, 0.948, 0.992, 0.998, 0.765),
+        (UiScheme::FloatingBento, true) => (0.132, 0.194, 0.216, 0.238, 0.282, 0.345),
+        (UiScheme::FloatingBento, false) => (0.865, 0.944, 0.964, 0.992, 0.998, 0.755),
+        (UiScheme::InkSanctuary, true) => (0.158, 0.182, 0.204, 0.224, 0.268, 0.338),
+        (UiScheme::InkSanctuary, false) => (0.876, 0.918, 0.944, 0.978, 0.994, 0.742),
     };
-    let (text_l, text2_l, text3_l) = if dark {
-        (0.935, 0.740, 0.615)
-    } else {
-        (0.235, 0.445, 0.550)
+    let (text_l, text2_l, text3_l) = match (scheme, dark) {
+        (UiScheme::InkSanctuary, true) => (0.912, 0.728, 0.605),
+        (UiScheme::InkSanctuary, false) => (0.215, 0.405, 0.500),
+        (_, true) => (0.935, 0.740, 0.615),
+        (_, false) => (0.205, 0.395, 0.495),
     };
 
+    let shell_bg = surface(shell_l, 0.95);
     let panel = surface(panel_l, 0.90);
     let bg = surface(canvas_l, 1.0);
     let editor_bg = surface(editor_l, 0.80);
     let raised = surface(raised_l, 0.65);
-    let border = surface(border_l, 0.50);
-    let border_soft = surface(if dark { 0.300 } else { 0.900 }, 0.45);
-    let border_strong = surface(if dark { 0.450 } else { 0.750 }, 0.55);
-    let rail = surface(panel_l + if dark { -0.010 } else { 0.005 }, 0.80);
-    let titlebar = surface(panel_l + if dark { 0.020 } else { 0.010 }, 0.75);
+    let border = surface(border_l, 0.55);
+    let border_soft = surface(if dark { 0.295 } else { 0.825 }, 0.48);
+    let border_strong = surface(if dark { 0.445 } else { 0.625 }, 0.58);
+    let rail = surface(panel_l + if dark { -0.012 } else { 0.004 }, 0.82);
+    let titlebar = surface(
+        panel_l
+            + match (scheme, dark) {
+                (UiScheme::FloatingBento, true) => -0.030,
+                (UiScheme::FloatingBento, false) => -0.025,
+                (_, true) => 0.018,
+                (_, false) => 0.008,
+            },
+        0.78,
+    );
 
     let text = fit(
-        neutral(text_l, 0.004),
+        neutral(text_l, if scheme == UiScheme::InkSanctuary { 0.008 } else { 0.004 }),
         editor_bg,
-        if dark { 9.0 } else { 10.0 },
+        if dark { 9.0 } else { 11.5 },
         dark,
-        0.02,
+        0.025,
     );
-    let text2 = fit(neutral(text2_l, 0.009), panel, 6.2, dark, 0.03);
-    let text3 = fit(neutral(text3_l, 0.011), panel, 4.0, dark, 0.03);
+    let text2 = fit(
+        neutral(text2_l, 0.009),
+        panel,
+        if dark { 6.2 } else { 6.8 },
+        dark,
+        0.03,
+    );
+    let text3 = fit(
+        neutral(text3_l, 0.011),
+        panel,
+        if dark { 4.0 } else { 4.8 },
+        dark,
+        0.03,
+    );
     let text_bright = if dark {
-        Color32::from_rgb(0xff, 0xff, 0xff)
+        if scheme == UiScheme::InkSanctuary {
+            lch_color(Lch { l: 0.955, c: 0.006, h: seed.hue })
+        } else {
+            Color32::from_rgb(0xff, 0xff, 0xff)
+        }
     } else {
         Color32::BLACK
     };
@@ -396,9 +487,16 @@ fn build(seed: ModeSpec, dark: bool) -> Palette {
     let accent_press = shift(accent, -0.05, 0.98);
 
     let semantic = |h: f32, min: f32, cap: f32| {
-        let l = if dark { 0.72 } else { 0.46 };
-        let c = if dark { 0.14 } else { 0.15 };
-        fit(lch_color(Lch { l, c, h }), editor_bg, min, dark, cap)
+        let l = if dark { 0.72 } else { 0.50 };
+        let hue = if !dark && (h - 75.0).abs() < 1.0 { 56.0 } else { h };
+        let c = if scheme == UiScheme::InkSanctuary {
+            if dark { 0.115 } else { 0.150 }
+        } else if dark {
+            0.14
+        } else {
+            0.175
+        };
+        fit(lch_color(Lch { l, c, h: hue }), editor_bg, min, dark, cap)
     };
     let green = semantic(145.0, 4.5, 0.60);
     let amber = semantic(75.0, 4.5, 0.60);
@@ -414,20 +512,27 @@ fn build(seed: ModeSpec, dark: bool) -> Palette {
             h: 145.0,
         }),
         bg,
-        3.2,
+        if dark { 3.2 } else { 4.2 },
         dark,
         0.55,
     );
 
     // Fixed syntax roles: keyword violet, type/function blue, string green,
-    // number amber. The theme only shifts the hue a few degrees.
+    // number terracotta/amber. Light mode boosts chroma so mineral inks never
+    // collapse into near-monochrome charcoal when fitted for WCAG contrast.
+    let syntax_c = if scheme == UiScheme::InkSanctuary {
+        if dark { 0.100 } else { 0.145 }
+    } else if dark {
+        0.12
+    } else {
+        0.175
+    };
     let syntax = |base: f32, min: f32, cap: f32| {
-        let l = if dark { 0.73 } else { 0.46 };
-        let c = if dark { 0.12 } else { 0.14 };
+        let l = if dark { 0.73 } else { 0.50 };
         fit(
             lch_color(Lch {
                 l,
-                c,
+                c: syntax_c,
                 h: base + seed.syntax_shift,
             }),
             editor_bg,
@@ -436,21 +541,21 @@ fn build(seed: ModeSpec, dark: bool) -> Palette {
             cap,
         )
     };
-    let tok_kw = syntax(300.0, 4.8, 0.22);
-    let tok_type = syntax(250.0, 4.8, 0.22);
-    let tok_str = syntax(145.0, 4.8, 0.22);
-    let tok_num = syntax(70.0, 4.8, 0.22);
-    let tok_fn = tok_type;
+    let tok_kw = syntax(305.0, 4.8, 0.28);
+    let tok_type = syntax(252.0, 4.8, 0.28);
+    let tok_str = syntax(148.0, 4.8, 0.28);
+    let tok_num = syntax(if dark { 70.0 } else { 42.0 }, 4.8, 0.28);
+    let tok_fn = if dark { tok_type } else { syntax(224.0, 4.8, 0.28) };
     let tok_com = fit(
-        mix(text3, editor_bg, if dark { 0.10 } else { 0.15 }),
+        mix(text3, editor_bg, if dark { 0.10 } else { 0.12 }),
         editor_bg,
-        if dark { 3.8 } else { 3.4 },
+        3.8,
         dark,
         0.06,
     );
-    let tok_punc = fit(text2, editor_bg, 5.0, dark, 0.03);
+    let tok_punc = fit(text2, editor_bg, 5.2, dark, 0.03);
     let tok_lit = tok_num;
-    let tok_var = fit(text, editor_bg, 7.0, dark, 0.03);
+    let tok_var = fit(text, editor_bg, 7.5, dark, 0.03);
     let tok_prop = tok_type;
     let tok_attr = tok_kw;
 
@@ -485,19 +590,16 @@ fn build(seed: ModeSpec, dark: bool) -> Palette {
     let selected_row = mix(
         if dark { panel } else { raised },
         accent,
-        if dark { 0.30 } else { 0.18 },
+        if dark { 0.30 } else { 0.22 },
     );
-    let hover = alpha(
-        if dark { white } else { Color32::BLACK },
-        if dark { 20 } else { 15 },
-    );
+    let hover = alpha(if dark { white } else { Color32::BLACK }, 20);
     let active = alpha(
         if dark { white } else { Color32::BLACK },
-        if dark { 36 } else { 31 },
+        if dark { 36 } else { 38 },
     );
     let hairline = alpha(
         if dark { white } else { Color32::BLACK },
-        if dark { 15 } else { 18 },
+        if dark { 16 } else { 28 },
     );
     let scrim_subtle = alpha(
         if dark { Color32::BLACK } else { white },
@@ -512,19 +614,63 @@ fn build(seed: ModeSpec, dark: bool) -> Palette {
         if dark { 140 } else { 166 },
     );
 
+    let surface_card = mix(panel, raised, if dark { 0.45 } else { 0.72 });
+    let surface_sunken = if dark {
+        mix(panel, shell_bg, 0.55)
+    } else {
+        mix(raised, white, 0.72)
+    };
+    let rim_highlight = alpha(
+        white,
+        if dark {
+            match scheme {
+                UiScheme::CupertinoCraft | UiScheme::FloatingBento => 22,
+                _ => 12,
+            }
+        } else {
+            165
+        },
+    );
+    let focus_ring = alpha(accent, if dark { 150 } else { 155 });
+    let focus_glow = alpha(accent, if dark { 38 } else { 32 });
+    let git_untracked = fit(
+        lch_color(Lch {
+            l: if dark { 0.72 } else { 0.48 },
+            c: if dark { 0.11 } else { 0.15 },
+            h: 46.0,
+        }),
+        panel,
+        if dark { 4.2 } else { 4.6 },
+        dark,
+        0.35,
+    );
+    let badge_bg = mix(panel, raised, 0.70);
+    let pill_bg = mix(titlebar, bg, 0.45);
+
     Palette {
+        shell_bg,
         bg,
         rail,
         rail_border: border_soft,
-        rail_text: mix(text, bg, 0.35),
+        rail_text: if dark { mix(text, bg, 0.35) } else { text2 },
         titlebar,
         panel,
         panel2: bg,
         sidebar: panel,
         editor: editor_bg,
-        tabstrip: titlebar,
+        tabstrip: if scheme == UiScheme::FloatingBento {
+            surface_card
+        } else if dark {
+            titlebar
+        } else {
+            panel
+        },
         terminal_bg,
-        statusbar: panel,
+        statusbar: if scheme == UiScheme::FloatingBento {
+            shell_bg
+        } else {
+            panel
+        },
         elev: raised,
         hover,
         active,
@@ -579,11 +725,11 @@ fn build(seed: ModeSpec, dark: bool) -> Palette {
         ansi,
         scrollbar: alpha(
             if dark { white } else { Color32::BLACK },
-            if dark { 46 } else { 56 },
+            if dark { 46 } else { 84 },
         ),
         scrollbar_hover: alpha(
             if dark { white } else { Color32::BLACK },
-            if dark { 77 } else { 89 },
+            if dark { 77 } else { 128 },
         ),
         hairline,
         menu_bg: raised,
@@ -596,14 +742,22 @@ fn build(seed: ModeSpec, dark: bool) -> Palette {
         dialog: raised,
         dialog_sidebar: panel,
         dialog_footer: bg,
-        dialog_input: panel,
-        dialog_card: raised,
+        dialog_input: if dark { panel } else { raised },
+        dialog_card: if dark { raised } else { surface_card },
         selected_row,
         win_close: Color32::from_rgb(0xff, 0x5f, 0x57),
         strip_active: alpha(
             if dark { white } else { Color32::BLACK },
             if dark { 26 } else { 20 },
         ),
+        surface_card,
+        surface_sunken,
+        rim_highlight,
+        focus_ring,
+        focus_glow,
+        git_untracked,
+        badge_bg,
+        pill_bg,
     }
 }
 
@@ -612,11 +766,13 @@ mod tests {
     use super::*;
     use lazecode_core::ThemeSkin;
 
-    fn all_modes() -> impl Iterator<Item = (ThemeSkin, bool, Palette)> {
-        ThemeSkin::ALL
-            .into_iter()
-            .flat_map(|skin| [(skin, true), (skin, false)])
-            .map(|(skin, dark)| (skin, dark, palette(skin, dark)))
+    fn all_modes() -> impl Iterator<Item = (UiScheme, ThemeSkin, bool, Palette)> {
+        UiScheme::ALL.into_iter().flat_map(|scheme| {
+            ThemeSkin::ALL
+                .into_iter()
+                .flat_map(move |skin| [(scheme, skin, true), (scheme, skin, false)])
+                .map(|(scheme, skin, dark)| (scheme, skin, dark, palette_for(skin, dark, scheme)))
+        })
     }
 
     fn min_contrast(pairs: &[(Color32, Color32)]) -> f32 {
@@ -662,8 +818,13 @@ mod tests {
     #[test]
     fn text_and_syntax_clear_accessibility_targets() {
         let mut failures = Vec::new();
-        for (skin, dark, p) in all_modes() {
-            let label = format!("{} {}", skin.id(), if dark { "dark" } else { "light" });
+        for (scheme, skin, dark, p) in all_modes() {
+            let label = format!(
+                "{} {} {}",
+                scheme.id(),
+                skin.id(),
+                if dark { "dark" } else { "light" }
+            );
             let body = contrast(p.text, p.editor);
             if body < 8.0 {
                 failures.push(format!("{label}: body text {body:.1}:1"));
@@ -700,8 +861,13 @@ mod tests {
     #[test]
     fn accent_and_terminal_are_legible() {
         let mut failures = Vec::new();
-        for (skin, dark, p) in all_modes() {
-            let label = format!("{} {}", skin.id(), if dark { "dark" } else { "light" });
+        for (scheme, skin, dark, p) in all_modes() {
+            let label = format!(
+                "{} {} {}",
+                scheme.id(),
+                skin.id(),
+                if dark { "dark" } else { "light" }
+            );
             let accent = contrast(p.accent, p.bg);
             if accent < 4.4 {
                 failures.push(format!("{label}: accent on bg {accent:.1}:1"));
@@ -743,11 +909,18 @@ mod tests {
             assert_eq!(skin as usize, index, "ALL order must match the enum");
             assert!(seen.insert(skin.id()), "duplicate id {}", skin.id());
         }
-        for (skin, dark, p) in all_modes() {
-            assert_ne!(p.editor, p.bg, "{} editor equals bg", skin.id());
+        for (scheme, skin, dark, p) in all_modes() {
+            assert_ne!(
+                p.editor,
+                p.bg,
+                "{} {} editor equals bg",
+                scheme.id(),
+                skin.id()
+            );
             assert!(
                 dark == (lch_of(p.bg).l < 0.5),
-                "{} wrong variant",
+                "{} {} wrong variant",
+                scheme.id(),
                 skin.id()
             );
         }

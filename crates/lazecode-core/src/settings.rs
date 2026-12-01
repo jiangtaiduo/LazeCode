@@ -78,6 +78,47 @@ impl ThemeSkin {
     }
 }
 
+/// Overall visual and spatial interface scheme selectable in Settings → Appearance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiScheme {
+    /// 精密驾驶舱 — Precision engineering cockpit: crisp panels, segmented toolbar,
+    /// high-contrast code canvas, refined Git DAG and Commit dock.
+    PrecisionCockpit,
+    /// 原生静谧工艺 — Cupertino Craft: macOS-native frosted chrome, centered
+    /// Spotlight Omni-bar, capsule tabs and generous breathing room.
+    CupertinoCraft,
+    /// 浮岛卡片极简 — Floating Bento: deep outer shell, rounded floating workspace
+    /// islands with breathing gaps, active focus halo and bento home dashboard.
+    FloatingBento,
+    /// 东方意境护眼 — Ink & Sanctuary: warm low-glare ink/paper tone curves,
+    /// desaturated syntax comfort, editorial tabs and Zen focus mode (default).
+    #[default]
+    InkSanctuary,
+}
+
+impl UiScheme {
+    pub const ALL: [UiScheme; 4] = [
+        UiScheme::PrecisionCockpit,
+        UiScheme::CupertinoCraft,
+        UiScheme::FloatingBento,
+        UiScheme::InkSanctuary,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            UiScheme::PrecisionCockpit => "precision-cockpit",
+            UiScheme::CupertinoCraft => "cupertino-craft",
+            UiScheme::FloatingBento => "floating-bento",
+            UiScheme::InkSanctuary => "ink-sanctuary",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
@@ -203,6 +244,12 @@ impl Default for AgentSettings {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeMode,
+    /// Selected UI layout & visual design scheme.
+    #[serde(default)]
+    pub ui_scheme: UiScheme,
+    /// Enable translucent frosted chrome in schemes that support it (Cupertino Craft).
+    #[serde(default = "default_true")]
+    pub window_translucency: bool,
     /// Selected theme pair. `None` only while reading a legacy file that
     /// still stores `dark_skin` / `light_skin`.
     #[serde(rename = "skin", default)]
@@ -259,6 +306,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            ui_scheme: UiScheme::PrecisionCockpit,
+            window_translucency: true,
             theme_skin: Some(ThemeSkin::Graphite),
             dark_skin: None,
             light_skin: None,
@@ -707,6 +756,24 @@ update_public_key = \"\"\n",
         let mut back: Settings = toml::from_str("theme = \"dark\"\n").unwrap();
         back.normalise();
         assert_eq!(back.skin(), ThemeSkin::Graphite);
+        assert_eq!(back.ui_scheme, UiScheme::InkSanctuary);
+        assert!(back.window_translucency);
+    }
+
+    #[test]
+    fn every_ui_scheme_round_trips() {
+        for scheme in UiScheme::ALL {
+            let settings = Settings {
+                ui_scheme: scheme,
+                window_translucency: false,
+                ..Settings::default()
+            };
+            let text = toml::to_string_pretty(&settings).unwrap();
+            assert!(text.contains(scheme.id()), "{text}");
+            let back: Settings = toml::from_str(&text).unwrap();
+            assert_eq!(back.ui_scheme, scheme);
+            assert!(!back.window_translucency);
+        }
     }
 }
 

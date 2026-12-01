@@ -22,6 +22,9 @@ pub enum MenuKind {
         project: usize,
     },
     Project,
+    ProjectRailContext {
+        project: usize,
+    },
     Branch,
     Worktree,
     LogBranchFilter {

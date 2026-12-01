@@ -1,7 +1,7 @@
 //! Explorer tree: file tree, git decorations and search matches.
 
 use super::prelude::*;
-use super::{file_tone, side_head, SideAction, HEAD_H, ROW_H};
+use super::{side_head, SideAction, HEAD_H, ROW_H};
 use egui::Key;
 use std::path::Path;
 
@@ -12,7 +12,6 @@ pub(super) fn explorer(
     theme: &Theme,
     rect: Rect,
 ) {
-    let p = theme.palette;
     let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEAD_H));
     let actions = [
         SideAction {
@@ -75,7 +74,9 @@ pub(super) fn explorer(
     }
 
     let list = Rect::from_min_max(Pos2::new(rect.left(), head.bottom()), rect.max);
-    ui.painter().rect_filled(list, 0.0, p.sidebar);
+    if theme.style.island_radius == 0 {
+        ui.painter().rect_filled(list, 0.0, theme.chrome_sidebar());
+    }
     draw_tree(ui, model, rt, theme, list);
 }
 
@@ -364,6 +365,17 @@ pub(super) fn draw_tree(
                 }
                 let is_git_ignored = model.projects[active_index].is_git_ignored(&row.path);
                 let pad = 7.0 + row.depth as f32 * 13.0;
+                // Subtle indent guides for nested directory clarity.
+                if row.depth > 1 {
+                    for d in 1..row.depth {
+                        let gx = draw_rect.left() + 7.0 + d as f32 * 13.0 + 6.0;
+                        ui.painter().vline(
+                            gx,
+                            draw_rect.y_range(),
+                            Stroke::new(1.0, p.hairline),
+                        );
+                    }
+                }
                 let twisty = Rect::from_center_size(
                     Pos2::new(draw_rect.left() + pad + 6.0, draw_rect.center().y),
                     Vec2::splat(12.0),
@@ -401,51 +413,27 @@ pub(super) fn draw_tree(
                     NodeKind::Folder => paint_icon(
                         ui.painter(),
                         icon_rect,
-                        Icon::Folder,
+                        if row.expanded {
+                            Icon::FolderOpen
+                        } else {
+                            Icon::Folder
+                        },
                         if is_git_ignored {
                             p.git_ignored
+                        } else if theme.style.duotone_icons {
+                            p.accent.gamma_multiply(0.85)
                         } else {
                             p.text3
                         },
                     ),
                     NodeKind::File => {
-                        if is_git_ignored {
-                            paint_icon(ui.painter(), icon_rect, Icon::File, p.git_ignored);
-                        } else {
-                            let lower = row.name.to_lowercase();
-                            if lower == ".gitignore"
-                                || lower == ".gitattributes"
-                                || lower.ends_with(".ignore")
-                            {
-                                crate::icons_svg::paint_svg(
-                                    ui.painter(),
-                                    icon_rect,
-                                    "file_ignore",
-                                    Color32::WHITE,
-                                );
-                            } else if lower.ends_with(".toml") {
-                                crate::icons_svg::paint_svg(
-                                    ui.painter(),
-                                    icon_rect,
-                                    "file_toml",
-                                    Color32::WHITE,
-                                );
-                            } else if lower.ends_with(".md") {
-                                crate::icons_svg::paint_svg(
-                                    ui.painter(),
-                                    icon_rect,
-                                    "file_md",
-                                    Color32::WHITE,
-                                );
-                            } else {
-                                paint_icon(
-                                    ui.painter(),
-                                    icon_rect,
-                                    Icon::File,
-                                    file_tone(&row.name, theme),
-                                );
-                            }
-                        }
+                        crate::icons::paint_file(
+                            ui.painter(),
+                            icon_rect,
+                            &row.name,
+                            theme,
+                            is_git_ignored,
+                        );
                     }
                 }
                 let letter = changes.get(row.path.to_string_lossy().as_ref()).copied();
@@ -458,7 +446,7 @@ pub(super) fn draw_tree(
                 );
                 let text_color = if let Some(letter) = letter {
                     match letter {
-                        'M' => Color32::from_rgb(56, 178, 240),
+                        'M' => p.blue,
                         'A' => p.green,
                         'D' => p.rose,
                         'U' => p.orange,
@@ -525,7 +513,7 @@ pub(super) fn draw_tree(
                             'U' => p.green,
                             'D' => p.rose,
                             'A' => p.green,
-                            'M' => Color32::from_rgb(56, 178, 240),
+                            'M' => p.blue,
                             _ => p.amber,
                         },
                     );
@@ -540,7 +528,7 @@ pub(super) fn draw_tree(
                         ui.painter().circle_filled(
                             Pos2::new(draw_rect.right() - 14.0, draw_rect.center().y),
                             3.2,
-                            Color32::from_rgb(56, 178, 240),
+                            p.blue,
                         );
                     }
                 }

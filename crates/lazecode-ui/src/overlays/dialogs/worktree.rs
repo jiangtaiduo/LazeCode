@@ -1,7 +1,7 @@
 //! New-worktree dialog body: name, branch picker (existing or new) and the
 //! on-disk location with a directory picker.
 
-use egui::{Align2, FontId, Key, Pos2, Rect, Stroke, StrokeKind, TextEdit, Ui, Vec2};
+use egui::{Align2, FontId, Key, Pos2, Rect, TextEdit, Ui, Vec2};
 use lazecode_core::AppModel;
 
 use crate::runtime::DialogState;
@@ -54,14 +54,7 @@ pub(super) fn draw_new_worktree(
     );
     y += 18.0;
     let input_name = Rect::from_min_size(Pos2::new(left, y), Vec2::new(width, 28.0));
-    ui.painter()
-        .rect_filled(input_name, egui::CornerRadius::same(4), p.panel2);
-    ui.painter().rect_stroke(
-        input_name,
-        egui::CornerRadius::same(4),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    crate::widgets::input_frame(ui.painter(), input_name, false, theme);
     let prev_name = name.clone();
     let resp_name = ui.put(
         input_name.shrink2(Vec2::new(8.0, 4.0)),
@@ -110,14 +103,7 @@ pub(super) fn draw_new_worktree(
 
     if *create_new {
         let input = Rect::from_min_size(Pos2::new(left, y), Vec2::new(width, 28.0));
-        ui.painter()
-            .rect_filled(input, egui::CornerRadius::same(4), p.panel2);
-        ui.painter().rect_stroke(
-            input,
-            egui::CornerRadius::same(4),
-            Stroke::new(1.0, p.border),
-            StrokeKind::Inside,
-        );
+        crate::widgets::input_frame(ui.painter(), input, false, theme);
         ui.put(
             input.shrink2(Vec2::new(8.0, 4.0)),
             TextEdit::singleline(branch)
@@ -221,14 +207,7 @@ pub(super) fn draw_new_worktree(
     );
     y += 18.0;
     let loc_input = Rect::from_min_size(Pos2::new(left, y), Vec2::new(width - 72.0, 28.0));
-    ui.painter()
-        .rect_filled(loc_input, egui::CornerRadius::same(4), p.panel2);
-    ui.painter().rect_stroke(
-        loc_input,
-        egui::CornerRadius::same(4),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    crate::widgets::input_frame(ui.painter(), loc_input, false, theme);
     ui.put(
         loc_input.shrink2(Vec2::new(8.0, 4.0)),
         TextEdit::singleline(location)

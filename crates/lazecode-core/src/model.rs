@@ -176,6 +176,7 @@ pub struct UiState {
     pub tree_filter: String,
     pub branch_query: String,
     pub show_minimap: bool,
+    pub zen_mode: bool,
     pub focus_editor: bool,
     pub focus_terminal: bool,
     /// Deferred (project, branch) log filter pick from the overlay menu.
@@ -342,6 +343,7 @@ impl Default for UiState {
             tree_filter: String::new(),
             branch_query: String::new(),
             show_minimap: true,
+            zen_mode: false,
             focus_editor: false,
             focus_terminal: false,
             log_branch_pick: None,

@@ -549,14 +549,15 @@ pub(super) fn draw_commit_detail(
                                 }
                             }
                         } else if let Some(file) = &item.file {
-                            paint_icon(
+                            crate::icons::paint_file(
                                 ui.painter(),
                                 Rect::from_center_size(
                                     Pos2::new(row.left() + indent + 10.0, row.center().y),
-                                    Vec2::splat(12.0),
+                                    Vec2::splat(13.0),
                                 ),
-                                Icon::File,
-                                crate::sidebar::file_tone(&item.name, theme),
+                                &item.name,
+                                theme,
+                                false,
                             );
                             let name_color = match file.kind {
                                 lazecode_git::ChangeKind::Added => p.green,

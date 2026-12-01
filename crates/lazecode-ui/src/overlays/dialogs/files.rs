@@ -1,7 +1,7 @@
 //! File / path / commit-per-file dialog bodies and the delete-confirmation
 //! warning helper shared by DeletePath and ConfirmDeleteUntracked.
 
-use egui::{Align2, FontId, Key, Pos2, Rect, Stroke, StrokeKind, TextEdit, Ui, Vec2};
+use egui::{Align2, FontId, Key, Pos2, Rect, TextEdit, Ui, Vec2};
 use lazecode_core::{AppModel, TabKind};
 
 use crate::runtime::DialogState;
@@ -114,14 +114,7 @@ pub(super) fn draw_path_input_dialogs(
         Pos2::new(rect.left() + 22.0, rect.top() + 104.0),
         Vec2::new(rect.width() - 44.0, 30.0),
     );
-    ui.painter()
-        .rect_filled(input, egui::CornerRadius::same(5), p.panel2);
-    ui.painter().rect_stroke(
-        input,
-        egui::CornerRadius::same(5),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    crate::widgets::input_frame(ui.painter(), input, false, theme);
     let response = ui.put(
         input.shrink2(Vec2::new(8.0, 4.0)),
         TextEdit::singleline(value)
@@ -249,14 +242,7 @@ pub(super) fn draw_commit_files(
         Pos2::new(rect.left() + 22.0, rect.top() + 94.0),
         Vec2::new(rect.width() - 44.0, 80.0),
     );
-    ui.painter()
-        .rect_filled(input, egui::CornerRadius::same(5), p.panel2);
-    ui.painter().rect_stroke(
-        input,
-        egui::CornerRadius::same(5),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    crate::widgets::input_frame(ui.painter(), input, false, theme);
     let response = ui.put(
         input.shrink2(Vec2::new(8.0, 4.0)),
         TextEdit::multiline(value)
@@ -312,8 +298,7 @@ pub(super) fn draw_get_file_from_revision(
         Pos2::new(rect.left() + 22.0, rect.top() + 118.0),
         Vec2::new(rect.width() - 44.0, 28.0),
     );
-    ui.painter()
-        .rect_filled(input, egui::CornerRadius::same(5), p.panel2);
+    crate::widgets::input_frame(ui.painter(), input, false, theme);
     let response = ui.put(
         input.shrink2(Vec2::new(8.0, 3.0)),
         TextEdit::singleline(revision)
@@ -374,8 +359,7 @@ pub(super) fn draw_cherry_pick_changes(
         Pos2::new(rect.left() + 22.0, rect.top() + 118.0),
         Vec2::new(rect.width() - 44.0, 28.0),
     );
-    ui.painter()
-        .rect_filled(input, egui::CornerRadius::same(5), p.panel2);
+    crate::widgets::input_frame(ui.painter(), input, false, theme);
     let response = ui.put(
         input.shrink2(Vec2::new(8.0, 3.0)),
         TextEdit::singleline(target)

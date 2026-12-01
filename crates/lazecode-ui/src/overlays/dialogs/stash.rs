@@ -31,14 +31,7 @@ pub(super) fn draw_stash_create(
         Pos2::new(rect.left() + 22.0, rect.top() + 94.0),
         Vec2::new(rect.width() - 44.0, 30.0),
     );
-    ui.painter()
-        .rect_filled(input, egui::CornerRadius::same(5), p.panel2);
-    ui.painter().rect_stroke(
-        input,
-        egui::CornerRadius::same(5),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    crate::widgets::input_frame(ui.painter(), input, false, theme);
     let response = ui.put(
         input.shrink2(Vec2::new(8.0, 4.0)),
         TextEdit::singleline(message)
@@ -135,14 +128,7 @@ pub(super) fn draw_unstash(
         Pos2::new(rect.left() + 130.0, rect.top() + 113.0),
         Vec2::new(rect.width() - 152.0, 28.0),
     );
-    ui.painter()
-        .rect_filled(input, egui::CornerRadius::same(4), p.panel2);
-    ui.painter().rect_stroke(
-        input,
-        egui::CornerRadius::same(4),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    crate::widgets::input_frame(ui.painter(), input, false, theme);
     ui.put(
         input.shrink2(Vec2::new(8.0, 4.0)),
         TextEdit::singleline(as_new_branch)
@@ -344,8 +330,15 @@ pub(super) fn draw_unshelve(
         Pos2::new(rect.left() + 22.0, rect.top() + 94.0),
         Pos2::new(rect.right() - 22.0, rect.top() + 214.0),
     );
+    let r = theme.style.control_radius.min(6);
     ui.painter()
-        .rect_filled(list_rect, egui::CornerRadius::same(5), p.panel);
+        .rect_filled(list_rect, egui::CornerRadius::same(r), p.surface_card);
+    ui.painter().rect_stroke(
+        list_rect,
+        egui::CornerRadius::same(r),
+        Stroke::new(1.0, p.border_soft),
+        StrokeKind::Inside,
+    );
     let row_h = 22.0;
     let mut list_ui = ui.new_child(
         egui::UiBuilder::new()
@@ -437,14 +430,7 @@ pub(super) fn draw_unshelve(
         Pos2::new(rect.left() + 150.0, y - 2.0),
         Vec2::new(rect.right() - rect.left() - 172.0, 24.0),
     );
-    ui.painter()
-        .rect_filled(name_input, egui::CornerRadius::same(4), p.panel2);
-    ui.painter().rect_stroke(
-        name_input,
-        egui::CornerRadius::same(4),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    crate::widgets::input_frame(ui.painter(), name_input, false, theme);
     let response = ui.put(
         name_input.shrink2(Vec2::new(6.0, 3.0)),
         TextEdit::singleline(new_name)

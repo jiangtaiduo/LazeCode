@@ -1,13 +1,12 @@
-use egui::{pos2, vec2, Rect, Stroke, Ui};
+use egui::{pos2, vec2, CornerRadius, Rect, Stroke, StrokeKind, Ui};
 
 use lazecode_core::{AppModel, PanelTab, SidebarView};
 
 use crate::runtime::UiRuntime;
 use crate::theme::Theme;
+use crate::widgets::paint_island_frame;
 
-/// Stable window skeleton: a full-width 40px titlebar, a 50px project rail,
-/// one exclusive full-height drawer, and the center workspace grid
-/// (main / bottom panel / status).
+/// Legacy baseline constants kept public for external callers/tests.
 pub const STRIP_W: f32 = 50.0;
 pub const TITLEBAR_H: f32 = 40.0;
 pub const STATUS_H: f32 = 26.0;
@@ -40,19 +39,51 @@ fn drawer_width(model: &AppModel) -> f32 {
 }
 
 pub fn compute_layout(full: Rect, model: &AppModel) -> Layout {
-    let titlebar = Rect::from_min_max(full.min, pos2(full.right(), full.top() + TITLEBAR_H));
+    let theme = Theme::for_settings(&model.settings);
+    compute_layout_for(full, model, &theme)
+}
+
+pub fn compute_layout_for(full: Rect, model: &AppModel, theme: &Theme) -> Layout {
+    let s = theme.style;
+    let gap = s.island_gap;
+    let titlebar = Rect::from_min_max(full.min, pos2(full.right(), full.top() + s.titlebar_h));
+
+    if model.ui.zen_mode {
+        let status = Rect::from_min_max(pos2(full.left(), full.bottom()), full.max);
+        let pad_x = (gap * 2.0).max(if s.editor_content_pad > 0.0 { 16.0 } else { 0.0 });
+        let pad_b = pad_x.min(12.0);
+        let workspace = Rect::from_min_max(
+            pos2(full.left() + pad_x, titlebar.bottom() + pad_b * 0.5),
+            pos2(full.right() - pad_x, full.bottom() - pad_b),
+        );
+        let strip = Rect::from_min_max(workspace.min, pos2(workspace.left(), workspace.bottom()));
+        return Layout {
+            full,
+            titlebar,
+            workspace,
+            strip,
+            sidebar: None,
+            stage: workspace,
+            editor: workspace,
+            terminal_dock: None,
+            panel: None,
+            status,
+        };
+    }
+
     // The status bar spans the full window width; the project rail ends
     // above it so the bottom-left status text aligns with the window edge.
-    let status = Rect::from_min_max(pos2(full.left(), full.bottom() - STATUS_H), full.max);
+    let status = Rect::from_min_max(pos2(full.left(), full.bottom() - s.status_h), full.max);
+    let v_pad = if gap > 0.0 { (gap * 0.35).round() } else { 0.0 };
     let workspace = Rect::from_min_max(
-        pos2(full.left(), titlebar.bottom()),
-        pos2(full.right(), status.top()),
+        pos2(full.left() + gap, titlebar.bottom() + v_pad),
+        pos2(full.right() - gap, status.top() - v_pad),
     );
     let strip = Rect::from_min_max(
-        pos2(full.left(), titlebar.bottom()),
-        pos2(full.left() + STRIP_W, status.top()),
+        workspace.min,
+        pos2(workspace.left() + s.strip_w, workspace.bottom()),
     );
-    let mut stage_left = strip.right();
+    let mut stage_left = strip.right() + gap;
     let has_project = !model.projects.is_empty();
     let active_single = model
         .active_project()
@@ -62,18 +93,19 @@ pub fn compute_layout(full: Rect, model: &AppModel) -> Layout {
     let sidebar_allowed =
         !active_single || model.ui.sidebar_view == lazecode_core::SidebarView::Consoles;
     let sidebar = if model.ui.sidebar_visible && has_project && sidebar_allowed {
-        let max_width = (workspace.width() - STRIP_W - 360.0).max(180.0);
+        let max_width = (workspace.width() - s.strip_w - gap * 2.0 - 360.0).max(180.0);
         let width = drawer_width(model).clamp(180.0, max_width);
         let rect = Rect::from_min_max(
             pos2(stage_left, workspace.top()),
             pos2(stage_left + width, workspace.bottom()),
         );
-        stage_left = rect.right();
+        stage_left = rect.right() + gap;
         Some(rect)
     } else {
         None
     };
     let stage = Rect::from_min_max(pos2(stage_left, workspace.top()), workspace.max);
+    let dock_gap = gap.max(SPLITTER);
     let is_right = model.ui.terminal_placement == lazecode_core::TerminalPlacement::Right;
     let (show_panel, show_terminal_bottom) = if is_right {
         (model.ui.panel_visible, false)
@@ -87,7 +119,7 @@ pub fn compute_layout(full: Rect, model: &AppModel) -> Layout {
         if model.ui.panel_maximised {
             stage.height()
         } else {
-            let max_height = drag_limit(stage.height());
+            let max_height = drag_limit_gap(stage.height(), dock_gap);
             model.ui.panel_height.clamp(120.0, max_height)
         }
     } else {
@@ -95,8 +127,8 @@ pub fn compute_layout(full: Rect, model: &AppModel) -> Layout {
     };
     let panel = if show_panel && has_project && !active_single {
         Some(Rect::from_min_max(
-            pos2(stage.left(), status.top() - panel_height),
-            pos2(stage.right(), status.top()),
+            pos2(stage.left(), stage.bottom() - panel_height),
+            pos2(stage.right(), stage.bottom()),
         ))
     } else {
         None
@@ -105,17 +137,14 @@ pub fn compute_layout(full: Rect, model: &AppModel) -> Layout {
     let terminal_dock = if has_project {
         if is_right && model.ui.terminal_visible {
             if model.ui.terminal_maximised {
-                Some(Rect::from_min_max(
-                    stage.min,
-                    pos2(stage.right(), status.top()),
-                ))
+                Some(Rect::from_min_max(stage.min, stage.max))
             } else {
-                let max_width = drag_limit(stage.width());
+                let max_width = drag_limit_gap(stage.width(), dock_gap);
                 let dock_width = model.ui.terminal_width.clamp(240.0, max_width);
                 let upper_limit = panel
                     .as_ref()
-                    .map(|p| p.top() - SPLITTER)
-                    .unwrap_or_else(|| status.top());
+                    .map(|p| p.top() - dock_gap)
+                    .unwrap_or_else(|| stage.bottom());
                 Some(Rect::from_min_max(
                     pos2(stage.right() - dock_width, stage.top()),
                     pos2(stage.right(), upper_limit),
@@ -125,12 +154,12 @@ pub fn compute_layout(full: Rect, model: &AppModel) -> Layout {
             let dock_height = if model.ui.terminal_maximised {
                 stage.height()
             } else {
-                let max_height = drag_limit(stage.height());
+                let max_height = drag_limit_gap(stage.height(), dock_gap);
                 model.ui.terminal_height.clamp(120.0, max_height)
             };
             Some(Rect::from_min_max(
-                pos2(stage.left(), status.top() - dock_height),
-                pos2(stage.right(), status.top()),
+                pos2(stage.left(), stage.bottom() - dock_height),
+                pos2(stage.right(), stage.bottom()),
             ))
         } else {
             None
@@ -145,19 +174,19 @@ pub fn compute_layout(full: Rect, model: &AppModel) -> Layout {
     } else if is_right {
         let right_bound = terminal_dock
             .as_ref()
-            .map(|dock| dock.left() - SPLITTER)
+            .map(|dock| dock.left() - dock_gap)
             .unwrap_or_else(|| stage.right());
         if let Some(panel) = &panel {
-            Rect::from_min_max(stage.min, pos2(right_bound, panel.top() - SPLITTER))
+            Rect::from_min_max(stage.min, pos2(right_bound, panel.top() - dock_gap))
         } else {
-            Rect::from_min_max(stage.min, pos2(right_bound, status.top()))
+            Rect::from_min_max(stage.min, pos2(right_bound, stage.bottom()))
         }
     } else if let Some(dock) = &terminal_dock {
-        Rect::from_min_max(stage.min, pos2(stage.right(), dock.top() - SPLITTER))
+        Rect::from_min_max(stage.min, pos2(stage.right(), dock.top() - dock_gap))
     } else if let Some(panel) = &panel {
-        Rect::from_min_max(stage.min, pos2(stage.right(), panel.top() - SPLITTER))
+        Rect::from_min_max(stage.min, pos2(stage.right(), panel.top() - dock_gap))
     } else {
-        Rect::from_min_max(stage.min, pos2(stage.right(), status.top()))
+        Rect::from_min_max(stage.min, pos2(stage.right(), stage.bottom()))
     };
     Layout {
         full,
@@ -171,6 +200,10 @@ pub fn compute_layout(full: Rect, model: &AppModel) -> Layout {
         panel,
         status,
     }
+}
+
+fn drag_limit_gap(stage_size: f32, gap: f32) -> f32 {
+    (stage_size - gap).max(120.0)
 }
 
 pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
@@ -199,12 +232,14 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
     crate::lsp_ui::poll(ui.ctx(), model, rt);
     let mode = model.settings.theme;
     let skin = model.settings.skin();
-    let theme = Theme::new(mode, skin);
-    if rt.applied_theme != Some((mode, skin)) {
+    let scheme = model.settings.ui_scheme;
+    let translucency = model.settings.window_translucency;
+    let theme = Theme::with_scheme(mode, skin, scheme, translucency);
+    if rt.applied_theme != Some((mode, skin, scheme, translucency)) {
         theme.apply(ui.ctx());
-        rt.applied_theme = Some((mode, skin));
+        rt.applied_theme = Some((mode, skin, scheme, translucency));
     }
-    let layout = compute_layout(ui.max_rect(), model);
+    let layout = compute_layout_for(ui.max_rect(), model, &theme);
 
     // 「Commit & Push」提交成功后的一-shot：打开 Push 对话框（对齐稳定
     // 版 Commit and Push...）。标志由 JobResult 消费点置位。
@@ -250,41 +285,70 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
     }
 
     let p = theme.palette;
+    let s = theme.style;
     let painter = ui.painter().clone();
-    // Flat opaque chrome: theme changes the neutral family, never a
-    // full-window gradient.
-    painter.rect_filled(layout.full, 0.0, p.bg);
-    painter.rect_filled(layout.titlebar, 0.0, p.titlebar);
-    painter.rect_filled(layout.strip, 0.0, p.rail);
-    // The activity rail's edge must not read as a window divider; the
-    // sidebar/stage divider below stays at `border`.
-    painter.vline(
-        layout.strip.right() - 0.5,
-        layout.strip.y_range(),
-        Stroke::new(1.0, p.hairline),
-    );
-    if let Some(sidebar) = layout.sidebar {
-        painter.rect_filled(sidebar, 0.0, p.sidebar);
-        painter.vline(
-            sidebar.right() - 0.5,
-            sidebar.y_range(),
-            Stroke::new(1.0, p.border),
-        );
+    let island_mode = s.island_radius > 0;
+    let dock_gap = s.island_gap.max(SPLITTER);
+    let editor_focused = rt.editor_focus.is_some();
+    let terminal_focused = rt.terminal_focus.is_some();
+
+    painter.rect_filled(layout.full, 0.0, p.shell_bg);
+    painter.rect_filled(layout.titlebar, 0.0, theme.chrome_titlebar());
+    if !model.ui.zen_mode {
+        if island_mode {
+            paint_island_frame(&painter, layout.strip, p.rail, false, &theme);
+        } else {
+            painter.rect_filled(layout.strip, 0.0, theme.chrome_rail());
+            painter.vline(
+                layout.strip.right() - 0.5,
+                layout.strip.y_range(),
+                Stroke::new(1.0, p.hairline),
+            );
+        }
+        if let Some(sidebar) = layout.sidebar {
+            if island_mode {
+                let sb_focus = !editor_focused
+                    && !terminal_focused
+                    && ui.rect_contains_pointer(sidebar);
+                paint_island_frame(&painter, sidebar, p.sidebar, sb_focus, &theme);
+            } else {
+                painter.rect_filled(sidebar, 0.0, theme.chrome_sidebar());
+                painter.vline(
+                    sidebar.right() - 0.5,
+                    sidebar.y_range(),
+                    Stroke::new(1.0, p.border),
+                );
+            }
+        }
     }
-    painter.rect_filled(layout.stage, 0.0, p.editor);
-    painter.rect_filled(layout.status, 0.0, p.statusbar);
-    painter.hline(
-        layout.status.x_range(),
-        layout.status.top() + 0.5,
-        Stroke::new(1.0, p.border_soft),
-    );
+    if island_mode {
+        paint_island_frame(&painter, layout.editor, p.editor, editor_focused, &theme);
+    } else {
+        painter.rect_filled(layout.stage, 0.0, p.editor);
+    }
+    if !model.ui.zen_mode {
+        painter.rect_filled(layout.status, 0.0, theme.chrome_statusbar());
+        if !island_mode {
+            painter.hline(
+                layout.status.x_range(),
+                layout.status.top() + 0.5,
+                Stroke::new(1.0, p.border_soft),
+            );
+        }
+    }
     if let Some(panel) = layout.panel {
-        painter.rect_filled(panel, 0.0, p.panel);
-        painter.hline(
-            panel.x_range(),
-            panel.top() + 0.5,
-            Stroke::new(1.0, p.border),
-        );
+        if island_mode {
+            let p_focus =
+                !editor_focused && !terminal_focused && ui.rect_contains_pointer(panel);
+            paint_island_frame(&painter, panel, p.panel, p_focus, &theme);
+        } else {
+            painter.rect_filled(panel, 0.0, p.panel);
+            painter.hline(
+                panel.x_range(),
+                panel.top() + 0.5,
+                Stroke::new(1.0, p.border),
+            );
+        }
     }
 
     // egui hands the wheel to every scroll surface containing the pointer
@@ -300,24 +364,47 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
             egui::Vec2::ZERO
         }
     });
-    crate::strip::draw(ui, model, rt, &theme, layout.strip);
+    if !model.ui.zen_mode {
+        crate::strip::draw(ui, model, rt, &theme, layout.strip);
+    }
     crate::titlebar::draw(ui, model, rt, &theme, layout.titlebar);
     if let Some(sidebar) = layout.sidebar {
         crate::sidebar::draw(ui, model, rt, &theme, sidebar);
-        splitter_vertical(ui, model, rt, &theme, sidebar.y_range(), sidebar.right());
+        if island_mode {
+            let sb_focus =
+                !editor_focused && !terminal_focused && ui.rect_contains_pointer(sidebar);
+            paint_island_border_overlay(&painter, sidebar, sb_focus, &theme);
+        }
+        splitter_vertical(
+            ui,
+            model,
+            rt,
+            &theme,
+            sidebar.y_range(),
+            sidebar.right() + s.island_gap * 0.5,
+        );
     }
     if layout.editor.height() >= 35.0 && layout.editor.width() >= 10.0 {
         crate::editor::draw(ui, model, rt, &theme, layout.editor);
+        if island_mode {
+            paint_island_border_overlay(&painter, layout.editor, editor_focused, &theme);
+        }
     }
     if let Some(dock) = layout.terminal_dock {
-        painter.rect_filled(dock, 0.0, p.panel);
+        if island_mode {
+            paint_island_frame(&painter, dock, p.panel, terminal_focused, &theme);
+        } else {
+            painter.rect_filled(dock, 0.0, p.panel);
+        }
         let is_right = model.ui.terminal_placement == lazecode_core::TerminalPlacement::Right;
         if is_right {
-            painter.vline(
-                dock.left() - 0.5,
-                dock.y_range(),
-                Stroke::new(1.0, p.border),
-            );
+            if !island_mode {
+                painter.vline(
+                    dock.left() - 0.5,
+                    dock.y_range(),
+                    Stroke::new(1.0, p.border),
+                );
+            }
             if !model.ui.terminal_maximised {
                 splitter_terminal_vertical(
                     ui,
@@ -325,12 +412,14 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
                     rt,
                     &theme,
                     dock.y_range(),
-                    dock.left() - SPLITTER * 0.5,
+                    dock.left() - dock_gap * 0.5,
                     layout.stage,
                 );
             }
         } else {
-            painter.hline(dock.x_range(), dock.top() + 0.5, Stroke::new(1.0, p.border));
+            if !island_mode {
+                painter.hline(dock.x_range(), dock.top() + 0.5, Stroke::new(1.0, p.border));
+            }
             if !model.ui.terminal_maximised {
                 splitter_terminal(
                     ui,
@@ -338,12 +427,15 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
                     rt,
                     &theme,
                     dock.x_range(),
-                    dock.top() - SPLITTER * 0.5,
+                    dock.top() - dock_gap * 0.5,
                     layout.stage,
                 );
             }
         }
         crate::panel::draw_terminal_dock(ui, model, rt, &theme, dock);
+        if island_mode {
+            paint_island_border_overlay(&painter, dock, terminal_focused, &theme);
+        }
     }
     if let Some(panel) = layout.panel {
         if !model.ui.panel_maximised {
@@ -353,13 +445,20 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
                 rt,
                 &theme,
                 panel.x_range(),
-                panel.top() - SPLITTER * 0.5,
+                panel.top() - dock_gap * 0.5,
                 layout.stage,
             );
         }
         crate::panel::draw(ui, model, rt, &theme, panel);
+        if island_mode {
+            let p_focus =
+                !editor_focused && !terminal_focused && ui.rect_contains_pointer(panel);
+            paint_island_border_overlay(&painter, panel, p_focus, &theme);
+        }
     }
-    crate::statusbar::draw(ui, model, rt, &theme, layout.status);
+    if !model.ui.zen_mode {
+        crate::statusbar::draw(ui, model, rt, &theme, layout.status);
+    }
     // Overlay phase: settings, dialogs and popover menus scroll with the
     // wheel the panels were denied above.
     if overlay_wheel != egui::Vec2::ZERO {
@@ -591,6 +690,27 @@ pub fn region<R>(ui: &mut Ui, rect: Rect, id: &'static str, add: impl FnOnce(&mu
     );
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
     add(&mut child)
+}
+
+/// Overlay crisp rounded island border & optional active focus ring after child
+/// panels paint, ensuring clean outer corners regardless of child fills.
+fn paint_island_border_overlay(painter: &egui::Painter, rect: Rect, focused: bool, theme: &Theme) {
+    let r = theme.style.island_radius;
+    if r == 0 {
+        return;
+    }
+    let p = theme.palette;
+    let border = if focused && theme.style.focus_halo {
+        p.focus_ring
+    } else {
+        p.border_soft
+    };
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(r),
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
 }
 
 /// `true` when the active project changed this frame.

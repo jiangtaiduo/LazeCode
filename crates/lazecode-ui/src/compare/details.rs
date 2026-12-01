@@ -230,7 +230,7 @@ pub(super) fn draw_details(
                                     Vec2::splat(13.0),
                                 ),
                                 Icon::Folder,
-                                Color32::from_rgb(0xdc, 0xd7, 0xaa),
+                                p.amber,
                             );
                             let repo_name = model
                                 .active_project()
@@ -298,7 +298,7 @@ pub(super) fn draw_details(
                                     Vec2::splat(13.0),
                                 ),
                                 Icon::Folder,
-                                Color32::from_rgb(0xdc, 0xd7, 0xaa),
+                                p.amber,
                             );
                             ui.painter().text(
                                 Pos2::new(row.left() + indent + 30.0, row.center().y),
@@ -328,7 +328,7 @@ pub(super) fn draw_details(
                             let Some(file) = &file_row.file else { continue };
                             let status = file.status.to_ascii_uppercase();
                             let name_color = if is_selected {
-                                Color32::WHITE
+                                p.accent_on_fill
                             } else if status == 'A' || status == '?' || status == 'R' {
                                 p.green
                             } else if status == 'D' {
@@ -343,7 +343,7 @@ pub(super) fn draw_details(
                                     Vec2::splat(13.0),
                                 ),
                                 Icon::File,
-                                if is_selected { Color32::WHITE } else { p.text3 },
+                                if is_selected { p.accent_on_fill } else { p.text3 },
                             );
                             ui.painter().text(
                                 Pos2::new(row.left() + indent + 19.0, row.center().y),
@@ -363,7 +363,7 @@ pub(super) fn draw_details(
                                     label,
                                     FontId::monospace(11.5),
                                     if is_selected {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 219)
+                                        p.accent_on_fill.gamma_multiply(0.86)
                                     } else {
                                         p.rose
                                     },
@@ -379,7 +379,7 @@ pub(super) fn draw_details(
                                     label,
                                     FontId::monospace(11.5),
                                     if is_selected {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 219)
+                                        p.accent_on_fill.gamma_multiply(0.86)
                                     } else {
                                         p.green
                                     },

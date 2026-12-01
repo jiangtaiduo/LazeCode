@@ -20,7 +20,7 @@ use keybindings::*;
 use terminal::*;
 use updates::*;
 
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align2, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use lazecode_core::AppModel;
 
 use crate::icons::{paint as paint_icon, Icon};
@@ -51,8 +51,7 @@ const SECTIONS_ZH: [&str; 8] = [
 pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme) {
     let p = theme.palette;
     let screen = ui.max_rect();
-    ui.painter()
-        .rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
     let panel = Rect::from_center_size(
         screen.center(),
         Vec2::new(
@@ -60,20 +59,27 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             screen.height().min(640.0) - 80.0,
         ),
     );
+    let r = theme.style.modal_radius;
+    crate::overlays::dialog_shadow(ui.painter(), panel, theme, r as f32, 10.0, 32.0, 72);
     ui.painter()
-        .rect_filled(panel, egui::CornerRadius::same(12), p.elev);
+        .rect_filled(panel, egui::CornerRadius::same(r), p.elev);
     ui.painter().rect_stroke(
         panel,
-        egui::CornerRadius::same(12),
+        egui::CornerRadius::same(r),
         Stroke::new(1.0, p.border_strong),
         StrokeKind::Inside,
+    );
+    ui.painter().hline(
+        (panel.left() + r as f32)..=(panel.right() - r as f32),
+        panel.top() + 1.0,
+        Stroke::new(1.0, p.rim_highlight),
     );
     let nav = Rect::from_min_max(panel.min, Pos2::new(panel.left() + 190.0, panel.bottom()));
     ui.painter().rect_filled(
         nav,
         egui::CornerRadius {
-            nw: 12,
-            sw: 12,
+            nw: r,
+            sw: r,
             ne: 0,
             se: 0,
         },
@@ -102,17 +108,18 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             ui.scope_id().with(("settings-section", index)),
             Sense::click(),
         );
+        let nav_r = theme.style.control_radius.min(6);
         if model.ui.settings_section == index {
             ui.painter()
-                .rect_filled(row, egui::CornerRadius::same(5), p.active);
+                .rect_filled(row, egui::CornerRadius::same(nav_r), p.active);
             ui.painter().rect_filled(
-                Rect::from_min_size(Pos2::new(row.left(), row.top() + 6.0), Vec2::new(2.0, 20.0)),
+                Rect::from_min_size(Pos2::new(row.left(), row.top() + 6.0), Vec2::new(2.5, 20.0)),
                 egui::CornerRadius::same(1),
                 p.accent,
             );
         } else if response.hovered() {
             ui.painter()
-                .rect_filled(row, egui::CornerRadius::same(5), p.hover);
+                .rect_filled(row, egui::CornerRadius::same(nav_r), p.hover);
         }
         ui.painter().text(
             Pos2::new(row.left() + 16.0, row.center().y),
@@ -181,32 +188,36 @@ mod skin_ui_tests {
     use lazecode_core::{Settings, ThemeMode, ThemeSkin};
 
     #[test]
-    fn appearance_screen_renders_for_every_skin() {
+    fn appearance_screen_renders_for_every_skin_and_scheme() {
         let mut model = AppModel::new(Settings::default(), None);
         model.ui.settings_section = 0;
         let mut rt = UiRuntime::default();
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            for skin in ThemeSkin::ALL {
-                model.settings.theme = mode;
-                model.settings.set_skin(skin);
-                let theme = Theme::new(mode, skin);
-                let ctx = egui::Context::default();
-                let input = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
-                    ..Default::default()
-                };
-                let mut output = ctx.run_ui(input, |ui| {
-                    draw(ui, &mut model, &mut rt, &theme);
-                });
-                let shapes = output.shapes.len();
-                output.textures_delta.clear();
-                assert!(
-                    shapes > 60,
-                    "{} {:?}: settings screen drew {} shapes",
-                    skin.id(),
-                    mode,
-                    shapes
-                );
+        for scheme in lazecode_core::UiScheme::ALL {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                for skin in ThemeSkin::ALL {
+                    model.settings.theme = mode;
+                    model.settings.ui_scheme = scheme;
+                    model.settings.set_skin(skin);
+                    let theme = Theme::with_scheme(mode, skin, scheme, true);
+                    let ctx = egui::Context::default();
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        draw(ui, &mut model, &mut rt, &theme);
+                    });
+                    let shapes = output.shapes.len();
+                    output.textures_delta.clear();
+                    assert!(
+                        shapes > 80,
+                        "{} {} {:?}: settings screen drew {} shapes",
+                        scheme.id(),
+                        skin.id(),
+                        mode,
+                        shapes
+                    );
+                }
             }
         }
     }

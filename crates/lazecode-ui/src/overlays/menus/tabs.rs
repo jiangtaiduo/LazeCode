@@ -110,9 +110,10 @@ pub(super) fn draw_tree_context_menu(
                     Vec2::new(rect.width() - 8.0, 22.0),
                 );
                 let resp = ui.interact(row, ui.scope_id().with(("tctx", *code)), Sense::click());
+                let row_r = theme.style.control_radius.min(6);
                 if !*disabled && resp.hovered() {
                     ui.painter()
-                        .rect_filled(row, egui::CornerRadius::same(4), p.hover);
+                        .rect_filled(row, egui::CornerRadius::same(row_r), p.hover);
                 }
                 let text_col = if *disabled {
                     p.text3
@@ -153,9 +154,10 @@ pub(super) fn draw_tree_context_menu(
                     Sense::hover(),
                 );
                 let is_active_sub = rt.tree_submenu.as_ref().is_some_and(|(s, _)| s == *sub_id);
+                let row_r = theme.style.control_radius.min(6);
                 if resp.hovered() || is_active_sub {
                     ui.painter()
-                        .rect_filled(row, egui::CornerRadius::same(4), p.hover);
+                        .rect_filled(row, egui::CornerRadius::same(row_r), p.hover);
                 }
                 ui.painter().text(
                     Pos2::new(row.left() + 10.0, row.center().y),
@@ -215,7 +217,13 @@ pub(super) fn draw_tree_context_menu(
         };
 
         if !sub_items.is_empty() {
-            let sub_w = 200.0;
+            let sub_w = menu_width(
+                ui,
+                sub_items
+                    .iter()
+                    .map(|(sub_en, sub_cn, _)| if zh { *sub_cn } else { *sub_en }),
+                200.0,
+            );
             let sub_h = 12.0 + sub_items.len() as f32 * 24.0;
             let sub_x = if anchor_row.right() + sub_w < screen.right() - 8.0 {
                 anchor_row.right() + 2.0
@@ -230,6 +238,7 @@ pub(super) fn draw_tree_context_menu(
             rt.menu_hit_rects.push(sub_rect);
             menu_frame(ui, sub_rect, theme);
 
+            let row_r = theme.style.control_radius.min(6);
             let mut sy = sub_rect.top() + 6.0;
             for (sub_en, sub_cn, sub_code) in sub_items {
                 let s_row = Rect::from_min_size(
@@ -243,7 +252,7 @@ pub(super) fn draw_tree_context_menu(
                 );
                 if s_resp.hovered() {
                     ui.painter()
-                        .rect_filled(s_row, egui::CornerRadius::same(4), p.hover);
+                        .rect_filled(s_row, egui::CornerRadius::same(row_r), p.hover);
                 }
                 ui.painter().text(
                     Pos2::new(s_row.left() + 10.0, s_row.center().y),

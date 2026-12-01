@@ -56,12 +56,14 @@ pub(super) fn draw_compare_view_options_menu(
         close = true;
     }
     if is_grouped {
-        ui.painter().text(
-            Pos2::new(item.left() + 10.0, item.center().y),
-            Align2::LEFT_CENTER,
-            "✓",
-            FontId::proportional(11.0),
-            p.menu_item_text,
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(item.right() - 34.0, item.center().y),
+                Vec2::splat(11.0),
+            ),
+            Icon::Check,
+            p.accent,
         );
     }
     ui.painter().text(

@@ -2,24 +2,6 @@
 
 use super::*;
 
-pub(super) fn tab_icon(path: &str, theme: &Theme) -> (Icon, Color32) {
-    let p = theme.palette;
-    let color = match path.rsplit('.').next().unwrap_or_default() {
-        "rs" => p.orange,
-        "ts" | "tsx" => p.blue,
-        "js" | "jsx" => p.amber,
-        "json" => p.amber,
-        "css" | "scss" => p.violet,
-        "html" => p.orange,
-        "md" => p.text2,
-        "py" => p.blue,
-        "go" => p.green,
-        "sh" | "zsh" => p.green,
-        _ => p.text3,
-    };
-    (Icon::File, color)
-}
-
 pub(super) fn draw_tabbar(
     ui: &mut Ui,
     model: &mut AppModel,
@@ -29,7 +11,21 @@ pub(super) fn draw_tabbar(
     index: usize,
 ) {
     let p = theme.palette;
-    ui.painter().rect_filled(rect, 0.0, p.tabstrip);
+    let r = theme.style.island_radius;
+    if r > 0 {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius {
+                nw: r,
+                ne: r,
+                sw: 0,
+                se: 0,
+            },
+            p.tabstrip,
+        );
+    } else {
+        ui.painter().rect_filled(rect, 0.0, p.tabstrip);
+    }
     ui.painter().hline(
         rect.x_range(),
         rect.bottom() - 0.5,
@@ -104,44 +100,69 @@ pub(super) fn draw_tabbar(
                         ui.scope_id().with(("tab-close", id)),
                         Sense::click(),
                     );
-                    if is_active {
-                        ui.painter()
-                            .rect_filled(tab_rect, egui::CornerRadius::ZERO, p.tabstrip);
+                    if theme.style.pill_tabs {
+                        let pill = tab_rect.shrink2(Vec2::new(2.0, 4.0));
+                        let cr = egui::CornerRadius::same(theme.style.control_radius);
+                        if is_active {
+                            ui.painter().rect_filled(pill, cr, p.editor);
+                            ui.painter().rect_stroke(
+                                pill,
+                                cr,
+                                Stroke::new(1.0, p.border_soft),
+                                StrokeKind::Inside,
+                            );
+                            ui.painter().hline(
+                                (pill.left() + 6.0)..=(pill.right() - 6.0),
+                                pill.top() + 0.8,
+                                Stroke::new(1.0, p.rim_highlight),
+                            );
+                        } else if response.hovered() || close_response.hovered() {
+                            ui.painter().rect_filled(pill, cr, p.hover);
+                        }
+                    } else if is_active {
                         ui.painter()
                             .rect_filled(tab_rect, egui::CornerRadius::ZERO, p.editor);
-                        // Current file status line at the bottom of the tab
+                        // Active tab accent underline
+                        let bar_inset = if theme.scheme == lazecode_core::UiScheme::InkSanctuary {
+                            10.0
+                        } else {
+                            0.0
+                        };
                         ui.painter().rect_filled(
-                            Rect::from_min_size(
-                                Pos2::new(tab_rect.left(), tab_rect.bottom() - 2.0),
-                                Vec2::new(tab_rect.width(), 2.0),
+                            Rect::from_min_max(
+                                Pos2::new(tab_rect.left() + bar_inset, tab_rect.bottom() - 2.0),
+                                Pos2::new(tab_rect.right() - bar_inset, tab_rect.bottom()),
                             ),
                             egui::CornerRadius::ZERO,
                             p.accent,
                         );
-                    } else if response.hovered() || close_response.hovered() {
-                        ui.painter()
-                            .rect_filled(tab_rect, egui::CornerRadius::ZERO, p.hover);
                     } else {
-                        ui.painter().rect_filled(
-                            tab_rect,
-                            egui::CornerRadius::ZERO,
-                            p.tabstrip.gamma_multiply(0.98),
+                        if response.hovered() || close_response.hovered() {
+                            ui.painter()
+                                .rect_filled(tab_rect, egui::CornerRadius::ZERO, p.hover);
+                        }
+                        if !theme.dark {
+                            ui.painter().vline(
+                                tab_rect.right(),
+                                (tab_rect.top() + 7.0)..=(tab_rect.bottom() - 7.0),
+                                Stroke::new(1.0, p.hairline),
+                            );
+                        }
+                    }
+                    let icon_rect = Rect::from_center_size(
+                        Pos2::new(tab_rect.left() + 14.0, tab_rect.center().y),
+                        Vec2::splat(13.0),
+                    );
+                    if let Some(path) = path.as_deref() {
+                        crate::icons::paint_file(ui.painter(), icon_rect, path, theme, !is_active);
+                    } else {
+                        paint_icon(
+                            ui.painter(),
+                            icon_rect,
+                            Icon::File,
+                            if is_active { p.accent } else { p.text3 },
                         );
                     }
-                    let (icon, tone) = tab_icon(path.as_deref().unwrap_or_default(), theme);
-                    paint_icon(
-                        ui.painter(),
-                        Rect::from_center_size(
-                            Pos2::new(tab_rect.left() + 14.0, tab_rect.center().y),
-                            Vec2::splat(13.0),
-                        ),
-                        icon,
-                        if is_active {
-                            tone
-                        } else {
-                            tone.gamma_multiply(0.8)
-                        },
-                    );
                     let text_right = if badge.is_some() {
                         close_rect.left() - 38.0
                     } else if dirty {
@@ -259,13 +280,16 @@ pub(super) fn draw_tabbar(
 pub(super) fn draw_crumbs(
     ui: &mut Ui,
     model: &mut AppModel,
+    rt: &mut UiRuntime,
     theme: &Theme,
     rect: Rect,
     index: usize,
     tab_id: u64,
 ) {
     let p = theme.palette;
-    ui.painter().rect_filled(rect, 0.0, p.editor);
+    if theme.style.island_radius == 0 {
+        ui.painter().rect_filled(rect, 0.0, p.editor);
+    }
     ui.painter().hline(
         rect.x_range(),
         rect.bottom() - 0.5,
@@ -297,21 +321,51 @@ pub(super) fn draw_crumbs(
         .split('/')
         .filter(|part| !part.is_empty())
         .collect();
-    let mut x = rect.left() + 14.0;
+    let mut x = rect.left() + 12.0;
+    let mut dir_acc = PathBuf::new();
+    let mut reveal_dir: Option<PathBuf> = None;
+    let mut open_symbols = false;
     for (part_index, part) in parts.iter().enumerate() {
         let last = part_index + 1 == parts.len();
-        let width = part.chars().count() as f32 * 6.5 + 4.0;
-        if x + width > rect.right() - 112.0 {
+        dir_acc.push(part);
+        let width = text_width(ui.painter(), part, FontId::proportional(12.0)) + 8.0;
+        if x + width > rect.right() - 120.0 {
             break;
         }
+        let seg_rect = Rect::from_min_size(Pos2::new(x, rect.top() + 3.0), Vec2::new(width, rect.height() - 6.0));
+        let seg_resp = ui.interact(
+            seg_rect,
+            ui.scope_id().with(("crumb", tab_id, part_index)),
+            Sense::click(),
+        );
+        if seg_resp.hovered() {
+            ui.painter().rect_filled(
+                seg_rect,
+                egui::CornerRadius::same(4),
+                p.hover,
+            );
+        }
         ui.painter().text(
-            Pos2::new(x, rect.center().y),
-            Align2::LEFT_CENTER,
+            seg_rect.center(),
+            Align2::CENTER_CENTER,
             *part,
             FontId::proportional(12.0),
-            if last { p.text2 } else { p.text3 },
+            if seg_resp.hovered() {
+                p.text
+            } else if last {
+                p.text2
+            } else {
+                p.text3
+            },
         );
-        x += width;
+        if seg_resp.clicked() {
+            if last {
+                open_symbols = true;
+            } else {
+                reveal_dir = Some(dir_acc.clone());
+            }
+        }
+        x += width + 2.0;
         if !last {
             paint_icon(
                 ui.painter(),
@@ -319,24 +373,31 @@ pub(super) fn draw_crumbs(
                 Icon::ChevronRight,
                 p.text3,
             );
-            x += 12.0;
+            x += 10.0;
         }
+    }
+    if let Some(dir) = reveal_dir {
+        model.ui.sidebar_visible = true;
+        model.ui.sidebar_view = lazecode_core::SidebarView::Files;
+        model.projects[index].root_expanded = true;
+        model.projects[index].expanded.insert(dir.clone());
+        model.ui.tree_selected = Some(dir.clone());
+        model.ui.tree_reveal = Some((dir, false));
+    }
+    if open_symbols {
+        rt.lsp.symbols_request = Some(tab_id);
     }
     let mut btn_x = rect.right() - 36.0;
 
-    // Blame toggle button
+    // Blame toggle button (clean SVG icon, no emoji)
     btn_x -= 76.0;
     let blame_rect = Rect::from_min_size(
         Pos2::new(btn_x, rect.center().y - 10.0),
         Vec2::new(72.0, 20.0),
     );
-    let b_label = if is_annotated {
-        "✓ Blame"
-    } else {
-        "✍ Blame"
-    };
+    let b_icon = if is_annotated { Icon::Check } else { Icon::Blame };
     let mut toggle_blame = false;
-    if secondary_button(ui, blame_rect, b_label, None, theme).clicked() {
+    if secondary_button(ui, blame_rect, "Blame", Some(b_icon), theme).clicked() {
         toggle_blame = true;
     }
 

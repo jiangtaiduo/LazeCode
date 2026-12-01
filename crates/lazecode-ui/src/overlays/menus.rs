@@ -36,6 +36,9 @@ pub(super) fn draw_menu(
     if let Some(menu) = rt.menu.take() {
         match menu.kind {
             MenuKind::Project => draw_project_menu(ui, model, rt, theme, screen, menu),
+            MenuKind::ProjectRailContext { project } => {
+                draw_project_rail_context_menu(ui, model, rt, theme, screen, menu, project)
+            }
             MenuKind::Branch => draw_branch_menu(ui, model, rt, theme, screen, menu),
             MenuKind::Worktree => draw_worktree_menu(ui, model, rt, theme, screen, menu),
             MenuKind::LogBranchFilter { project } => {

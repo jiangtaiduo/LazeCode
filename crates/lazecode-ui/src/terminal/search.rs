@@ -31,30 +31,36 @@ pub(super) fn draw_search(
 ) {
     let p = theme.palette;
     let panel = Rect::from_min_size(
-        Pos2::new(rect.right() - 316.0, rect.top() + 6.0),
-        Vec2::new(304.0, 34.0),
+        Pos2::new(rect.right() - 322.0, rect.top() + 6.0),
+        Vec2::new(310.0, 36.0),
     );
-    // 稳定版 `.terminal-find-bar`：悬浮右上，bg-header + 6px 圆角。
+    let r = theme.style.pill_radius.max(6);
+    crate::overlays::dialog_shadow(ui.painter(), panel, theme, r as f32, 4.0, 16.0, 48);
     ui.painter()
-        .rect_filled(panel, egui::CornerRadius::same(6), p.titlebar);
+        .rect_filled(panel, egui::CornerRadius::same(r), p.elev);
     ui.painter().rect_stroke(
         panel,
-        egui::CornerRadius::same(6),
-        Stroke::new(1.0, p.border),
+        egui::CornerRadius::same(r),
+        Stroke::new(1.0, p.border_strong),
         StrokeKind::Inside,
     );
+    let input_rect = Rect::from_min_size(
+        Pos2::new(panel.left() + 5.0, panel.top() + 5.0),
+        Vec2::new(panel.width() - 96.0, 26.0),
+    );
+    crate::widgets::input_frame(ui.painter(), input_rect, false, theme);
     paint_icon(
         ui.painter(),
         Rect::from_center_size(
-            Pos2::new(panel.left() + 15.0, panel.center().y),
+            Pos2::new(input_rect.left() + 12.0, input_rect.center().y),
             Vec2::splat(12.0),
         ),
         Icon::Search,
         p.text3,
     );
     let field = Rect::from_min_max(
-        Pos2::new(panel.left() + 26.0, panel.top() + 4.0),
-        Pos2::new(panel.right() - 96.0, panel.bottom() - 4.0),
+        Pos2::new(input_rect.left() + 24.0, input_rect.top() + 2.0),
+        Pos2::new(input_rect.right() - 6.0, input_rect.bottom() - 2.0),
     );
     let response = ui.put(
         field,

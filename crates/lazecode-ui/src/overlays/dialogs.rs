@@ -113,8 +113,7 @@ pub(super) fn draw_dialog(
         mut worktree,
     } = dialog
     {
-        ui.painter()
-            .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+        crate::overlays::dialog_scrim(ui.painter(), screen, theme);
         let width = (screen.width() - 40.0).min(1140.0);
         let height = (screen.height() - 40.0).min(760.0);
         let rect = Rect::from_center_size(screen.center(), Vec2::new(width, height));
@@ -311,8 +310,7 @@ pub(super) fn draw_dialog(
     let Some((title, subtitle, width, height)) = chrome::dialog_chrome(model, &dialog) else {
         return;
     };
-    ui.painter()
-        .rect_filled(screen, 0.0, Color32::from_black_alpha(140));
+    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
     let rect = Rect::from_center_size(screen.center(), Vec2::new(width, height));
     frame(ui, rect, theme);
     ui.painter().text(

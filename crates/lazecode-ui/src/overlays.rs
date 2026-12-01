@@ -107,12 +107,13 @@ fn popover_rect(rt: &mut UiRuntime, screen: Rect, anchor: Rect, width: f32, heig
 /// hairline border, heavy drop shadow.
 pub(crate) fn frame(ui: &Ui, rect: Rect, theme: &Theme) {
     let p = theme.palette;
-    dialog_shadow(ui.painter(), rect, theme, 12.0, 10.0, 32.0, 72);
+    let r = theme.style.modal_radius;
+    dialog_shadow(ui.painter(), rect, theme, r as f32, 10.0, 32.0, 72);
     ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(12), p.dialog);
+        .rect_filled(rect, egui::CornerRadius::same(r), p.dialog);
     ui.painter().rect_stroke(
         rect,
-        egui::CornerRadius::same(12),
+        egui::CornerRadius::same(r),
         Stroke::new(1.0, p.menu_border),
         StrokeKind::Inside,
     );
@@ -123,15 +124,52 @@ pub(crate) fn frame(ui: &Ui, rect: Rect, theme: &Theme) {
 /// this lighter material instead.)
 pub(crate) fn menu_frame(ui: &Ui, rect: Rect, theme: &Theme) {
     let p = theme.palette;
-    dialog_shadow(ui.painter(), rect, theme, 8.0, 6.0, 20.0, 56);
+    let r = theme.style.pill_radius.max(8);
+    dialog_shadow(ui.painter(), rect, theme, r as f32, 6.0, 20.0, 56);
     ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(8), p.menu_bg);
+        .rect_filled(rect, egui::CornerRadius::same(r), p.menu_bg);
     ui.painter().rect_stroke(
         rect,
-        egui::CornerRadius::same(8),
+        egui::CornerRadius::same(r),
         Stroke::new(1.0, p.border_strong),
         StrokeKind::Inside,
     );
+    if rect.width() > r as f32 * 2.0 {
+        let inset = r as f32;
+        ui.painter().hline(
+            (rect.left() + inset)..=(rect.right() - inset),
+            rect.top() + 0.8,
+            Stroke::new(1.0, p.rim_highlight),
+        );
+    }
+}
+
+/// Consistent translucent backdrop scrim behind modal sheets.
+pub(crate) fn dialog_scrim(painter: &egui::Painter, screen: Rect, theme: &Theme) {
+    let alpha = if theme.dark { 138 } else { 88 };
+    painter.rect_filled(screen, 0.0, Color32::from_black_alpha(alpha));
+}
+
+/// Draw a full-width dialog title header matching `modal_radius` top corners.
+pub(crate) fn dialog_header(painter: &egui::Painter, rect: Rect, theme: &Theme) -> Rect {
+    let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 44.0));
+    let r = theme.style.modal_radius;
+    painter.rect_filled(
+        header,
+        egui::CornerRadius {
+            nw: r,
+            ne: r,
+            sw: 0,
+            se: 0,
+        },
+        theme.palette.tabstrip,
+    );
+    painter.hline(
+        header.x_range(),
+        header.bottom() - 0.5,
+        Stroke::new(1.0, theme.palette.border_soft),
+    );
+    header
 }
 
 /// Soft drop shadow built from a few concentric rounded rects. epaint's
@@ -230,9 +268,10 @@ pub(crate) fn menu_row(
         },
     );
     let hovered = response.hovered() && enabled;
+    let r = theme.style.control_radius.min(6);
     if hovered {
         ui.painter()
-            .rect_filled(row, egui::CornerRadius::same(6), p.menu_item_hover);
+            .rect_filled(row, egui::CornerRadius::same(r), p.menu_item_hover);
     }
     let color = if !enabled {
         p.text3

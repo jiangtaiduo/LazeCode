@@ -676,8 +676,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         return;
     }
 
-    ui.painter()
-        .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
+    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
     let height = match &view {
         UpdateView::Available { .. } => 540.0,
         UpdateView::Failed { .. } => 420.0,

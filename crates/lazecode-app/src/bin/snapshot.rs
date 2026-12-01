@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use lazecode_core::{
-    AppModel, PanelTab, ProjectState, Settings, SidebarView, ThemeMode, ThemeSkin, UiState,
+    AppModel, PanelTab, ProjectState, Settings, SidebarView, ThemeMode, ThemeSkin, UiScheme,
+    UiState,
 };
 use lazecode_ui::UiRuntime;
 use std::collections::HashSet;
@@ -53,6 +54,11 @@ fn main() -> anyhow::Result<()> {
     if let Ok(value) = std::env::var("LAZE_SKIN") {
         if let Some(skin) = ThemeSkin::ALL.into_iter().find(|skin| skin.id() == value) {
             settings.set_skin(skin);
+        }
+    }
+    if let Ok(value) = std::env::var("LAZE_SCHEME") {
+        if let Some(scheme) = UiScheme::ALL.into_iter().find(|s| s.id() == value) {
+            settings.ui_scheme = scheme;
         }
     }
     let mut pending_jump: Option<(u64, usize)> = None;

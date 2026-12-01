@@ -160,15 +160,18 @@ pub(super) fn draw_file_inner(
         settings.highlight_current_line,
         model.ui.show_minimap,
     );
-    let line_h = (font_size * 1.54).round().max(18.0);
+    let line_h = (font_size * theme.style.editor_line_height_mult)
+        .round()
+        .max(18.0);
     let char_w = mono_char_width(ui.ctx(), font_size);
     let font = FontId::monospace(font_size);
 
     let annotate_w = if annotate { 130.0 } else { 0.0 };
-    let gutter_w = (if line_numbers { GUTTER } else { 10.0 }) + annotate_w;
-    let minimap_w = if minimap { 38.0 } else { 0.0 };
+    let pad_left = theme.style.editor_content_pad;
+    let gutter_w = (if line_numbers { GUTTER } else { 10.0 }) + annotate_w + pad_left * 0.5;
+    let minimap_w = if minimap { theme.style.minimap_w } else { 0.0 };
     let content = Rect::from_min_max(
-        Pos2::new(rect.left() + gutter_w, rect.top()),
+        Pos2::new(rect.left() + gutter_w + pad_left * 0.5, rect.top()),
         Pos2::new(rect.right() - SCROLLBAR_W - minimap_w, rect.bottom()),
     );
     let gutter = Rect::from_min_max(
@@ -179,7 +182,9 @@ pub(super) fn draw_file_inner(
         Pos2::new(rect.right() - SCROLLBAR_W - minimap_w, rect.top()),
         Pos2::new(rect.right() - SCROLLBAR_W, rect.bottom()),
     );
-    ui.painter().rect_filled(gutter, 0.0, p.editor);
+    if theme.style.island_radius == 0 {
+        ui.painter().rect_filled(gutter, 0.0, p.editor);
+    }
     ui.painter().vline(
         gutter.right() - 0.5,
         gutter.y_range(),
@@ -782,13 +787,14 @@ pub(super) fn draw_minimap(
             } else {
                 p.text3
             };
+            let bar_alpha = if theme.dark { 0.34 } else { 0.44 };
             painter.rect_filled(
                 Rect::from_min_size(
                     Pos2::new(rect.left() + 4.0 + indent_x, y),
                     Vec2::new(width, 1.5),
                 ),
                 0.0,
-                color.gamma_multiply(0.32),
+                color.gamma_multiply(bar_alpha),
             );
         }
     }
@@ -815,19 +821,37 @@ pub(super) fn draw_minimap(
         }
     }
 
-    let slider_bg = if response.dragged() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
-    } else if response.hovered() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+    let (slider_bg, slider_stroke) = if theme.dark {
+        let a = if response.dragged() {
+            36
+        } else if response.hovered() {
+            26
+        } else {
+            16
+        };
+        (
+            Color32::from_rgba_unmultiplied(255, 255, 255, a),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+        )
     } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+        let a = if response.dragged() {
+            32
+        } else if response.hovered() {
+            22
+        } else {
+            12
+        };
+        (
+            Color32::from_rgba_unmultiplied(0, 0, 0, a),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 48),
+        )
     };
     ui.painter()
         .rect_filled(slider_rect, egui::CornerRadius::same(3), slider_bg);
     ui.painter().rect_stroke(
         slider_rect,
         egui::CornerRadius::same(3),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 45)),
+        Stroke::new(1.0, slider_stroke),
         StrokeKind::Inside,
     );
 }

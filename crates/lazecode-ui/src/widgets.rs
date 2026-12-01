@@ -91,11 +91,12 @@ pub fn char_width(ctx: &egui::Context, font: FontId) -> f32 {
 /// Thin keyboard hint, matching the design's `.kbd`.
 pub fn kbd(painter: &Painter, rect: Rect, label: &str, theme: &Theme) {
     let p = theme.palette;
-    painter.rect_filled(rect, egui::CornerRadius::same(4), p.panel2);
+    let r = theme.style.control_radius.min(5);
+    painter.rect_filled(rect, egui::CornerRadius::same(r), p.surface_sunken);
     painter.rect_stroke(
         rect,
-        egui::CornerRadius::same(4),
-        Stroke::new(1.0, p.border),
+        egui::CornerRadius::same(r),
+        Stroke::new(1.0, p.border_soft),
         StrokeKind::Inside,
     );
     text_clipped(
@@ -106,6 +107,58 @@ pub fn kbd(painter: &Painter, rect: Rect, label: &str, theme: &Theme) {
         p.text2,
         Align2::CENTER_CENTER,
     );
+}
+
+/// Draw a floating card / island container with scheme-appropriate corner radius,
+/// rim highlight, and optional focus halo.
+pub fn paint_island_frame(
+    painter: &Painter,
+    rect: Rect,
+    fill: Color32,
+    focused: bool,
+    theme: &Theme,
+) {
+    let p = theme.palette;
+    let r = theme.style.island_radius;
+    if r == 0 {
+        painter.rect_filled(rect, 0.0, fill);
+        return;
+    }
+    if focused && theme.style.focus_halo {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            egui::CornerRadius::same(r.saturating_add(2)),
+            Stroke::new(3.0, p.focus_glow),
+            StrokeKind::Inside,
+        );
+    }
+    painter.rect_filled(rect, egui::CornerRadius::same(r), fill);
+    let border_color = if focused && theme.style.focus_halo {
+        p.focus_ring
+    } else {
+        p.border_soft
+    };
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(r),
+        Stroke::new(1.0, border_color),
+        StrokeKind::Inside,
+    );
+    // Subtle top rim highlight for physical depth in dark and light modes.
+    if rect.width() > r as f32 * 2.5 {
+        let inset = (r as f32).max(4.0);
+        painter.hline(
+            (rect.left() + inset)..=(rect.right() - inset),
+            rect.top() + 1.0,
+            Stroke::new(1.0, p.rim_highlight),
+        );
+    }
+}
+
+/// Smoothly animate a boolean state for subtle UI micro-transitions (hover/active)
+/// without breaking idle zero-repaint discipline.
+pub fn hover_t(ui: &Ui, id: egui::Id, active: bool) -> f32 {
+    ui.ctx().animate_bool_with_time(id, active, 0.11)
 }
 
 /// A small dot whose glow conveys "process running".
@@ -139,14 +192,22 @@ pub fn row_response(
     selected: bool,
     theme: &Theme,
 ) -> Response {
-    let response = ui.interact(rect, ui.scope_id().with(id), Sense::click());
+    let scope_id = ui.scope_id().with(id);
+    let response = ui.interact(rect, scope_id, Sense::click());
     let p = theme.palette;
+    let r = theme.style.control_radius.min(6);
     if selected {
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(5), p.active);
-    } else if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(5), p.hover);
+            .rect_filled(rect, egui::CornerRadius::same(r), p.active);
+    } else {
+        let t = hover_t(ui, scope_id.with("hov"), response.hovered());
+        if t > 0.01 {
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::same(r),
+                p.hover.gamma_multiply(t),
+            );
+        }
     }
     response
 }
@@ -261,10 +322,13 @@ pub fn primary_button(
     theme: &Theme,
 ) -> Response {
     let p = theme.palette;
+    let r = theme.style.control_radius;
+    let id = ui
+        .scope_id()
+        .with(("primary", rect.min.x as i32, rect.min.y as i32, label));
     let response = ui.interact(
         rect,
-        ui.scope_id()
-            .with(("primary", rect.min.x as i32, rect.min.y as i32, label)),
+        id,
         if enabled {
             Sense::click()
         } else {
@@ -272,15 +336,29 @@ pub fn primary_button(
         },
     );
     let fill = if !enabled {
-        p.panel2
+        p.surface_card
     } else if response.hovered() {
-        p.accent.gamma_multiply(1.06)
+        p.accent_hover
     } else {
         p.accent
     };
     let text_color = if enabled { p.accent_on_fill } else { p.text3 };
     ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(6), fill);
+        .rect_filled(rect, egui::CornerRadius::same(r), fill);
+    if !enabled {
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::same(r),
+            Stroke::new(1.0, p.border),
+            StrokeKind::Inside,
+        );
+    } else {
+        ui.painter().hline(
+            (rect.left() + r as f32 * 0.5)..=(rect.right() - r as f32 * 0.5),
+            rect.top() + 0.8,
+            Stroke::new(1.0, p.rim_highlight),
+        );
+    }
     let mut text_rect = rect;
     if let Some(icon) = icon {
         let icon_rect = Rect::from_center_size(
@@ -310,23 +388,29 @@ pub fn secondary_button(
     theme: &Theme,
 ) -> Response {
     let p = theme.palette;
-    let response = ui.interact(
-        rect,
-        ui.scope_id()
-            .with(("secondary", rect.min.x as i32, rect.min.y as i32, label)),
-        Sense::click(),
-    );
-    let fill = if response.hovered() {
-        p.hover
-    } else {
+    let r = theme.style.control_radius;
+    let id = ui
+        .scope_id()
+        .with(("secondary", rect.min.x as i32, rect.min.y as i32, label));
+    let response = ui.interact(rect, id, Sense::click());
+    let t = hover_t(ui, id.with("hov"), response.hovered());
+    let fill = if t > 0.01 {
+        if theme.dark {
+            p.hover.gamma_multiply(t)
+        } else {
+            p.elev
+        }
+    } else if theme.dark {
         Color32::TRANSPARENT
+    } else {
+        p.surface_card
     };
     ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(6), fill);
+        .rect_filled(rect, egui::CornerRadius::same(r), fill);
     ui.painter().rect_stroke(
         rect,
-        egui::CornerRadius::same(6),
-        Stroke::new(1.0, p.border),
+        egui::CornerRadius::same(r),
+        Stroke::new(1.0, if response.hovered() { p.border_strong } else { p.border }),
         StrokeKind::Inside,
     );
     let mut text_rect = rect;
@@ -367,7 +451,13 @@ pub fn secondary_button_enabled(
     );
     let hovered = enabled && response.hovered();
     let fill = if hovered {
-        p.hover
+        if theme.dark {
+            p.hover
+        } else {
+            p.elev
+        }
+    } else if enabled && !theme.dark {
+        p.surface_card
     } else {
         Color32::TRANSPARENT
     };
@@ -407,20 +497,40 @@ pub fn secondary_button_enabled(
 /// Icon-only chrome button.
 pub fn icon_button(ui: &mut Ui, rect: Rect, icon: Icon, active: bool, theme: &Theme) -> Response {
     let p = theme.palette;
-    let response = ui.interact(
-        rect,
-        ui.scope_id()
-            .with(("icon", rect.min.x as i32, rect.min.y as i32, icon as u8)),
-        Sense::click(),
-    );
-    if active || response.hovered() {
+    let r = theme.style.control_radius;
+    let id = ui
+        .scope_id()
+        .with(("icon", rect.min.x as i32, rect.min.y as i32, icon as u8));
+    let response = ui.interact(rect, id, Sense::click());
+    let t = hover_t(ui, id.with("hov"), response.hovered());
+    if active {
         ui.painter().rect_filled(
             rect,
-            egui::CornerRadius::same(6),
-            if active { p.active } else { p.hover },
+            egui::CornerRadius::same(r),
+            if theme.style.duotone_icons {
+                p.accent_soft
+            } else {
+                p.active
+            },
+        );
+    } else if t > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(r),
+            p.hover.gamma_multiply(t),
         );
     }
-    let color = if active { p.text } else { p.text2 };
+    let color = if active {
+        if theme.style.duotone_icons {
+            p.accent
+        } else {
+            p.text
+        }
+    } else if response.hovered() {
+        p.text
+    } else {
+        p.text2
+    };
     let icon_rect =
         Rect::from_center_size(rect.center(), Vec2::splat(14.0_f32.min(rect.width() - 4.0)));
     paint_icon(ui.painter(), icon_rect, icon, color);
@@ -480,4 +590,43 @@ pub fn section_label(painter: &Painter, pos: Pos2, text: &str, theme: &Theme) {
         FontId::proportional(11.0),
         theme.palette.text3,
     );
+}
+
+/// Draw an input field backdrop with scheme corner radius, sunken surface, and
+/// optional active focus border.
+pub fn input_frame(painter: &Painter, rect: Rect, focused: bool, theme: &Theme) {
+    let p = theme.palette;
+    let r = theme.style.control_radius.min(6);
+    painter.rect_filled(rect, egui::CornerRadius::same(r), p.surface_sunken);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(r),
+        Stroke::new(1.0, if focused { p.accent_line } else { p.border }),
+        StrokeKind::Inside,
+    );
+}
+
+/// Derive a legible `(badge_fill, badge_ink)` pair from a project's pastel
+/// identity tone so initials and icons stay crisp on both dark and light chrome.
+pub fn project_badge_colors(tone: Color32, theme: &Theme) -> (Color32, Color32) {
+    if theme.dark {
+        (tone.gamma_multiply(0.18), tone)
+    } else {
+        let fg = Color32::from_rgb(
+            (tone.r() as f32 * 0.50).round() as u8,
+            (tone.g() as f32 * 0.50).round() as u8,
+            (tone.b() as f32 * 0.52).round() as u8,
+        );
+        (tone.gamma_multiply(0.22), fg)
+    }
+}
+
+/// Pick white or dark ink with crisp legibility over an arbitrary saturated fill.
+pub fn contrast_ink_on(fill: Color32) -> Color32 {
+    let luma = 0.2126 * fill.r() as f32 + 0.7152 * fill.g() as f32 + 0.0722 * fill.b() as f32;
+    if luma > 156.0 {
+        Color32::from_rgb(0x11, 0x14, 0x1a)
+    } else {
+        Color32::WHITE
+    }
 }

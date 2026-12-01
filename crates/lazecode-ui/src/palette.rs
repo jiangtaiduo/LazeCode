@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 
-use egui::{
-    Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
-};
+use egui::{Align2, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2};
 use lazecode_core::{AppModel, Command, TabKind, ToastKind};
 
 use crate::icons::{paint as paint_icon, Icon};
@@ -17,8 +15,7 @@ const ROW_H: f32 = 38.0;
 pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme) {
     let p = theme.palette;
     let screen = ui.max_rect();
-    ui.painter()
-        .rect_filled(screen, 0.0, Color32::from_black_alpha(130));
+    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
     let panel = Rect::from_min_size(
         Pos2::new(
             screen.center().x - WIDTH * 0.5,
@@ -26,11 +23,13 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         ),
         Vec2::new(WIDTH, 460.0),
     );
+    let r = theme.style.modal_radius;
+    crate::overlays::dialog_shadow(ui.painter(), panel, theme, r as f32, 10.0, 28.0, 68);
     ui.painter()
-        .rect_filled(panel, egui::CornerRadius::same(10), p.elev);
+        .rect_filled(panel, egui::CornerRadius::same(r), p.elev);
     ui.painter().rect_stroke(
         panel,
-        egui::CornerRadius::same(10),
+        egui::CornerRadius::same(r),
         Stroke::new(1.0, p.border_strong),
         StrokeKind::Inside,
     );
@@ -38,8 +37,11 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         Pos2::new(panel.left() + 10.0, panel.top() + 10.0),
         Vec2::new(panel.width() - 20.0, 38.0),
     );
-    ui.painter()
-        .rect_filled(input_rect, egui::CornerRadius::same(6), p.panel2);
+    ui.painter().rect_filled(
+        input_rect,
+        egui::CornerRadius::same(theme.style.control_radius),
+        p.surface_sunken,
+    );
     paint_icon(
         ui.painter(),
         Rect::from_center_size(
@@ -144,15 +146,26 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             ui.painter()
                 .rect_filled(row, egui::CornerRadius::same(5), p.active);
         }
-        paint_icon(
-            ui.painter(),
-            Rect::from_center_size(
-                Pos2::new(row.left() + 18.0, row.center().y),
-                Vec2::splat(15.0),
-            ),
-            item.icon,
-            if selected { p.accent } else { p.text3 },
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(row.left() + 18.0, row.center().y),
+            Vec2::splat(15.0),
         );
+        if let PaletteAction::OpenFile(path) = &item.action {
+            crate::icons::paint_file(
+                ui.painter(),
+                icon_rect,
+                path.to_str().unwrap_or_default(),
+                theme,
+                false,
+            );
+        } else {
+            paint_icon(
+                ui.painter(),
+                icon_rect,
+                item.icon,
+                if selected { p.accent } else { p.text3 },
+            );
+        }
         text_clipped(
             ui.painter(),
             Rect::from_min_max(
@@ -518,6 +531,33 @@ fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
         PaletteAction::ToggleTheme,
     );
     action(
+        Icon::Zen,
+        crate::tr!(model, "Toggle Zen focus mode", "切换专注模式"),
+        crate::tr!(
+            model,
+            "Hide chrome and focus on the active editor",
+            "隐藏边栏与杂项，专注于当前编辑器"
+        ),
+        None,
+        PaletteAction::ToggleZenMode,
+    );
+    for scheme in lazecode_core::UiScheme::ALL {
+        let zh = model.settings.language.is_zh();
+        let label = if zh {
+            format!("界面风格：{}", crate::skins::scheme_name(scheme, true))
+        } else {
+            format!("UI Style: {}", crate::skins::scheme_name(scheme, false))
+        };
+        let sub = crate::skins::scheme_subtitle(scheme, zh);
+        action(
+            Icon::Palette,
+            &label,
+            sub,
+            None,
+            PaletteAction::SetScheme(scheme),
+        );
+    }
+    action(
         Icon::Plus,
         crate::tr!(model, "New console", "新建控制台"),
         crate::tr!(model, "Start a shell in the project", "在项目中启动 shell"),
@@ -714,6 +754,14 @@ fn execute(action: PaletteAction, model: &mut AppModel, rt: &mut UiRuntime) {
         PaletteAction::ToggleTheme => {
             model.toggle_theme();
             rt.applied_theme = None;
+        }
+        PaletteAction::ToggleZenMode => {
+            model.ui.zen_mode = !model.ui.zen_mode;
+        }
+        PaletteAction::SetScheme(scheme) => {
+            model.settings.ui_scheme = scheme;
+            rt.applied_theme = None;
+            model.save_settings();
         }
         PaletteAction::OpenProject => model.queue(Command::OpenProjectDialog),
         PaletteAction::NewTerminal => model.queue(Command::NewTerminal),

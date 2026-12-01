@@ -19,7 +19,7 @@ pub(super) fn consoles(
         crate::tr!(model, "Consoles", "控制台"),
         &[
             SideAction {
-                icon: Icon::Spark,
+                icon: Icon::Consoles,
                 id: "agent",
                 active: false,
                 tooltip: crate::tr!(model, "Coding Agent", "编码智能体").to_string(),
@@ -283,16 +283,16 @@ pub(super) fn consoles(
                                     p.hover,
                                 );
                             }
-                            // 状态：空闲灰点 / 运行中绿对勾 / 输出中红圈旋转。
+                            // 状态：空闲灰点 / 运行中绿对勾 / 输出中主题色旋转指示。
                             let glyph = Pos2::new(row_rect.left() + 46.0, row_rect.center().y);
                             if row.outputting {
-                                paint_output_spinner(ui, glyph, 5.0, p.rose);
+                                paint_output_spinner(ui, glyph, 5.0, p.accent);
                             } else if row.busy {
                                 paint_icon(
                                     ui.painter(),
                                     Rect::from_center_size(glyph, Vec2::splat(14.0)),
                                     Icon::Check,
-                                    p.green,
+                                    p.running,
                                 );
                             } else {
                                 live_dot(ui.painter(), glyph, false, p.text3);

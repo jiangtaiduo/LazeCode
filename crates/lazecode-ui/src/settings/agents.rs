@@ -52,41 +52,27 @@ pub(super) fn agents(ui: &mut Ui, model: &mut AppModel, theme: &Theme, rect: Rec
                         Pos2::new(row.left(), row.top() + 5.0),
                         Vec2::new(174.0, 28.0),
                     );
-                    ui.painter()
-                        .rect_filled(name_rect, egui::CornerRadius::same(4), p.panel2);
+                    input_frame(ui.painter(), name_rect, false, theme);
                     let command_rect = Rect::from_min_size(
                         Pos2::new(row.left() + 182.0, row.top() + 5.0),
                         Vec2::new((row.width() - 214.0).max(80.0), 28.0),
                     );
-                    ui.painter()
-                        .rect_filled(command_rect, egui::CornerRadius::same(4), p.panel2);
+                    input_frame(ui.painter(), command_rect, false, theme);
                     let name_response = ui.put(
-                        name_rect,
+                        name_rect.shrink2(Vec2::new(8.0, 4.0)),
                         TextEdit::singleline(&mut option.name)
                             .frame(egui::Frame::NONE)
                             .align(egui::Align2::LEFT_CENTER)
                             .font(FontId::proportional(11.5))
                             .hint_text(crate::tr!(model, "Agent name", "智能体名称")),
                     );
-                    ui.painter().rect_stroke(
-                        name_rect,
-                        egui::CornerRadius::same(4),
-                        Stroke::new(1.0, p.border_soft),
-                        StrokeKind::Inside,
-                    );
                     let command_response = ui.put(
-                        command_rect,
+                        command_rect.shrink2(Vec2::new(8.0, 4.0)),
                         TextEdit::singleline(&mut option.command)
                             .frame(egui::Frame::NONE)
                             .align(egui::Align2::LEFT_CENTER)
                             .font(FontId::monospace(11.0))
                             .hint_text(crate::tr!(model, "login shell", "登录 Shell")),
-                    );
-                    ui.painter().rect_stroke(
-                        command_rect,
-                        egui::CornerRadius::same(4),
-                        Stroke::new(1.0, p.border_soft),
-                        StrokeKind::Inside,
                     );
                     if name_response.lost_focus() || command_response.lost_focus() {
                         save = true;

@@ -7,8 +7,7 @@ pub(super) use egui::{
 };
 pub(super) use lazecode_core::{AppModel, Command};
 pub(super) use lazecode_git::{
-    lane_color, lane_x, CommitInfo, GraphBreak, GraphRowLayout, GRAPH_BREAK_GAP, GRAPH_H, LANE_W,
-    NODE_R,
+    lane_x, CommitInfo, GraphBreak, GraphRowLayout, GRAPH_BREAK_GAP, GRAPH_H, LANE_W, NODE_R,
 };
 
 pub(super) use crate::icons::{paint as paint_icon, Icon};

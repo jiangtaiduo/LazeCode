@@ -1,7 +1,7 @@
 //! Manager windows: stash and shelf managers, file history, Git tools,
 //! clone, squash and interactive rebase.
 
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextEdit, Ui, Vec2};
+use egui::{Align2, FontId, Pos2, Rect, Sense, Stroke, TextEdit, Ui, Vec2};
 use lazecode_core::{AppModel, Command, ToastKind};
 
 use crate::runtime::{DialogState, UiRuntime};
@@ -24,8 +24,7 @@ pub(super) fn draw_stash_manager_dialog(
 ) {
     let p = theme.palette;
     let zh = model.settings.language.is_zh();
-    ui.painter()
-        .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
     let width = 640.0;
     let height = 440.0;
     let rect = Rect::from_center_size(screen.center(), Vec2::new(width, height));
@@ -44,14 +43,7 @@ pub(super) fn draw_stash_manager_dialog(
         }
     }
 
-    let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 44.0));
-    ui.painter()
-        .rect_filled(header, egui::CornerRadius::same(6), p.tabstrip);
-    ui.painter().hline(
-        header.x_range(),
-        header.bottom() - 0.5,
-        Stroke::new(1.0, p.border_soft),
-    );
+    let header = crate::overlays::dialog_header(ui.painter(), rect, theme);
     ui.painter().text(
         Pos2::new(header.left() + 16.0, header.center().y),
         Align2::LEFT_CENTER,
@@ -197,8 +189,7 @@ pub(super) fn draw_shelf_manager_dialog(
 ) {
     let p = theme.palette;
     let zh = model.settings.language.is_zh();
-    ui.painter()
-        .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
     let width = 640.0;
     let height = 440.0;
     let rect = Rect::from_center_size(screen.center(), Vec2::new(width, height));
@@ -216,14 +207,7 @@ pub(super) fn draw_shelf_manager_dialog(
         }
     }
 
-    let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 44.0));
-    ui.painter()
-        .rect_filled(header, egui::CornerRadius::same(6), p.tabstrip);
-    ui.painter().hline(
-        header.x_range(),
-        header.bottom() - 0.5,
-        Stroke::new(1.0, p.border_soft),
-    );
+    let header = crate::overlays::dialog_header(ui.painter(), rect, theme);
     ui.painter().text(
         Pos2::new(header.left() + 16.0, header.center().y),
         Align2::LEFT_CENTER,
@@ -428,8 +412,7 @@ pub(super) fn draw_file_history_dialog(
 ) {
     let p = theme.palette;
     let zh = model.settings.language.is_zh();
-    ui.painter()
-        .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
     let width = 760.0;
     let height = 500.0;
     let rect = Rect::from_center_size(screen.center(), Vec2::new(width, height));
@@ -446,14 +429,7 @@ pub(super) fn draw_file_history_dialog(
         }
     }
 
-    let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 44.0));
-    ui.painter()
-        .rect_filled(header, egui::CornerRadius::same(6), p.tabstrip);
-    ui.painter().hline(
-        header.x_range(),
-        header.bottom() - 0.5,
-        Stroke::new(1.0, p.border_soft),
-    );
+    let header = crate::overlays::dialog_header(ui.painter(), rect, theme);
     ui.painter().text(
         Pos2::new(header.left() + 16.0, header.center().y),
         Align2::LEFT_CENTER,
@@ -626,8 +602,7 @@ pub(super) fn draw_git_tools_dialog(
 ) {
     let p = theme.palette;
     let zh = model.settings.language.is_zh();
-    ui.painter()
-        .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
     let width = 680.0;
     let height = 460.0;
     let rect = Rect::from_center_size(screen.center(), Vec2::new(width, height));
@@ -651,14 +626,7 @@ pub(super) fn draw_git_tools_dialog(
         }
     }
 
-    let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 44.0));
-    ui.painter()
-        .rect_filled(header, egui::CornerRadius::same(6), p.tabstrip);
-    ui.painter().hline(
-        header.x_range(),
-        header.bottom() - 0.5,
-        Stroke::new(1.0, p.border_soft),
-    );
+    let header = crate::overlays::dialog_header(ui.painter(), rect, theme);
     ui.painter().text(
         Pos2::new(header.left() + 16.0, header.center().y),
         Align2::LEFT_CENTER,
@@ -817,8 +785,7 @@ pub(super) fn draw_clone_repo_dialog(
 ) {
     let p = theme.palette;
     let zh = model.settings.language.is_zh();
-    ui.painter()
-        .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
     let width = 520.0;
     let height = 260.0;
     let rect = Rect::from_center_size(screen.center(), Vec2::new(width, height));
@@ -851,8 +818,7 @@ pub(super) fn draw_clone_repo_dialog(
         Pos2::new(rect.left() + 22.0, rect.top() + 78.0),
         Vec2::new(rect.width() - 44.0, 30.0),
     );
-    ui.painter()
-        .rect_filled(url_rect, egui::CornerRadius::same(5), p.panel2);
+    crate::widgets::input_frame(ui.painter(), url_rect, false, theme);
     ui.put(
         url_rect.shrink2(Vec2::new(8.0, 4.0)),
         TextEdit::singleline(url)
@@ -865,8 +831,7 @@ pub(super) fn draw_clone_repo_dialog(
         Pos2::new(rect.left() + 22.0, rect.top() + 120.0),
         Vec2::new(rect.width() - 44.0, 30.0),
     );
-    ui.painter()
-        .rect_filled(dest_rect, egui::CornerRadius::same(5), p.panel2);
+    crate::widgets::input_frame(ui.painter(), dest_rect, false, theme);
     ui.put(
         dest_rect.shrink2(Vec2::new(8.0, 4.0)),
         TextEdit::singleline(dest)
@@ -953,8 +918,7 @@ pub(super) fn draw_squash_dialog(
 ) {
     let p = theme.palette;
     let zh = model.settings.language.is_zh();
-    ui.painter()
-        .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
     let width = 560.0;
     let height = 380.0;
     let rect = Rect::from_center_size(screen.center(), Vec2::new(width, height));
@@ -986,8 +950,17 @@ pub(super) fn draw_squash_dialog(
         Pos2::new(rect.left() + 22.0, rect.top() + 70.0),
         Vec2::new(rect.width() - 44.0, 36.0),
     );
-    ui.painter()
-        .rect_filled(hashes_rect, egui::CornerRadius::same(5), p.panel2);
+    ui.painter().rect_filled(
+        hashes_rect,
+        egui::CornerRadius::same(theme.style.control_radius.min(6)),
+        p.surface_card,
+    );
+    ui.painter().rect_stroke(
+        hashes_rect,
+        egui::CornerRadius::same(theme.style.control_radius.min(6)),
+        Stroke::new(1.0, p.border_soft),
+        egui::StrokeKind::Inside,
+    );
     let short_hashes = commits
         .iter()
         .map(|h| &h[..7.min(h.len())])
@@ -1018,8 +991,7 @@ pub(super) fn draw_squash_dialog(
         Pos2::new(rect.left() + 22.0, rect.top() + 138.0),
         Vec2::new(rect.width() - 44.0, 160.0),
     );
-    ui.painter()
-        .rect_filled(msg_rect, egui::CornerRadius::same(5), p.panel2);
+    crate::widgets::input_frame(ui.painter(), msg_rect, false, theme);
     ui.put(
         msg_rect.shrink2(Vec2::new(8.0, 6.0)),
         TextEdit::multiline(message)
@@ -1081,21 +1053,13 @@ pub(super) fn draw_interactive_rebase_dialog(
 ) {
     let p = theme.palette;
     let zh = model.settings.language.is_zh();
-    ui.painter()
-        .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
     let width = 720.0;
     let height = 480.0;
     let rect = Rect::from_center_size(screen.center(), Vec2::new(width, height));
     frame(ui, rect, theme);
 
-    let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 44.0));
-    ui.painter()
-        .rect_filled(header, egui::CornerRadius::same(6), p.tabstrip);
-    ui.painter().hline(
-        header.x_range(),
-        header.bottom() - 0.5,
-        Stroke::new(1.0, p.border_soft),
-    );
+    let header = crate::overlays::dialog_header(ui.painter(), rect, theme);
     ui.painter().text(
         Pos2::new(header.left() + 16.0, header.center().y),
         Align2::LEFT_CENTER,

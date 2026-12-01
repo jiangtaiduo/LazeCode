@@ -118,32 +118,34 @@ pub(super) fn draw_project_menu(
                     let is_single = project.is_single_file;
                     let (row, response) =
                         ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
+                    let row_r = theme.style.control_radius.min(6);
                     if model.active_project == Some(index) {
                         ui.painter()
-                            .rect_filled(row, egui::CornerRadius::same(5), p.active);
+                            .rect_filled(row, egui::CornerRadius::same(row_r), p.active);
                     } else if response.hovered() {
                         ui.painter()
-                            .rect_filled(row, egui::CornerRadius::same(5), p.hover);
+                            .rect_filled(row, egui::CornerRadius::same(row_r), p.hover);
                     }
                     let tone = Color32::from_rgb(project.tone.0, project.tone.1, project.tone.2);
+                    let (badge_bg, badge_fg) = crate::widgets::project_badge_colors(tone, theme);
                     let avatar = Rect::from_center_size(
                         Pos2::new(row.left() + 20.0, row.center().y),
                         Vec2::splat(26.0),
                     );
                     ui.painter().rect_filled(
                         avatar,
-                        egui::CornerRadius::same(7),
-                        tone.gamma_multiply(0.16),
+                        egui::CornerRadius::same(theme.style.control_radius),
+                        badge_bg,
                     );
                     if is_single {
-                        paint_icon(ui.painter(), avatar.shrink(6.0), Icon::File, tone);
+                        paint_icon(ui.painter(), avatar.shrink(6.0), Icon::File, badge_fg);
                     } else {
                         ui.painter().text(
                             avatar.center(),
                             Align2::CENTER_CENTER,
                             &project.initials,
                             FontId::proportional(11.0),
-                            tone,
+                            badge_fg,
                         );
                     }
                     let display_name = if is_single {
@@ -228,16 +230,26 @@ pub(super) fn draw_project_menu(
                 for path in &recents {
                     let (row, response) =
                         ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
+                    let row_r = theme.style.control_radius.min(6);
                     if response.hovered() {
                         ui.painter()
-                            .rect_filled(row, egui::CornerRadius::same(5), p.hover);
+                            .rect_filled(row, egui::CornerRadius::same(row_r), p.hover);
                     }
                     let icon_box = Rect::from_center_size(
                         Pos2::new(row.left() + 20.0, row.center().y),
                         Vec2::splat(24.0),
                     );
-                    ui.painter()
-                        .rect_filled(icon_box, egui::CornerRadius::same(6), p.panel2);
+                    ui.painter().rect_filled(
+                        icon_box,
+                        egui::CornerRadius::same(theme.style.control_radius),
+                        p.surface_card,
+                    );
+                    ui.painter().rect_stroke(
+                        icon_box,
+                        egui::CornerRadius::same(theme.style.control_radius),
+                        Stroke::new(1.0, p.border_soft),
+                        StrokeKind::Inside,
+                    );
                     paint_icon(ui.painter(), icon_box.shrink(5.0), Icon::Folder, p.text3);
                     let name = path
                         .file_name()
@@ -423,12 +435,13 @@ pub(super) fn draw_worktree_menu(
                         .allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
                     let is_active = model.projects[index].active_worktree_index()
                         == Some(row_index(model, index, &worktree.name));
+                    let row_r = theme.style.control_radius.min(6);
                     if is_active {
                         ui.painter()
-                            .rect_filled(row, egui::CornerRadius::same(4), p.active);
+                            .rect_filled(row, egui::CornerRadius::same(row_r), p.active);
                     } else if response.hovered() {
                         ui.painter()
-                            .rect_filled(row, egui::CornerRadius::same(4), p.hover);
+                            .rect_filled(row, egui::CornerRadius::same(row_r), p.hover);
                     }
                     // Branch chip.
                     let branch = worktree.branch();
@@ -495,6 +508,11 @@ pub(super) fn draw_worktree_menu(
                 }
             });
     });
+    ui.painter().hline(
+        (rect.left() + 10.0)..=(rect.right() - 10.0),
+        rect.bottom() - 39.5,
+        Stroke::new(1.0, p.border_soft),
+    );
     let new_rect = Rect::from_min_size(
         Pos2::new(rect.left() + 10.0, rect.bottom() - 34.0),
         Vec2::new(rect.width() - 20.0, 28.0),
@@ -548,6 +566,116 @@ pub(super) fn draw_worktree_menu(
     if let Some(name) = switch_to {
         model.queue(Command::SwitchWorktree(name));
         rt.clear_terminal_cache();
+        close = true;
+    }
+    if should_dismiss(ui, rect, menu.opened_frame, rt.frame_count) {
+        close = true;
+    }
+    if !close {
+        rt.menu = Some(menu);
+    }
+}
+
+pub(super) fn draw_project_rail_context_menu(
+    ui: &mut Ui,
+    model: &mut AppModel,
+    rt: &mut UiRuntime,
+    theme: &Theme,
+    screen: Rect,
+    menu: MenuState,
+    project: usize,
+) {
+    let zh = model.settings.language.is_zh();
+    let Some(proj) = model.projects.get(project) else {
+        return;
+    };
+    let is_single = proj.is_single_file;
+    let is_active = model.active_project == Some(project);
+    let root = proj.root.clone();
+    let name = proj.name.clone();
+    let labels = [
+        if zh { "切换到此项目" } else { "Switch to Project" },
+        if zh { "新建终端" } else { "New Terminal" },
+        if zh { "在 Finder 中显示" } else { "Reveal in Finder" },
+        if zh { "关闭项目" } else { "Close Project" },
+    ];
+    let w = menu_width(ui, labels, 180.0);
+    let pad = 6.0;
+    let h = pad * 2.0 + 4.0 * MENU_ROW_H + 8.0;
+    let rect = popover_rect(rt, screen, menu.anchor, w, h);
+    menu_frame(ui, rect, theme);
+
+    let mut close = false;
+    let mut y = rect.top() + pad;
+    let row_rect = |y: f32| {
+        Rect::from_min_size(
+            Pos2::new(rect.left() + pad, y),
+            Vec2::new(rect.width() - pad * 2.0, MENU_ROW_H),
+        )
+    };
+    if menu_row(
+        ui,
+        theme,
+        row_rect(y),
+        ui.scope_id().with(("rail-ctx-switch", project)),
+        labels[0],
+        false,
+        !is_active,
+    ) {
+        model.switch_project(project);
+        rt.clear_terminal_cache();
+        close = true;
+    }
+    y += MENU_ROW_H;
+    if menu_row(
+        ui,
+        theme,
+        row_rect(y),
+        ui.scope_id().with(("rail-ctx-term", project)),
+        labels[1],
+        false,
+        true,
+    ) {
+        model.switch_project(project);
+        rt.clear_terminal_cache();
+        model.queue(Command::NewTerminal);
+        close = true;
+    }
+    y += MENU_ROW_H;
+    if menu_row(
+        ui,
+        theme,
+        row_rect(y),
+        ui.scope_id().with(("rail-ctx-finder", project)),
+        labels[2],
+        false,
+        !is_single,
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(&root).spawn();
+        }
+        let _ = &root;
+        close = true;
+    }
+    y += MENU_ROW_H + 4.0;
+    ui.painter().hline(
+        (rect.left() + 8.0)..=(rect.right() - 8.0),
+        y - 2.0,
+        Stroke::new(1.0, theme.palette.border_soft),
+    );
+    y += 4.0;
+    if menu_row(
+        ui,
+        theme,
+        row_rect(y),
+        ui.scope_id().with(("rail-ctx-close", project)),
+        labels[3],
+        true,
+        true,
+    ) {
+        model.queue(Command::CloseProject(project));
+        let _ = &name;
         close = true;
     }
     if should_dismiss(ui, rect, menu.opened_frame, rt.frame_count) {

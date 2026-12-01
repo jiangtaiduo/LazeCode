@@ -849,11 +849,13 @@ pub(super) fn draw_log_sort_options_menu(
             .rect_filled(item1, egui::CornerRadius::same(4), p.hover);
     }
     if !topo {
-        ui.painter().text(
-            Pos2::new(item1.left() + 10.0, item1.center().y),
-            Align2::LEFT_CENTER,
-            "✓",
-            FontId::proportional(11.0),
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(item1.left() + 14.0, item1.center().y),
+                Vec2::splat(11.0),
+            ),
+            Icon::Check,
             p.accent,
         );
     }
@@ -885,11 +887,13 @@ pub(super) fn draw_log_sort_options_menu(
             .rect_filled(item2, egui::CornerRadius::same(4), p.hover);
     }
     if topo {
-        ui.painter().text(
-            Pos2::new(item2.left() + 10.0, item2.center().y),
-            Align2::LEFT_CENTER,
-            "✓",
-            FontId::proportional(11.0),
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(item2.left() + 14.0, item2.center().y),
+                Vec2::splat(11.0),
+            ),
+            Icon::Check,
             p.accent,
         );
     }
@@ -942,11 +946,13 @@ pub(super) fn draw_log_sort_options_menu(
             .rect_filled(item3, egui::CornerRadius::same(4), p.hover);
     }
     if first_parent {
-        ui.painter().text(
-            Pos2::new(item3.left() + 10.0, item3.center().y),
-            Align2::LEFT_CENTER,
-            "✓",
-            FontId::proportional(11.0),
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(item3.left() + 14.0, item3.center().y),
+                Vec2::splat(11.0),
+            ),
+            Icon::Check,
             p.accent,
         );
     }
@@ -978,11 +984,13 @@ pub(super) fn draw_log_sort_options_menu(
             .rect_filled(item4, egui::CornerRadius::same(4), p.hover);
     }
     if no_merges {
-        ui.painter().text(
-            Pos2::new(item4.left() + 10.0, item4.center().y),
-            Align2::LEFT_CENTER,
-            "✓",
-            FontId::proportional(11.0),
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(item4.left() + 14.0, item4.center().y),
+                Vec2::splat(11.0),
+            ),
+            Icon::Check,
             p.accent,
         );
     }
@@ -1035,12 +1043,13 @@ pub(super) fn draw_log_path_filter_menu(
         Pos2::new(rect.left() + 10.0, rect.top() + 10.0),
         Vec2::new(rect.width() - 20.0, 26.0),
     );
+    let input_r = theme.style.control_radius.min(6);
     ui.painter()
-        .rect_filled(input_rect, egui::CornerRadius::same(4), p.panel2);
+        .rect_filled(input_rect, egui::CornerRadius::same(input_r), p.surface_sunken);
     ui.painter().rect_stroke(
         input_rect,
-        egui::CornerRadius::same(4),
-        Stroke::new(1.0, p.border_soft),
+        egui::CornerRadius::same(input_r),
+        Stroke::new(1.0, p.border),
         StrokeKind::Inside,
     );
 

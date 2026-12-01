@@ -130,6 +130,8 @@ pub enum PaletteAction {
     OpenSettings,
     CheckUpdates,
     ToggleTheme,
+    ToggleZenMode,
+    SetScheme(lazecode_core::UiScheme),
     OpenProject,
     NewTerminal,
     SaveFile,

@@ -54,23 +54,24 @@ pub fn draw(
             Vec2::new(width, TOAST_H),
         );
 
+        let r = theme.style.modal_radius.min(10);
         crate::overlays::dialog_shadow(
             ui.painter(),
             rect,
             theme,
-            10.0,
+            r as f32,
             5.0,
             18.0,
             (52.0 * alpha) as u8,
         );
         ui.painter().rect_filled(
             rect,
-            egui::CornerRadius::same(10),
+            egui::CornerRadius::same(r),
             p.dialog.gamma_multiply(alpha),
         );
         ui.painter().rect_stroke(
             rect,
-            egui::CornerRadius::same(10),
+            egui::CornerRadius::same(r),
             Stroke::new(1.0, color.gamma_multiply(0.5 * alpha)),
             StrokeKind::Inside,
         );

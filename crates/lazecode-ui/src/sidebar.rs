@@ -39,7 +39,9 @@ fn active_mut(model: &mut AppModel) -> &mut lazecode_core::ProjectState {
 
 pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme, rect: Rect) {
     let p = theme.palette;
-    ui.painter().rect_filled(rect, 0.0, p.sidebar);
+    if theme.style.island_radius == 0 {
+        ui.painter().rect_filled(rect, 0.0, theme.chrome_sidebar());
+    }
     let Some(_) = model.active_project() else {
         let text = crate::tr!(model, "No project open", "未打开项目");
         ui.painter().text(
@@ -102,22 +104,4 @@ fn side_head(
         Stroke::new(1.0, p.border_soft),
     );
     clicked
-}
-
-pub(crate) fn file_tone(path: &str, theme: &Theme) -> Color32 {
-    let p = theme.palette;
-    match path.rsplit('.').next().unwrap_or_default() {
-        "rs" => p.orange,
-        "ts" | "tsx" => p.blue,
-        "js" | "jsx" | "mjs" => p.amber,
-        "json" | "jsonc" => p.amber,
-        "css" | "scss" | "less" => p.violet,
-        "html" | "htm" => p.orange,
-        "py" => p.blue,
-        "go" => p.green,
-        "sh" | "zsh" | "bash" => p.green,
-        "md" | "markdown" => p.text2,
-        "toml" | "yaml" | "yml" => p.pink,
-        _ => p.text3,
-    }
 }

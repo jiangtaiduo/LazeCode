@@ -1,6 +1,6 @@
 //! Push / pull / remotes / reset / tag dialog bodies.
 
-use egui::{Align2, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2};
+use egui::{Align2, FontId, Key, Pos2, Rect, Sense, Stroke, TextEdit, Ui, Vec2};
 use lazecode_core::{AppModel, Command};
 
 use crate::runtime::DialogState;
@@ -403,8 +403,7 @@ pub(super) fn draw_remotes(
         Pos2::new(rect.left() + 12.0, rect.bottom() - 92.0),
         Vec2::new(120.0, 26.0),
     );
-    ui.painter()
-        .rect_filled(name_rect, egui::CornerRadius::same(4), p.panel2);
+    crate::widgets::input_frame(ui.painter(), name_rect, false, theme);
     let _ = ui.put(
         name_rect.shrink2(Vec2::new(6.0, 3.0)),
         TextEdit::singleline(new_name)
@@ -418,8 +417,7 @@ pub(super) fn draw_remotes(
         Pos2::new(name_rect.right() + 8.0, name_rect.top()),
         Vec2::new(url_width, 26.0),
     );
-    ui.painter()
-        .rect_filled(url_rect, egui::CornerRadius::same(4), p.panel2);
+    crate::widgets::input_frame(ui.painter(), url_rect, false, theme);
     let _ = ui.put(
         url_rect.shrink2(Vec2::new(6.0, 3.0)),
         TextEdit::singleline(new_url)
@@ -568,14 +566,7 @@ pub(super) fn draw_new_tag(
         Pos2::new(rect.left() + 22.0, rect.top() + 118.0),
         Vec2::new(rect.width() - 44.0, 30.0),
     );
-    ui.painter()
-        .rect_filled(input, egui::CornerRadius::same(5), p.panel2);
-    ui.painter().rect_stroke(
-        input,
-        egui::CornerRadius::same(5),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    crate::widgets::input_frame(ui.painter(), input, false, theme);
     let response = ui.put(
         input.shrink2(Vec2::new(8.0, 4.0)),
         TextEdit::singleline(value)

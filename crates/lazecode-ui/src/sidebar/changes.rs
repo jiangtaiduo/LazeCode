@@ -81,13 +81,13 @@ pub(super) fn change_row(
         Pos2::new(indent + 7.0 + chk_offset, rect.center().y),
         Vec2::splat(14.0),
     );
-    paint_icon(ui.painter(), icon_rect, Icon::File, p.text3);
+    crate::icons::paint_file(ui.painter(), icon_rect, name, theme, is_ignored);
     let text_left = indent + 18.0 + chk_offset;
     let letter = change.letter();
     let name_color = if is_ignored {
         p.text3
     } else if change.untracked {
-        Color32::from_rgb(0xd0, 0x87, 0x70)
+        p.git_untracked
     } else {
         match letter {
             'A' | 'U' => p.green,
@@ -243,23 +243,45 @@ pub(super) fn source_control(
             )),
             Sense::click(),
         );
+        if active {
+            if theme.style.pill_tabs {
+                ui.painter().rect_filled(
+                    tab_rect.shrink2(Vec2::new(2.0, 5.0)),
+                    egui::CornerRadius::same(theme.style.control_radius),
+                    p.accent_soft,
+                );
+            } else {
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(tab_rect.left() + 4.0, head.bottom() - 2.0),
+                        Pos2::new(tab_rect.right() - 4.0, head.bottom()),
+                    ),
+                    egui::CornerRadius::same(1),
+                    p.accent,
+                );
+            }
+        } else if response.hovered() {
+            ui.painter().rect_filled(
+                tab_rect.shrink2(Vec2::new(2.0, 5.0)),
+                egui::CornerRadius::same(theme.style.control_radius),
+                p.hover,
+            );
+        }
         ui.painter().text(
             Pos2::new(tab_rect.center().x, tab_rect.center().y - 1.0),
             Align2::CENTER_CENTER,
             label.as_str(),
             FontId::proportional(13.0),
-            if active { p.text_bright } else { p.text3 },
+            if active {
+                if theme.style.pill_tabs {
+                    p.accent
+                } else {
+                    p.text_bright
+                }
+            } else {
+                p.text3
+            },
         );
-        if active {
-            ui.painter().rect_filled(
-                Rect::from_min_max(
-                    Pos2::new(tab_rect.left() + 2.0, head.bottom() - 2.0),
-                    Pos2::new(tab_rect.right() - 2.0, head.bottom() - 1.0),
-                ),
-                egui::CornerRadius::ZERO,
-                p.accent,
-            );
-        }
         if response.clicked() && !active {
             rt.commit_tab = kind;
             rt.shelf_file_sel.clear();
@@ -1669,6 +1691,18 @@ pub(super) fn draw_commit_dock(
         Pos2::new(rect.left() + 10.0, rect.top() + 8.0),
         Vec2::new(rect.width() - 20.0, 20.0),
     );
+    let summary = if model.settings.language.is_zh() {
+        format!("已勾选 {checked} 项")
+    } else {
+        format!("{checked} selected")
+    };
+    ui.painter().text(
+        Pos2::new(options_row.left() + 2.0, options_row.center().y),
+        Align2::LEFT_CENTER,
+        summary,
+        FontId::proportional(11.0),
+        if checked > 0 { p.text2 } else { p.text3 },
+    );
     let history_empty = model.settings.commit_history.is_empty();
     let history_rect = Rect::from_center_size(
         Pos2::new(options_row.right() - 10.0, options_row.center().y),
@@ -1707,14 +1741,9 @@ pub(super) fn draw_commit_dock(
         Pos2::new(rect.left() + 10.0, options_row.bottom() + 4.0),
         Vec2::new(rect.width() - 20.0, 80.0),
     );
+    let r = theme.style.control_radius;
     ui.painter()
-        .rect_filled(input, egui::CornerRadius::same(6), p.titlebar);
-    ui.painter().rect_stroke(
-        input,
-        egui::CornerRadius::same(6),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+        .rect_filled(input, egui::CornerRadius::same(r), p.surface_sunken);
     let mut value = message.to_string();
     let editor_rect = input.shrink2(Vec2::new(7.0, 5.0));
     let response = ui.put(
@@ -1724,6 +1753,19 @@ pub(super) fn draw_commit_dock(
             .hint_text("Commit Message")
             .font(FontId::proportional(12.0))
             .desired_width(editor_rect.width()),
+    );
+    ui.painter().rect_stroke(
+        input,
+        egui::CornerRadius::same(r),
+        Stroke::new(
+            1.0,
+            if response.has_focus() {
+                p.accent_line
+            } else {
+                p.border
+            },
+        ),
+        StrokeKind::Inside,
     );
     if response.changed() {
         active_mut(model).commit_message = value;

@@ -907,12 +907,14 @@ pub(super) fn draw_commit_view_options_menu(
         close = true;
     }
     if rt.commit_tree_view {
-        ui.painter().text(
-            Pos2::new(item_tree.right() - 34.0, item_tree.center().y),
-            Align2::RIGHT_CENTER,
-            "✓",
-            FontId::proportional(11.0),
-            p.menu_item_text,
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(item_tree.right() - 34.0, item_tree.center().y),
+                Vec2::splat(11.0),
+            ),
+            Icon::Check,
+            p.accent,
         );
     }
     ui.painter().text(
@@ -954,12 +956,14 @@ pub(super) fn draw_commit_view_options_menu(
         close = true;
     }
     if rt.commit_show_ignored {
-        ui.painter().text(
-            Pos2::new(item_ignored.right() - 12.0, item_ignored.center().y),
-            Align2::RIGHT_CENTER,
-            "✓",
-            FontId::proportional(11.0),
-            p.menu_item_text,
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(item_ignored.right() - 12.0, item_ignored.center().y),
+                Vec2::splat(11.0),
+            ),
+            Icon::Check,
+            p.accent,
         );
     }
 

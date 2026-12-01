@@ -142,14 +142,7 @@ pub(super) fn terminal(
         Pos2::new(rect.left() + 160.0, y - 13.0),
         Vec2::new(260.0, 26.0),
     );
-    ui.painter()
-        .rect_filled(field, egui::CornerRadius::same(5), p.panel2);
-    ui.painter().rect_stroke(
-        field,
-        egui::CornerRadius::same(5),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    input_frame(ui.painter(), field, false, theme);
     let mut shell = model.settings.terminal.shell.clone().unwrap_or_default();
     let response = ui.put(
         field.shrink2(Vec2::new(7.0, 3.0)),

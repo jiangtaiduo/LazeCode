@@ -38,17 +38,21 @@ pub(super) fn draw_agent_menu(
                 for option in &options {
                     let (row, response) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
+                    let r = theme.style.control_radius.min(6);
                     if response.hovered() {
                         ui.painter()
-                            .rect_filled(row, egui::CornerRadius::same(5), p.hover);
+                            .rect_filled(row, egui::CornerRadius::same(r), p.hover);
                     }
                     let icon_rect = Rect::from_center_size(
                         Pos2::new(row.left() + 20.0, row.center().y),
                         Vec2::splat(24.0),
                     );
-                    ui.painter()
-                        .rect_filled(icon_rect, egui::CornerRadius::same(6), p.accent_soft);
-                    paint_icon(ui.painter(), icon_rect.shrink(5.0), Icon::Spark, p.accent);
+                    ui.painter().rect_filled(
+                        icon_rect,
+                        egui::CornerRadius::same(theme.style.control_radius),
+                        p.accent_soft,
+                    );
+                    paint_icon(ui.painter(), icon_rect.shrink(5.0), Icon::Consoles, p.accent);
                     text_clipped(
                         ui.painter(),
                         Rect::from_min_max(

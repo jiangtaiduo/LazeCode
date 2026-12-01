@@ -532,16 +532,24 @@ pub fn draw_completion(ui: &egui::Ui, rt: &mut UiRuntime, theme: &Theme, line_h:
         min.y = (caret.y - height - 2.0).max(screen.top() + 8.0);
     }
     let rect = Rect::from_min_size(min, Vec2::new(width, height));
+    let r = theme.style.control_radius.max(6);
+    crate::overlays::dialog_shadow(ui.painter(), rect, theme, r as f32, 6.0, 18.0, 52);
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(6), p.elev);
+    painter.rect_filled(rect, egui::CornerRadius::same(r), p.elev);
     painter.rect_stroke(
         rect,
-        egui::CornerRadius::same(6),
+        egui::CornerRadius::same(r),
         Stroke::new(1.0, p.border_strong),
         StrokeKind::Inside,
     );
+    painter.hline(
+        (rect.left() + r as f32 * 0.5)..=(rect.right() - r as f32 * 0.5),
+        rect.top() + 0.8,
+        Stroke::new(1.0, p.rim_highlight),
+    );
     let painter = painter.with_clip_rect(rect.shrink(2.0));
     let start = state.selected.saturating_sub(visible - 1);
+    let row_r = theme.style.control_radius.min(5);
     for (row, item) in state.items.iter().skip(start).take(visible).enumerate() {
         let index = start + row;
         let y = rect.top() + 4.0 + row as f32 * row_h;
@@ -550,7 +558,7 @@ pub fn draw_completion(ui: &egui::Ui, rt: &mut UiRuntime, theme: &Theme, line_h:
             Vec2::new(rect.width() - 4.0, row_h),
         );
         if index == state.selected {
-            painter.rect_filled(row_rect, egui::CornerRadius::same(4), p.active);
+            painter.rect_filled(row_rect, egui::CornerRadius::same(row_r), p.selected_row);
         }
         painter.text(
             Pos2::new(row_rect.left() + 8.0, row_rect.center().y),
@@ -592,13 +600,20 @@ pub fn draw_symbols(ui: &egui::Ui, model: &AppModel, rt: &mut UiRuntime, theme: 
         Pos2::new(screen.center().x, screen.top() + 80.0 + height / 2.0),
         Vec2::new(width, height),
     );
+    let r = theme.style.modal_radius.min(10);
+    crate::overlays::dialog_shadow(ui.painter(), rect, theme, r as f32, 8.0, 24.0, 60);
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(8), p.elev);
+    painter.rect_filled(rect, egui::CornerRadius::same(r), p.elev);
     painter.rect_stroke(
         rect,
-        egui::CornerRadius::same(8),
+        egui::CornerRadius::same(r),
         Stroke::new(1.0, p.border_strong),
         StrokeKind::Inside,
+    );
+    painter.hline(
+        (rect.left() + r as f32 * 0.5)..=(rect.right() - r as f32 * 0.5),
+        rect.top() + 0.8,
+        Stroke::new(1.0, p.rim_highlight),
     );
     painter.text(
         Pos2::new(rect.left() + 14.0, rect.top() + 18.0),
@@ -613,13 +628,14 @@ pub fn draw_symbols(ui: &egui::Ui, model: &AppModel, rt: &mut UiRuntime, theme: 
     );
     let painter = painter.with_clip_rect(list);
     let start = state.selected.saturating_sub(visible - 1);
+    let row_r = theme.style.control_radius.min(5);
     for (row, symbol) in state.items.iter().skip(start).take(visible).enumerate() {
         let index = start + row;
         let y = list.top() + row as f32 * row_h;
         let row_rect =
             Rect::from_min_size(Pos2::new(list.left(), y), Vec2::new(list.width(), row_h));
         if index == state.selected {
-            painter.rect_filled(row_rect, egui::CornerRadius::same(4), p.active);
+            painter.rect_filled(row_rect, egui::CornerRadius::same(row_r), p.selected_row);
         }
         painter.text(
             Pos2::new(

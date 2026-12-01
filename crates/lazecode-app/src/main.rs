@@ -627,6 +627,7 @@ impl LazeApp {
             .with_titlebar_transparent(true)
             .with_fullsize_content_view(true)
             .with_title_hidden(true)
+            .with_transparent(false)
             .with_option_as_alt(OptionAsAlt::OnlyLeft);
         let window = Arc::new(
             event_loop
@@ -1562,11 +1563,12 @@ impl LazeApp {
         let pixels = output.pixels_per_point;
         let primitives = ctx.tessellate(output.shapes, pixels);
         let mut textures = output.textures_delta;
+        let active_theme = lazecode_ui::theme::Theme::for_settings(&self.model.settings);
+        let shell_bg = active_theme.palette.shell_bg;
         let clear = [
-            (self.model.settings.theme == lazecode_core::ThemeMode::Dark) as u8 as f32 * 0.04
-                + 0.04,
-            0.05,
-            0.07,
+            shell_bg.r() as f32 / 255.0,
+            shell_bg.g() as f32 / 255.0,
+            shell_bg.b() as f32 / 255.0,
             1.0,
         ];
         let title = self

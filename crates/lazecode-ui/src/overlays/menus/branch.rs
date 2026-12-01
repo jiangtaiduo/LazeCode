@@ -329,14 +329,9 @@ pub(super) fn draw_branch_menu(
         Pos2::new(rect.left() + 10.0, rect.top() + 8.0),
         Vec2::new(rect.width() - 20.0, 28.0),
     );
+    let input_r = theme.style.control_radius.min(6);
     ui.painter()
-        .rect_filled(input_rect, egui::CornerRadius::same(5), p.panel2);
-    ui.painter().rect_stroke(
-        input_rect,
-        egui::CornerRadius::same(5),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+        .rect_filled(input_rect, egui::CornerRadius::same(input_r), p.surface_sunken);
 
     paint_icon(
         ui.painter(),
@@ -358,8 +353,11 @@ pub(super) fn draw_branch_menu(
         Sense::click(),
     );
     if gear_resp.hovered() {
-        ui.painter()
-            .rect_filled(gear_rect, egui::CornerRadius::same(3), p.hover);
+        ui.painter().rect_filled(
+            gear_rect,
+            egui::CornerRadius::same(input_r.min(4)),
+            p.hover,
+        );
     }
     paint_icon(
         ui.painter(),
@@ -387,6 +385,19 @@ pub(super) fn draw_branch_menu(
                 "过滤分支与操作"
             ))
             .font(FontId::proportional(12.0)),
+    );
+    ui.painter().rect_stroke(
+        input_rect,
+        egui::CornerRadius::same(input_r),
+        Stroke::new(
+            1.0,
+            if query_resp.has_focus() {
+                p.accent_line
+            } else {
+                p.border
+            },
+        ),
+        StrokeKind::Inside,
     );
     if query_resp.changed() {
         model.projects[index].branch_query = query.clone();
@@ -446,8 +457,11 @@ pub(super) fn draw_branch_menu(
             );
             let resp = ui.interact(row, ui.scope_id().with(("top-act", act.id)), Sense::click());
             if resp.hovered() {
-                ui.painter()
-                    .rect_filled(row, egui::CornerRadius::same(3), p.hover);
+                ui.painter().rect_filled(
+                    row,
+                    egui::CornerRadius::same(theme.style.control_radius.min(6)),
+                    p.hover,
+                );
             }
             paint_icon(
                 ui.painter(),
@@ -515,7 +529,7 @@ pub(super) fn draw_branch_menu(
                 Pos2::new(rect.left() + 6.0, cur_y + 3.0),
                 Pos2::new(rect.right() - 6.0, cur_y + 3.0),
             ],
-            Stroke::new(1.0, p.border),
+            Stroke::new(1.0, p.border_soft),
         );
         cur_y += 8.0;
     }
@@ -602,13 +616,13 @@ pub(super) fn draw_branch_menu(
                             if is_current {
                                 ui.painter().rect_filled(
                                     row_rect,
-                                    egui::CornerRadius::same(3),
-                                    Color32::from_rgb(33, 66, 131),
+                                    egui::CornerRadius::same(4),
+                                    p.accent,
                                 );
                             } else if resp.hovered() || active_submenu {
                                 ui.painter().rect_filled(
                                     row_rect,
-                                    egui::CornerRadius::same(3),
+                                    egui::CornerRadius::same(4),
                                     p.hover,
                                 );
                             }
@@ -621,7 +635,7 @@ pub(super) fn draw_branch_menu(
                                         Vec2::splat(12.0),
                                     ),
                                     Icon::Tag,
-                                    Color32::from_rgb(229, 192, 123),
+                                    p.accent_on_fill,
                                 );
                             } else {
                                 paint_icon(
@@ -645,14 +659,23 @@ pub(super) fn draw_branch_menu(
                                     Vec2::splat(10.0),
                                 ),
                                 Icon::ChevronRight,
-                                p.text3,
+                                if is_current {
+                                    p.accent_on_fill.gamma_multiply(0.85)
+                                } else {
+                                    p.text3
+                                },
                             );
 
                             if let Some(ref tr) = b.tracking {
+                                let tr_color = if is_current {
+                                    p.accent_on_fill.gamma_multiply(0.82)
+                                } else {
+                                    p.text3
+                                };
                                 let tr_font = FontId::proportional(11.0);
                                 let tr_w = ui
                                     .painter()
-                                    .layout_no_wrap(tr.clone(), tr_font.clone(), p.text3)
+                                    .layout_no_wrap(tr.clone(), tr_font.clone(), tr_color)
                                     .size()
                                     .x;
                                 end_x -= tr_w + 6.0;
@@ -661,19 +684,24 @@ pub(super) fn draw_branch_menu(
                                     Align2::LEFT_CENTER,
                                     tr,
                                     tr_font,
-                                    p.text3,
+                                    tr_color,
                                 );
                             }
 
                             if b.ahead > 0 {
                                 let badge_text = format!("↗{}", b.ahead);
+                                let badge_color = if is_current {
+                                    p.accent_on_fill
+                                } else {
+                                    p.green
+                                };
                                 let badge_font = FontId::proportional(11.0);
                                 let badge_w = ui
                                     .painter()
                                     .layout_no_wrap(
                                         badge_text.clone(),
                                         badge_font.clone(),
-                                        Color32::from_rgb(46, 160, 67),
+                                        badge_color,
                                     )
                                     .size()
                                     .x;
@@ -683,7 +711,7 @@ pub(super) fn draw_branch_menu(
                                     Align2::LEFT_CENTER,
                                     badge_text,
                                     badge_font,
-                                    Color32::from_rgb(46, 160, 67),
+                                    badge_color,
                                 );
                             }
 
@@ -696,7 +724,7 @@ pub(super) fn draw_branch_menu(
                                 &b.name,
                                 FontId::proportional(12.5),
                                 if is_current {
-                                    Color32::WHITE
+                                    p.accent_on_fill
                                 } else if b.remote {
                                     p.text2
                                 } else {
@@ -787,7 +815,7 @@ pub(super) fn draw_branch_menu(
                                     Vec2::splat(12.0),
                                 ),
                                 Icon::Tag,
-                                Color32::from_rgb(229, 192, 123),
+                                p.amber,
                             );
 
                             text_clipped(
@@ -991,7 +1019,7 @@ pub(super) fn draw_branch_menu(
                             Pos2::new(sub_rect.left() + 6.0, sy + 4.0),
                             Pos2::new(sub_rect.right() - 6.0, sy + 4.0),
                         ],
-                        Stroke::new(1.0, p.border),
+                        Stroke::new(1.0, p.border_soft),
                     );
                     sy += 9.0;
                 }
@@ -1003,8 +1031,11 @@ pub(super) fn draw_branch_menu(
                     let resp =
                         ui.interact(row, ui.scope_id().with(("bsub", i, *code)), Sense::click());
                     if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(row, egui::CornerRadius::same(3), p.hover);
+                        ui.painter().rect_filled(
+                            row,
+                            egui::CornerRadius::same(theme.style.control_radius.min(6)),
+                            p.hover,
+                        );
                     }
 
                     let display_text = match *code {

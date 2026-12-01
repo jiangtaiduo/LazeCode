@@ -10,8 +10,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     let p = theme.palette;
     let now = ui.input(|input| input.time);
     let screen = ui.max_rect();
-    ui.painter()
-        .rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
     let panel = Rect::from_center_size(
         screen.center(),
         Vec2::new(
@@ -19,11 +18,13 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             screen.height().min(600.0) - 100.0,
         ),
     );
+    let r = theme.style.modal_radius;
+    crate::overlays::dialog_shadow(ui.painter(), panel, theme, r as f32, 10.0, 28.0, 64);
     ui.painter()
-        .rect_filled(panel, egui::CornerRadius::same(10), p.elev);
+        .rect_filled(panel, egui::CornerRadius::same(r), p.elev);
     ui.painter().rect_stroke(
         panel,
-        egui::CornerRadius::same(10),
+        egui::CornerRadius::same(r),
         Stroke::new(1.0, p.border_strong),
         StrokeKind::Inside,
     );
@@ -129,11 +130,16 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         Vec2::new(76.0, 22.0),
     );
     let rep_btn_label = if state.replace_mode {
-        crate::tr!(model, "▲ Hide", "▲ 隐藏替换")
+        crate::tr!(model, "Hide", "隐藏")
     } else {
-        crate::tr!(model, "⇄ Replace", "⇄ 替换")
+        crate::tr!(model, "Replace", "替换")
     };
-    if secondary_button(ui, rep_btn_rect, rep_btn_label, None, theme).clicked() {
+    let rep_btn_icon = if state.replace_mode {
+        Icon::ChevronUp
+    } else {
+        Icon::Swap
+    };
+    if secondary_button(ui, rep_btn_rect, rep_btn_label, Some(rep_btn_icon), theme).clicked() {
         state.replace_mode = !state.replace_mode;
     }
 

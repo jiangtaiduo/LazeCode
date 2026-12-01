@@ -23,4 +23,4 @@ pub use model::{
     SidebarView, Tab, TabKind, TerminalPane, TerminalPlacement, TerminalTab, Toast, ToastKind,
     UiState, WorktreeState, MAX_PANES_PER_TAB, revision_snapshot_dir,
 };
-pub use settings::{Language, Settings, ThemeMode, ThemeSkin, WorkspaceFile};
+pub use settings::{Language, Settings, ThemeMode, ThemeSkin, UiScheme, WorkspaceFile};

@@ -25,7 +25,7 @@ pub(super) fn dialog_chrome(
             crate::tr!(
                 model,
                 "Unstash Changes in {name}…",
-                "Unstash Changes in {name}…"
+                "从 {name} 恢复贮藏更改…"
             )
             .replace("{name}", &name),
             crate::tr!(

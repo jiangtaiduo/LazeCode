@@ -2,12 +2,133 @@ use egui::{
     Color32, CornerRadius, FontDefinitions, FontFamily, FontId, FontTweak, Stroke, TextStyle,
 };
 
-use lazecode_core::ThemeMode;
+use lazecode_core::{ThemeMode, UiScheme};
+
+/// Spatial & stylistic metrics driven by the active [`UiScheme`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SchemeStyle {
+    pub titlebar_h: f32,
+    pub strip_w: f32,
+    pub status_h: f32,
+    pub tabbar_h: f32,
+    pub panel_head_h: f32,
+    pub sidebar_head_h: f32,
+    pub row_h: f32,
+    pub island_gap: f32,
+    pub island_radius: u8,
+    pub control_radius: u8,
+    pub pill_radius: u8,
+    pub modal_radius: u8,
+    pub pill_tabs: bool,
+    pub centered_omni: bool,
+    pub focus_halo: bool,
+    pub translucent_chrome: bool,
+    pub duotone_icons: bool,
+    pub editor_line_height_mult: f32,
+    pub editor_content_pad: f32,
+    pub minimap_w: f32,
+}
+
+impl SchemeStyle {
+    pub fn for_scheme(scheme: UiScheme, translucency: bool) -> Self {
+        match scheme {
+            UiScheme::PrecisionCockpit => Self {
+                titlebar_h: 40.0,
+                strip_w: 50.0,
+                status_h: 26.0,
+                tabbar_h: 30.0,
+                panel_head_h: 34.0,
+                sidebar_head_h: 36.0,
+                row_h: 25.0,
+                island_gap: 0.0,
+                island_radius: 0,
+                control_radius: 6,
+                pill_radius: 7,
+                modal_radius: 10,
+                pill_tabs: false,
+                centered_omni: false,
+                focus_halo: false,
+                translucent_chrome: false,
+                duotone_icons: false,
+                editor_line_height_mult: 1.54,
+                editor_content_pad: 0.0,
+                minimap_w: 48.0,
+            },
+            UiScheme::CupertinoCraft => Self {
+                titlebar_h: 44.0,
+                strip_w: 54.0,
+                status_h: 28.0,
+                tabbar_h: 34.0,
+                panel_head_h: 34.0,
+                sidebar_head_h: 38.0,
+                row_h: 27.0,
+                island_gap: 0.0,
+                island_radius: 0,
+                control_radius: 8,
+                pill_radius: 9,
+                modal_radius: 14,
+                pill_tabs: true,
+                centered_omni: true,
+                focus_halo: false,
+                translucent_chrome: translucency,
+                duotone_icons: true,
+                editor_line_height_mult: 1.58,
+                editor_content_pad: 4.0,
+                minimap_w: 52.0,
+            },
+            UiScheme::FloatingBento => Self {
+                titlebar_h: 42.0,
+                strip_w: 52.0,
+                status_h: 28.0,
+                tabbar_h: 34.0,
+                panel_head_h: 34.0,
+                sidebar_head_h: 38.0,
+                row_h: 26.0,
+                island_gap: 7.0,
+                island_radius: 10,
+                control_radius: 8,
+                pill_radius: 8,
+                modal_radius: 12,
+                pill_tabs: true,
+                centered_omni: false,
+                focus_halo: true,
+                translucent_chrome: false,
+                duotone_icons: true,
+                editor_line_height_mult: 1.56,
+                editor_content_pad: 4.0,
+                minimap_w: 52.0,
+            },
+            UiScheme::InkSanctuary => Self {
+                titlebar_h: 38.0,
+                strip_w: 48.0,
+                status_h: 26.0,
+                tabbar_h: 32.0,
+                panel_head_h: 34.0,
+                sidebar_head_h: 36.0,
+                row_h: 26.0,
+                island_gap: 4.0,
+                island_radius: 8,
+                control_radius: 6,
+                pill_radius: 6,
+                modal_radius: 12,
+                pill_tabs: false,
+                centered_omni: false,
+                focus_halo: false,
+                translucent_chrome: false,
+                duotone_icons: false,
+                editor_line_height_mult: 1.64,
+                editor_content_pad: 10.0,
+                minimap_w: 44.0,
+            },
+        }
+    }
+}
 
 /// Runtime design tokens shared by every view; views never hard-code colours.
-/// `skins.rs` fills this from the seven curated theme pairs.
+/// `skins.rs` fills this from the seven curated theme pairs and active [`UiScheme`].
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
+    pub shell_bg: Color32,
     pub bg: Color32,
     pub rail: Color32,
     pub rail_border: Color32,
@@ -107,16 +228,25 @@ pub struct Palette {
     /// LeftStrip active button fill — stable `.strip-btn.active`:
     /// `rgba(255,255,255,0.10)` dark / `rgba(0,0,0,0.08)` light.
     pub strip_active: Color32,
+    // --- Design Token 2.0 (scheme-aware materiality & focus) ---
+    pub surface_card: Color32,
+    pub surface_sunken: Color32,
+    pub rim_highlight: Color32,
+    pub focus_ring: Color32,
+    pub focus_glow: Color32,
+    pub git_untracked: Color32,
+    pub badge_bg: Color32,
+    pub pill_bg: Color32,
 }
 
 impl Palette {
-    /// Default dark palette (Graphite), used by tests and callers that only
-    /// know the mode.
+    /// Default dark palette (Graphite / PrecisionCockpit), used by tests and
+    /// callers that only know the mode.
     pub fn dark() -> Self {
         crate::skins::palette(lazecode_core::ThemeSkin::Graphite, true)
     }
 
-    /// Default light palette (Graphite).
+    /// Default light palette (Graphite / PrecisionCockpit).
     pub fn light() -> Self {
         crate::skins::palette(lazecode_core::ThemeSkin::Graphite, false)
     }
@@ -125,22 +255,89 @@ impl Palette {
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
+    pub scheme: UiScheme,
+    pub translucency: bool,
     pub palette: Palette,
+    pub style: SchemeStyle,
 }
 
 impl Theme {
-    /// Theme for `mode` using the skin remembered for that mode.
+    /// Theme for `mode` using `skin` with the default (`InkSanctuary`) scheme.
     pub fn new(mode: ThemeMode, skin: lazecode_core::ThemeSkin) -> Self {
+        Self::with_scheme(mode, skin, UiScheme::default(), true)
+    }
+
+    /// Theme built for a full [`UiScheme`] and vibrancy setting.
+    pub fn with_scheme(
+        mode: ThemeMode,
+        skin: lazecode_core::ThemeSkin,
+        scheme: UiScheme,
+        translucency: bool,
+    ) -> Self {
+        let dark = mode == ThemeMode::Dark;
         Self {
-            dark: mode == ThemeMode::Dark,
-            palette: crate::skins::palette(skin, mode == ThemeMode::Dark),
+            dark,
+            scheme,
+            translucency,
+            palette: crate::skins::palette_for(skin, dark, scheme),
+            style: SchemeStyle::for_scheme(scheme, translucency),
         }
+    }
+
+    /// Build theme directly from application settings.
+    pub fn for_settings(settings: &lazecode_core::Settings) -> Self {
+        Self::with_scheme(
+            settings.theme,
+            settings.skin(),
+            settings.ui_scheme,
+            settings.window_translucency,
+        )
     }
 
     /// Default Graphite theme, used by tests and callers that only know the
     /// mode.
     pub fn for_mode(mode: ThemeMode) -> Self {
         Self::new(mode, lazecode_core::ThemeSkin::Graphite)
+    }
+
+    /// Titlebar surface fill (translucent frosted tint when Cupertino vibrancy is on).
+    pub fn chrome_titlebar(&self) -> Color32 {
+        if self.style.translucent_chrome {
+            self.palette.titlebar.gamma_multiply(if self.dark { 0.90 } else { 0.92 })
+        } else if self.scheme == UiScheme::FloatingBento {
+            self.palette.shell_bg
+        } else {
+            self.palette.titlebar
+        }
+    }
+
+    /// Left rail surface fill.
+    pub fn chrome_rail(&self) -> Color32 {
+        if self.style.translucent_chrome {
+            self.palette.rail.gamma_multiply(if self.dark { 0.88 } else { 0.91 })
+        } else {
+            self.palette.rail
+        }
+    }
+
+    /// Sidebar drawer surface fill.
+    pub fn chrome_sidebar(&self) -> Color32 {
+        if self.style.translucent_chrome {
+            self.palette.sidebar.gamma_multiply(if self.dark { 0.92 } else { 0.94 })
+        } else {
+            self.palette.sidebar
+        }
+    }
+
+    /// Statusbar surface fill.
+    pub fn chrome_statusbar(&self) -> Color32 {
+        if self.style.translucent_chrome {
+            self.palette.statusbar.gamma_multiply(if self.dark { 0.90 } else { 0.92 })
+        } else if self.scheme == UiScheme::FloatingBento {
+            self.palette.shell_bg
+        } else {
+            self.palette.statusbar
+        }
     }
 
     pub fn apply(&self, ctx: &egui::Context) {
@@ -155,7 +352,7 @@ impl Theme {
             egui::Theme::Light
         };
         ctx.style_mut_of(egui_theme, |style| {
-            // Stable type scale: 11 tiny / 12 caption / 13 body / 14 title.
+            // Unified type scale: 11 tiny / 12 caption / 13 body / 14 title.
             style.text_styles = [
                 (TextStyle::Heading, FontId::proportional(20.0)),
                 (TextStyle::Body, FontId::proportional(13.0)),
@@ -164,10 +361,15 @@ impl Theme {
                 (TextStyle::Monospace, FontId::monospace(13.0)),
             ]
             .into();
+            style.animation_time = 0.12;
             style.spacing.item_spacing = egui::vec2(6.0, 4.0);
             style.spacing.button_padding = egui::vec2(8.0, 4.0);
             style.spacing.interact_size = egui::vec2(22.0, 22.0);
-            style.spacing.scroll.bar_width = 9.0;
+            style.spacing.scroll.bar_width = if self.scheme == UiScheme::PrecisionCockpit {
+                9.0
+            } else {
+                8.0
+            };
             style.spacing.scroll.handle_min_length = 18.0;
             let p = self.palette;
             let mut visuals = if self.dark {
@@ -184,8 +386,8 @@ impl Theme {
             visuals.selection.bg_fill = p.selection;
             visuals.selection.stroke = Stroke::new(1.0, p.accent);
             visuals.window_stroke = Stroke::new(1.0, p.border);
-            visuals.window_corner_radius = CornerRadius::same(10);
-            visuals.menu_corner_radius = CornerRadius::same(6);
+            visuals.window_corner_radius = CornerRadius::same(self.style.modal_radius);
+            visuals.menu_corner_radius = CornerRadius::same(self.style.control_radius);
             visuals.widgets.noninteractive.bg_fill = p.panel;
             visuals.widgets.noninteractive.weak_bg_fill = p.panel2;
             visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border_soft);

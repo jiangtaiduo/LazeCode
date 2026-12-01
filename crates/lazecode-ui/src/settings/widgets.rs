@@ -194,14 +194,7 @@ pub(super) fn labelled_input(
         Pos2::new(rect.left() + 160.0, y - 13.0),
         Vec2::new((rect.width() - 170.0).max(160.0), 26.0),
     );
-    ui.painter()
-        .rect_filled(input, egui::CornerRadius::same(5), p.panel2);
-    ui.painter().rect_stroke(
-        input,
-        egui::CornerRadius::same(5),
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    crate::widgets::input_frame(ui.painter(), input, false, theme);
     let response = ui.put(
         input.shrink2(Vec2::new(7.0, 3.0)),
         TextEdit::singleline(value)
@@ -210,6 +203,14 @@ pub(super) fn labelled_input(
             .hint_text(hint)
             .font(FontId::monospace(10.5)),
     );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            input,
+            egui::CornerRadius::same(theme.style.control_radius.min(6)),
+            Stroke::new(1.0, p.accent_line),
+            StrokeKind::Inside,
+        );
+    }
     let entered = response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     response.lost_focus() || entered
 }

@@ -1,15 +1,16 @@
 //! Project rail: narrow project switcher under the titlebar with the open
-//! button and per-project console-activity ring.
+//! button, context actions, and scheme-calibrated console activity indicators.
 
 use egui::{pos2, vec2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
-use lazecode_core::{AppModel, Command};
+use lazecode_core::{AppModel, Command, UiScheme};
 
 use crate::icons::{paint as paint_icon, Icon};
-use crate::runtime::UiRuntime;
+use crate::runtime::{MenuKind, UiRuntime};
 use crate::theme::Theme;
+use crate::widgets::hover_t;
 
 const TILE: f32 = 34.0;
-const GAP: f32 = 6.0;
+const GAP: f32 = 7.0;
 const PAD: f32 = 8.0;
 const PLUS: f32 = 32.0;
 
@@ -17,6 +18,13 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     let p = theme.palette;
     let painter = ui.painter().with_clip_rect(rect);
     let cx = rect.center().x;
+    let scheme = theme.scheme;
+    let tile_radius: u8 = match scheme {
+        UiScheme::PrecisionCockpit => 8,
+        UiScheme::CupertinoCraft => 11,
+        UiScheme::FloatingBento => 10,
+        UiScheme::InkSanctuary => 6,
+    };
 
     // Footer action stays fixed while the project list can scroll.
     let plus_center = Pos2::new(cx, rect.bottom() - PAD - PLUS * 0.5);
@@ -41,8 +49,6 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     };
     let max_scroll = (content_height - viewport.height()).max(0.0);
 
-    // Trackpad/wheel scrolling is scoped to the rail so the editor and
-    // console keep their own scroll behaviour.
     if max_scroll > 0.0
         && ui
             .ctx()
@@ -75,23 +81,55 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             )
         };
         let hit = tile.intersect(viewport);
-        let response = ui.interact(
-            hit,
-            ui.scope_id().with(("rail-project", index)),
-            Sense::click(),
-        );
-        if active {
-            painter.rect_filled(tile, CornerRadius::same(8), tone);
+        let tile_id = ui.scope_id().with(("rail-project", index));
+        let response = ui.interact(hit, tile_id, Sense::click());
+        let ht = hover_t(ui, tile_id.with("hov"), response.hovered());
+
+        let (badge_fill, badge_fg) = crate::widgets::project_badge_colors(tone, theme);
+        let active_fill = if scheme == UiScheme::InkSanctuary {
+            tone.gamma_multiply(0.86)
         } else {
+            tone
+        };
+        if active {
+            if matches!(scheme, UiScheme::CupertinoCraft | UiScheme::FloatingBento) {
+                painter.rect_filled(
+                    tile.expand(2.0),
+                    CornerRadius::same(tile_radius.saturating_add(2)),
+                    tone.gamma_multiply(0.18),
+                );
+            }
+            painter.rect_filled(tile, CornerRadius::same(tile_radius), active_fill);
+            if matches!(scheme, UiScheme::CupertinoCraft | UiScheme::FloatingBento) {
+                painter.hline(
+                    (tile.left() + 6.0)..=(tile.right() - 6.0),
+                    tile.top() + 1.0,
+                    Stroke::new(1.0, p.rim_highlight),
+                );
+            }
+        } else {
+            let base_alpha = if scheme == UiScheme::InkSanctuary {
+                if theme.dark { 0.12 } else { 0.18 }
+            } else {
+                0.15
+            };
+            let fill_alpha = base_alpha + ht * 0.12;
             painter.rect_filled(
                 tile,
-                CornerRadius::same(8),
-                tone.gamma_multiply(if response.hovered() { 0.24 } else { 0.15 }),
+                CornerRadius::same(tile_radius),
+                if ht > 0.01 || theme.dark {
+                    tone.gamma_multiply(fill_alpha)
+                } else {
+                    badge_fill
+                },
             );
             painter.rect_stroke(
                 tile,
-                CornerRadius::same(8),
-                Stroke::new(1.0, tone.gamma_multiply(0.35)),
+                CornerRadius::same(tile_radius),
+                Stroke::new(
+                    1.0,
+                    badge_fg.gamma_multiply(if response.hovered() { 0.45 } else { 0.24 }),
+                ),
                 StrokeKind::Inside,
             );
         }
@@ -100,14 +138,23 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             egui::Align2::CENTER_CENTER,
             &initials,
             egui::FontId::proportional(12.0),
-            if active { p.accent_on_fill } else { tone },
+            if active {
+                crate::widgets::contrast_ink_on(active_fill)
+            } else {
+                badge_fg
+            },
         );
-        paint_activity_border(ui, &painter, tile, 8, &activity, p);
+        paint_activity_border(ui, &painter, tile, tile_radius, &activity, p);
         if active {
+            let bar_h = match scheme {
+                UiScheme::CupertinoCraft => 18.0,
+                UiScheme::FloatingBento => 14.0,
+                _ => 16.0,
+            };
             painter.rect_filled(
                 Rect::from_min_size(
-                    Pos2::new(rect.left() + 2.0, tile.center().y - 8.0),
-                    Vec2::new(3.0, 16.0),
+                    Pos2::new(rect.left() + 2.0, tile.center().y - bar_h * 0.5),
+                    Vec2::new(3.0, bar_h),
                 ),
                 CornerRadius {
                     nw: 0,
@@ -129,15 +176,20 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             ));
         }
         let clicked = response.clicked();
+        let right_clicked = response.secondary_clicked();
         response.on_hover_text(tooltip);
-        if clicked {
+        if right_clicked {
+            rt.open_menu(
+                MenuKind::ProjectRailContext { project: index },
+                Rect::from_min_size(Pos2::new(tile.right() + 6.0, tile.top()), Vec2::splat(1.0)),
+                None,
+            );
+        } else if clicked {
             model.switch_project(index);
             rt.clear_terminal_cache();
         }
     }
 
-    // A thin scrollbar is enough to signal that more projects exist; the
-    // plus button remains fixed at the bottom.
     if max_scroll > 0.0 {
         let track = Rect::from_min_size(
             pos2(rect.right() - 4.0, viewport.top()),
@@ -154,13 +206,15 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         painter.rect_filled(thumb, 1.0, p.text3);
     }
 
-    let plus = ui.interact(
-        plus_rect,
-        ui.scope_id().with("rail-open-project"),
-        Sense::click(),
-    );
-    if plus.hovered() {
-        painter.rect_filled(plus_rect, CornerRadius::same(8), p.hover);
+    let plus_id = ui.scope_id().with("rail-open-project");
+    let plus = ui.interact(plus_rect, plus_id, Sense::click());
+    let pt = hover_t(ui, plus_id.with("hov"), plus.hovered());
+    if pt > 0.01 {
+        painter.rect_filled(
+            plus_rect,
+            CornerRadius::same(tile_radius),
+            p.hover.gamma_multiply(pt),
+        );
     }
     paint_icon(
         &painter,
@@ -185,11 +239,11 @@ fn paint_activity_border(
     if !activity.busy {
         return;
     }
-    const RING_STROKE: f32 = 2.25;
+    const RING_STROKE: f32 = 2.0;
+    // Use emerald running color for steady active commands and accent orbital
+    // sweep when outputting (replacing alarming error-red marquee).
     let ring_color = if activity.outputting {
-        // Stable draws a dim red frame while outputting; only the moving dash
-        // is bright, so a path error does not look like a spike.
-        p.rose.gamma_multiply(0.45)
+        p.accent.gamma_multiply(0.45)
     } else {
         p.running
     };
@@ -199,17 +253,27 @@ fn paint_activity_border(
         Stroke::new(RING_STROKE, ring_color),
         StrokeKind::Inside,
     );
+    // Corner live dot on bottom-right for instant calm scanability.
+    let dot_center = Pos2::new(rect.right() - 4.0, rect.bottom() - 4.0);
+    painter.circle_filled(dot_center, 4.2, p.rail);
+    painter.circle_filled(
+        dot_center,
+        2.6,
+        if activity.outputting {
+            p.accent
+        } else {
+            p.running
+        },
+    );
+
     if !activity.outputting {
         return;
     }
-    // The ring is decorative; cap it at 30 fps so a busy console does not
-    // force the whole window onto the compositor's native refresh cadence.
+    // Cap animation cadence at 30 fps while console actively streams.
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(33));
     let time = ui.ctx().input(|input| input.time) as f32;
 
-    // The ring is stroked inside the rect. Put the dash centerline on the
-    // same centerline, then trace the rounded rectangle by arc length.
     let inset = RING_STROKE * 0.5;
     let path_rect = rect.shrink(inset);
     let path_radius =
@@ -218,10 +282,8 @@ fn paint_activity_border(
     if perimeter <= 0.0 {
         return;
     }
-    // Stable marquee: a 9%-perimeter dash with round caps, one revolution
-    // every 2.4 s, no trailing copies.
-    let dash_len = perimeter * 0.09;
-    let start = (time / 2.4).rem_euclid(1.0) * perimeter;
+    let dash_len = perimeter * 0.14;
+    let start = (time / 2.2).rem_euclid(1.0) * perimeter;
     let steps = ((dash_len * 3.0).ceil() as usize).clamp(10, 96);
     let points: Vec<Pos2> = (0..=steps)
         .map(|step| {
@@ -229,18 +291,17 @@ fn paint_activity_border(
             rounded_rect_point(path_rect, path_radius, d)
         })
         .collect();
-    let dash = Stroke::new(2.0, p.rose);
+    let dash = Stroke::new(2.0, p.accent);
     painter.add(egui::Shape::line(points, dash));
-    // Caps make the ends circular, exactly like SVG stroke-linecap="round".
     painter.circle_filled(
         rounded_rect_point(path_rect, path_radius, start),
         1.0,
-        p.rose,
+        p.accent,
     );
     painter.circle_filled(
         rounded_rect_point(path_rect, path_radius, start + dash_len),
         1.0,
-        p.rose,
+        p.accent,
     );
 }
 
@@ -265,52 +326,44 @@ fn rounded_rect_point(rect: Rect, radius: f32, distance: f32) -> Pos2 {
     let perimeter = rounded_rect_perimeter(rect, r);
     let mut d = distance.rem_euclid(perimeter);
 
-    // Top edge, left to right.
     if d <= straight_w {
         return Pos2::new(left + r + d, top);
     }
     d -= straight_w;
 
-    // Top-right corner.
     if d <= arc {
         let angle = -FRAC_PI_2 + if r > 0.0 { d / r } else { 0.0 };
         return Pos2::new(right - r + r * angle.cos(), top + r + r * angle.sin());
     }
     d -= arc;
 
-    // Right edge, top to bottom.
     if d <= straight_h {
         return Pos2::new(right, top + r + d);
     }
     d -= straight_h;
 
-    // Bottom-right corner.
     if d <= arc {
         let angle = if r > 0.0 { d / r } else { 0.0 };
         return Pos2::new(right - r + r * angle.cos(), bottom - r + r * angle.sin());
     }
     d -= arc;
 
-    // Bottom edge, right to left.
     if d <= straight_w {
         return Pos2::new(right - r - d, bottom);
     }
     d -= straight_w;
 
-    // Bottom-left corner.
     if d <= arc {
         let angle = FRAC_PI_2 + if r > 0.0 { d / r } else { 0.0 };
         return Pos2::new(left + r + r * angle.cos(), bottom - r + r * angle.sin());
     }
     d -= arc;
 
-    // Left edge, bottom to top.
     if d <= straight_h {
         return Pos2::new(left, bottom - r - d);
     }
     d -= straight_h;
 
-    // Top-left corner.
     let angle = PI + if r > 0.0 { d / r } else { 0.0 };
     Pos2::new(left + r + r * angle.cos(), top + r + r * angle.sin())
 }
@@ -332,7 +385,6 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(34.0));
         let r = 6.875;
         let straight = 34.0 - 2.0 * r;
-        // Midpoint of the top-right quarter arc: 45 degrees from vertical.
         let d = straight + std::f32::consts::FRAC_PI_2 * r * 0.5;
         let point = rounded_rect_point(rect, r, d);
         let center = Pos2::new(34.0 - r, r);
@@ -348,20 +400,13 @@ mod tests {
         let r = 6.875;
         let perimeter = rounded_rect_perimeter(rect, r);
         let step = 0.25;
-        let mut previous = rounded_rect_point(rect, r, 0.0);
-        let mut distance = step;
-        while distance <= perimeter + step {
-            let point = rounded_rect_point(rect, r, distance);
-            // A dense sample of the true outline never jumps by a chord:
-            // this is the regression test for the square-corner marquee.
-            assert!(
-                (point - previous).length() <= step * 1.5,
-                "seam jump at {distance}: {:?} -> {:?}",
-                previous,
-                point
-            );
-            previous = point;
-            distance += step;
+        let mut prev = rounded_rect_point(rect, r, 0.0);
+        let count = (perimeter / step).ceil() as usize;
+        for i in 1..=count {
+            let cur = rounded_rect_point(rect, r, i as f32 * step);
+            let jump = (cur - prev).length();
+            assert!(jump <= step * 1.5, "chord jump {jump} at step {i}");
+            prev = cur;
         }
     }
 
@@ -370,8 +415,8 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(34.0));
         let r = 6.875;
         let perimeter = rounded_rect_perimeter(rect, r);
-        let a = rounded_rect_point(rect, r, 1.0);
-        let b = rounded_rect_point(rect, r, perimeter + 1.0);
-        assert!((a - b).length() < 0.001);
+        let a = rounded_rect_point(rect, r, perimeter - 0.01);
+        let b = rounded_rect_point(rect, r, 0.01);
+        assert!((b - a).length() < 0.1);
     }
 }

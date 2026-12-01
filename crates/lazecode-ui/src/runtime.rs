@@ -198,7 +198,12 @@ pub struct UiRuntime {
     pub update_open: bool,
     /// Update endpoint results, in-flight job and staging status.
     pub update: UpdateState,
-    pub(crate) applied_theme: Option<(lazecode_core::ThemeMode, lazecode_core::ThemeSkin)>,
+    pub(crate) applied_theme: Option<(
+        lazecode_core::ThemeMode,
+        lazecode_core::ThemeSkin,
+        lazecode_core::UiScheme,
+        bool,
+    )>,
     pub(crate) last_frame: Instant,
     pub(crate) md_cache: egui_commonmark::CommonMarkCache,
     /// Per-tab rendered-Markdown scroll offset, in points.

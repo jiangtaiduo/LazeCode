@@ -19,7 +19,6 @@ use welcome::*;
 pub(crate) use input::word_at;
 pub(crate) use pages::{format_json_tab, open_compare_page};
 
-const TABBAR_H: f32 = 30.0;
 const CRUMBS_H: f32 = 26.0;
 const GUTTER: f32 = 52.0;
 const SCROLLBAR_W: f32 = 9.0;
@@ -29,7 +28,9 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         return;
     }
     let p = theme.palette;
-    ui.painter().rect_filled(rect, 0.0, p.editor);
+    if theme.style.island_radius == 0 {
+        ui.painter().rect_filled(rect, 0.0, p.editor);
+    }
     let Some(index) = model.active_project else {
         draw_welcome(ui, model, rt, theme, rect, None);
         return;
@@ -47,7 +48,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         return;
     }
 
-    let tabbar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), TABBAR_H));
+    let tabbar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), theme.style.tabbar_h));
     draw_tabbar(ui, model, rt, theme, tabbar, index);
 
     // Closing the last tab can end the checkout mid-frame:
@@ -109,7 +110,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                 } else {
                     let crumbs =
                         Rect::from_min_size(content.min, Vec2::new(content.width(), CRUMBS_H));
-                    draw_crumbs(ui, model, theme, crumbs, index, active);
+                    draw_crumbs(ui, model, rt, theme, crumbs, index, active);
                     let body =
                         Rect::from_min_max(Pos2::new(content.left(), crumbs.bottom()), content.max);
                     draw_file(ui, model, rt, theme, body, index, active);
@@ -117,7 +118,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             }
             ActiveKind::Image(img) => {
                 let crumbs = Rect::from_min_size(content.min, Vec2::new(content.width(), CRUMBS_H));
-                draw_crumbs(ui, model, theme, crumbs, index, active);
+                draw_crumbs(ui, model, rt, theme, crumbs, index, active);
                 let body =
                     Rect::from_min_max(Pos2::new(content.left(), crumbs.bottom()), content.max);
                 draw_image_tab(ui, model, rt, p, theme, body, &img, active);

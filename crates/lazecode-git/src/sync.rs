@@ -153,7 +153,6 @@ fn validated_remote_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-
 // ---------------- remote management ----------------
 
 #[derive(Clone, Debug)]
@@ -250,9 +249,7 @@ pub fn delete_remote_branch(root: &Path, full_name: &str) -> Result<String> {
         .split_once('/')
         .ok_or_else(|| anyhow!("remote branch must be '<remote>/<branch>'"))?;
     validated_remote_name(remote)?;
-    if branch.is_empty()
-        || validated_remote_name(branch).is_err()
-    {
+    if branch.is_empty() || validated_remote_name(branch).is_err() {
         anyhow::bail!("unsuitable remote branch name '{full_name}'");
     }
     run_git(root, &["push", remote, "--delete", branch])?;

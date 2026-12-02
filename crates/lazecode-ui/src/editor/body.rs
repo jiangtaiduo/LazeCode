@@ -201,11 +201,14 @@ pub(super) fn draw_file_inner(
     }
 
     let focused = rt.editor_focus == Some(tab_id);
-    if focused {
-        // Keep the caret blink alive without repainting the whole app when
-        // nothing else is happening.
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(500));
+    let mut focus_editor = false;
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let now_t = ui.input(|input| input.time);
+    let (blink_visible, blink_delay) =
+        crate::widgets::cursor_blink_state(now_t - rt.editor_cursor_moved_at.unwrap_or(0.0));
+    if focused && window_focused {
+        // Schedule the exact next blink edge so the cursor never drifts.
+        ui.ctx().request_repaint_after(blink_delay);
     }
     // A modal surface owns the keyboard even without a text field; otherwise
     // typing would edit the focused buffer behind it.
@@ -257,7 +260,9 @@ pub(super) fn draw_file_inner(
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
         if response.clicked() || response.dragged() {
+            focus_editor = true;
             rt.set_editor_focus(tab_id);
+            rt.editor_cursor_moved_at = Some(now_t);
         }
         let pointer = response.interact_pointer_pos();
         let command_click = response.clicked() && ui.input(|input| input.modifiers.command);
@@ -266,6 +271,7 @@ pub(super) fn draw_file_inner(
                 let cursor = cursor_from_pos(pos, content, doc, char_w, line_h, tab_width);
                 let extend = response.dragged() || ui.input(|input| input.modifiers.shift);
                 doc.set_cursor(cursor, extend);
+                rt.editor_cursor_moved_at = Some(now_t);
                 if command_click {
                     rt.lsp.goto_request = Some((tab_id, cursor));
                 }
@@ -278,9 +284,11 @@ pub(super) fn draw_file_inner(
             if let Some(pos) = pointer {
                 let cursor = cursor_from_pos(pos, content, doc, char_w, line_h, tab_width);
                 select_word(doc, cursor);
+                rt.editor_cursor_moved_at = Some(now_t);
             }
         }
         if response.secondary_clicked() {
+            focus_editor = true;
             let path_str = doc.path.to_string_lossy().to_string();
             let anchor = ui
                 .input(|i| i.pointer.hover_pos())
@@ -315,7 +323,11 @@ pub(super) fn draw_file_inner(
         // `text_edit_focused` (not `egui_wants_keyboard_input`): egui's Tab
         // navigation moving focus onto some button must not mute the editor.
         if focused && !overlays_open && !ui.ctx().text_edit_focused() {
+            let prev_cursor = doc.cursor;
             handle_editor_input(ui, doc, &mut pending, tab_id, rt);
+            if doc.cursor != prev_cursor || !pending.is_empty() || !rt.ime_preedit.is_empty() {
+                rt.editor_cursor_moved_at = Some(now_t);
+            }
         }
 
         let scroll_rect =
@@ -506,9 +518,13 @@ pub(super) fn draw_file_inner(
                 });
             });
             if y + line_h > content.top() && y < content.bottom() && x >= content.left() - 1.0 {
-                let time = ui.input(|input| input.time);
-                let blink = ((time * 1.4) as i64 % 2) == 0;
-                if blink || !rt.ime_preedit.is_empty() {
+                if !window_focused {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(Pos2::new(x, y + 1.0), Vec2::new(1.8, line_h - 2.0)),
+                        0.0,
+                        p.accent.gamma_multiply(0.45),
+                    );
+                } else if blink_visible || !rt.ime_preedit.is_empty() {
                     ui.painter().rect_filled(
                         Rect::from_min_size(Pos2::new(x, y + 1.0), Vec2::new(1.8, line_h - 2.0)),
                         0.0,
@@ -554,6 +570,9 @@ pub(super) fn draw_file_inner(
         let _ = MONO;
     }
 
+    if focus_editor {
+        rt.focus_list_region(model, crate::runtime::ActiveListRegion::Editor);
+    }
     for command in pending {
         model.queue(command);
     }

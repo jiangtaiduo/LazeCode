@@ -971,7 +971,10 @@ fn rebase_conflict_keeps_untracked_file_and_head_attached() {
         std::fs::read_to_string(root.join("extra.txt")).unwrap(),
         "user data\n"
     );
-    assert_eq!(git(root, true, &["symbolic-ref", "HEAD"]), "refs/heads/feature");
+    assert_eq!(
+        git(root, true, &["symbolic-ref", "HEAD"]),
+        "refs/heads/feature"
+    );
     assert_eq!(sequencer_state(root).unwrap(), SequencerState::None);
 }
 
@@ -997,8 +1000,14 @@ fn rebase_conflict_checkout_failure_leaves_head_and_worktree_intact() {
     git(root, true, &["config", "filter.bad.required", "true"]);
 
     let error = rebase(root, "main").unwrap_err().to_string();
-    assert!(!error.is_empty(), "a failing smudge must abort the checkout");
-    assert_eq!(git(root, true, &["symbolic-ref", "HEAD"]), "refs/heads/feature");
+    assert!(
+        !error.is_empty(),
+        "a failing smudge must abort the checkout"
+    );
+    assert_eq!(
+        git(root, true, &["symbolic-ref", "HEAD"]),
+        "refs/heads/feature"
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("shared.txt")).unwrap(),
         "feature\n"
@@ -1035,6 +1044,9 @@ fn rebase_abort_restores_files_deleted_by_the_replayed_commit() {
         std::fs::read_to_string(root.join("shared.txt")).unwrap(),
         "feature\n"
     );
-    assert_eq!(git(root, true, &["symbolic-ref", "HEAD"]), "refs/heads/feature");
+    assert_eq!(
+        git(root, true, &["symbolic-ref", "HEAD"]),
+        "refs/heads/feature"
+    );
     assert_eq!(sequencer_state(root).unwrap(), SequencerState::None);
 }

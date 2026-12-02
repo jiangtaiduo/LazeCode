@@ -503,10 +503,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             late.store(true, Ordering::Release);
         });
-        let event = notify::Event::new(notify::EventKind::Modify(ModifyKind::Data(
-            DataChange::Any,
-        )))
-        .add_path(PathBuf::from("/repo/src/lib.rs"));
+        let event =
+            notify::Event::new(notify::EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                .add_path(PathBuf::from("/repo/src/lib.rs"));
         raw_tx.send(Ok(event)).expect("raw event");
         let worker_rx = rx.clone();
         let worker = std::thread::spawn(move || {
@@ -525,8 +524,14 @@ mod tests {
         drop(raw_tx);
         worker.join().expect("batch thread");
         assert!(batch.changed.contains(&PathBuf::from("/repo/src/lib.rs")));
-        assert!(batch.structure_changed, "dropped events require a tree rescan");
-        assert!(batch.ignored_touched, "dropped events require ignore refresh");
+        assert!(
+            batch.structure_changed,
+            "dropped events require a tree rescan"
+        );
+        assert!(
+            batch.ignored_touched,
+            "dropped events require ignore refresh"
+        );
     }
 
     #[test]

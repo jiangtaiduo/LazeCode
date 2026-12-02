@@ -202,10 +202,8 @@ fn git_project(
 }
 
 fn sidebar_rect(app: &AppModel) -> Rect {
-    let layout = lazecode_ui::app_ui::compute_layout(
-        Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)),
-        app,
-    );
+    let layout =
+        lazecode_ui::app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), app);
     layout.sidebar.expect("visible sidebar")
 }
 
@@ -315,7 +313,12 @@ fn changelist_header_selects_all_group_paths_and_sets_anchor() {
     frame(&ctx, &mut app, &mut rt, Vec::new(), 0.8);
     frame(&ctx, &mut app, &mut rt, click(header, Modifiers::NONE), 0.9);
     let project = &app.projects[0];
-    assert_eq!(project.change_selection.len(), 2, "{:?}", project.change_selection);
+    assert_eq!(
+        project.change_selection.len(),
+        2,
+        "{:?}",
+        project.change_selection
+    );
     assert!(project.change_selection.contains("a.rs"));
     assert!(project.change_selection.contains("b.rs"));
     assert!(
@@ -419,9 +422,7 @@ fn plain_commit_clears_stale_push_intent() {
         Vec::new(),
     );
     app.projects[0].commit_message = "fix".to_string();
-    app.projects[0]
-        .checked_paths
-        .insert("a.rs".to_string());
+    app.projects[0].checked_paths.insert("a.rs".to_string());
     app.projects[0].open_push_after_commit = true;
     let mut rt = UiRuntime::default();
     rt.commit_tab = CommitTab::Commit;
@@ -486,14 +487,9 @@ fn filtered_tree_finds_matches_under_a_collapsed_root() {
 
 #[test]
 fn collapse_all_also_collapses_the_project_root() {
-    let (settings, mut app) = tree_project(
-        "collapse-root",
-        &[("src/top.rs", "fn top() {}\n")],
-    );
+    let (settings, mut app) = tree_project("collapse-root", &[("src/top.rs", "fn top() {}\n")]);
     app.projects[0].root_expanded = true;
-    app.projects[0]
-        .expanded
-        .insert(PathBuf::from("src"));
+    app.projects[0].expanded.insert(PathBuf::from("src"));
     let mut rt = UiRuntime::default();
     let ctx = egui::Context::default();
     lazecode_ui::install_fonts(&ctx, &settings);
@@ -577,8 +573,20 @@ fn tree_submenu_clears_when_pointer_leaves_the_menu() {
 
     // First item is the "New" submenu row at y 106..130. Its flyout lands to
     // the right of the parent menu, with "File…" at roughly (350, 123).
-    frame(&ctx, &mut app, &mut rt, pointer(Pos2::new(150.0, 118.0)), 0.9);
-    frame(&ctx, &mut app, &mut rt, pointer(Pos2::new(900.0, 700.0)), 1.0);
+    frame(
+        &ctx,
+        &mut app,
+        &mut rt,
+        pointer(Pos2::new(150.0, 118.0)),
+        0.9,
+    );
+    frame(
+        &ctx,
+        &mut app,
+        &mut rt,
+        pointer(Pos2::new(900.0, 700.0)),
+        1.0,
+    );
     frame(
         &ctx,
         &mut app,
@@ -637,7 +645,13 @@ fn checkout_and_rebase_queues_one_atomic_command() {
     // Recent section: header at y 246..266, main at 266..292, feature at
     // 292..318. Clicking feature opens its cascade submenu at x=434, y=292.
     frame(&ctx, &mut app, &mut rt, Vec::new(), 0.7);
-    frame(&ctx, &mut app, &mut rt, pointer(Pos2::new(150.0, 305.0)), 0.75);
+    frame(
+        &ctx,
+        &mut app,
+        &mut rt,
+        pointer(Pos2::new(150.0, 305.0)),
+        0.75,
+    );
     frame(
         &ctx,
         &mut app,
@@ -646,7 +660,13 @@ fn checkout_and_rebase_queues_one_atomic_command() {
         0.8,
     );
     // Row 2 of that submenu is "Checkout and Rebase onto" (y 346..370).
-    frame(&ctx, &mut app, &mut rt, pointer(Pos2::new(500.0, 358.0)), 0.85);
+    frame(
+        &ctx,
+        &mut app,
+        &mut rt,
+        pointer(Pos2::new(500.0, 358.0)),
+        0.85,
+    );
     frame(
         &ctx,
         &mut app,
@@ -655,7 +675,11 @@ fn checkout_and_rebase_queues_one_atomic_command() {
         0.9,
     );
 
-    assert_eq!(app.commands.len(), 1, "two queued commands can race a dirty guard");
+    assert_eq!(
+        app.commands.len(),
+        1,
+        "two queued commands can race a dirty guard"
+    );
     assert!(
         matches!(
             &app.commands[0],
@@ -671,12 +695,8 @@ fn checkout_and_rebase_queues_one_atomic_command() {
 
 #[test]
 fn go_to_line_menu_opens_the_dialog() {
-    let (settings, mut app, root) = git_project(
-        "goto-line-menu",
-        &[("a.rs", "a\n")],
-        Vec::new(),
-        Vec::new(),
-    );
+    let (settings, mut app, root) =
+        git_project("goto-line-menu", &[("a.rs", "a\n")], Vec::new(), Vec::new());
     let _ = app.open_file_in(0, root.join("a.rs"));
     let mut rt = UiRuntime::default();
     rt.menu = Some(MenuState {
@@ -691,7 +711,13 @@ fn go_to_line_menu_opens_the_dialog() {
     // Editor context rows start at y=104 and are 24px tall; item 4 is the
     // Go to Line… row (y 200..224).
     frame(&ctx, &mut app, &mut rt, Vec::new(), 0.8);
-    frame(&ctx, &mut app, &mut rt, pointer(Pos2::new(150.0, 212.0)), 0.85);
+    frame(
+        &ctx,
+        &mut app,
+        &mut rt,
+        pointer(Pos2::new(150.0, 212.0)),
+        0.85,
+    );
     frame(
         &ctx,
         &mut app,
@@ -743,7 +769,13 @@ fn worktree_remove_button_does_not_switch_worktree() {
     // Menu rect is 100,100 → 424,332. Two 34px rows start at y=132; the
     // linked worktree's trash icon is centred 14px from the right edge.
     frame(&ctx, &mut app, &mut rt, Vec::new(), 0.8);
-    frame(&ctx, &mut app, &mut rt, pointer(Pos2::new(410.0, 183.0)), 0.85);
+    frame(
+        &ctx,
+        &mut app,
+        &mut rt,
+        pointer(Pos2::new(410.0, 183.0)),
+        0.85,
+    );
     frame(
         &ctx,
         &mut app,
@@ -768,6 +800,8 @@ fn worktree_remove_button_does_not_switch_worktree() {
 
 #[test]
 fn shelf_rename_is_enabled_when_the_shelf_has_files() {
-    assert!(lazecode_ui::overlays::shelf_rename_enabled(&["a.rs".to_string()]));
+    assert!(lazecode_ui::overlays::shelf_rename_enabled(&[
+        "a.rs".to_string()
+    ]));
     assert!(!lazecode_ui::overlays::shelf_rename_enabled(&[]));
 }

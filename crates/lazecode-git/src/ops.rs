@@ -1,5 +1,5 @@
-use std::path::{Component, Path, PathBuf};
 use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
 
 use gix::bstr::ByteSlice;
 use gix::hash::ObjectId;
@@ -250,8 +250,7 @@ fn directory_only_tracked(workdir: &Path, dir: &str, tracked: &BTreeSet<String>)
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
         Ok(_) => return Ok(false),
         Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                || error.raw_os_error() == Some(20) =>
+            if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(20) =>
         {
             return Ok(true)
         }
@@ -334,12 +333,8 @@ pub(crate) fn restore_index(repo: &gix::Repository, old_index: Option<Vec<u8>>) 
             // Holding the lock marker is enough: readers see no index and
             // concurrent writers cannot publish one while we remove it.
             let result = (|| -> Result<()> {
-                let _lock = gix::lock::Marker::acquire_to_hold_resource(
-                    repo.index_path(),
-                    fail,
-                    None,
-                    0,
-                )?;
+                let _lock =
+                    gix::lock::Marker::acquire_to_hold_resource(repo.index_path(), fail, None, 0)?;
                 match std::fs::remove_file(repo.index_path()) {
                     Ok(()) => Ok(()),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1063,9 +1058,7 @@ impl CheckoutBackup {
                         current.display()
                     );
                 }
-                Ok(metadata)
-                    if !metadata.is_file() && !metadata.file_type().is_symlink() =>
-                {
+                Ok(metadata) if !metadata.is_file() && !metadata.file_type().is_symlink() => {
                     anyhow::bail!("refusing to replace non-regular file {}", current.display());
                 }
                 Ok(_) => {}
@@ -1298,8 +1291,12 @@ pub fn checkout_branch(root: &Path, name: &str) -> Result<()> {
     // Hold the index lock from here through the index write: a concurrent
     // stage must not be folded into this checkout from a stale snapshot.
     let lock = IndexLock::acquire(&repo)?;
-    let backup =
-        CheckoutBackup::capture_with(&repo, &workdir, old_map.keys().chain(target_map.keys()), &switched)?;
+    let backup = CheckoutBackup::capture_with(
+        &repo,
+        &workdir,
+        old_map.keys().chain(target_map.keys()),
+        &switched,
+    )?;
     let old_index_bytes = std::fs::read(repo.index_path()).ok();
     let old_head = repo
         .head_id()

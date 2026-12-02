@@ -102,5 +102,8 @@ fn hunk_context_outside_search_window_is_rejected() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("does not apply"), "{error}");
-    assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), content);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        content
+    );
 }

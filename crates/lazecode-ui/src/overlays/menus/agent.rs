@@ -52,7 +52,12 @@ pub(super) fn draw_agent_menu(
                         egui::CornerRadius::same(theme.style.control_radius),
                         p.accent_soft,
                     );
-                    paint_icon(ui.painter(), icon_rect.shrink(5.0), Icon::Consoles, p.accent);
+                    paint_icon(
+                        ui.painter(),
+                        icon_rect.shrink(5.0),
+                        Icon::Consoles,
+                        p.accent,
+                    );
                     text_clipped(
                         ui.painter(),
                         Rect::from_min_max(

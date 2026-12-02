@@ -43,7 +43,7 @@ pub use changelists::Changelists;
 pub use dag::*;
 pub use diff::{
     commit_details, commit_file_diff, diff_commits, diff_ref_worktree, diff_two_files, file_diff,
-    index_file_diff,
+    index_file_diff, revision_file_bytes,
 };
 pub use history::{
     amend_commit_message, checkout_ref, checkout_revision, checkout_revision_path, cherry_pick,

@@ -48,7 +48,9 @@ impl ToolStates {
                 && model.ui.sidebar_view == SidebarView::Compare,
             console_active: model.ui.sidebar_visible
                 && model.ui.sidebar_view == SidebarView::Consoles,
-            log_active: !single_active && model.ui.panel_visible && model.ui.panel_tab == PanelTab::Git,
+            log_active: !single_active
+                && model.ui.panel_visible
+                && model.ui.panel_tab == PanelTab::Git,
             terminal_active: model.ui.terminal_visible,
             has_compare,
         }
@@ -84,9 +86,14 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     // App mark → Command Palette (omitted in Cupertino centered Omni-bar mode
     // where the central Spotlight capsule fulfills the command trigger cleanly).
     if scheme != UiScheme::CupertinoCraft {
-        let logo_size = if scheme == UiScheme::InkSanctuary { 26.0 } else { 28.0 };
+        let logo_size = if scheme == UiScheme::InkSanctuary {
+            26.0
+        } else {
+            28.0
+        };
         let logo_rect = Rect::from_center_size(Pos2::new(x + 14.0, cy), Vec2::splat(logo_size));
-        let logo_response = ui.interact(logo_rect, ui.scope_id().with("title-logo"), Sense::click());
+        let logo_response =
+            ui.interact(logo_rect, ui.scope_id().with("title-logo"), Sense::click());
         let icon_texture = rt.app_icon_texture(ui.ctx());
         painter.image(
             icon_texture,
@@ -534,17 +541,7 @@ fn draw_cupertino_omni(
         return;
     }
 
-    let (
-        is_single,
-        is_git,
-        op_active,
-        initials,
-        tone,
-        proj_name_opt,
-        branch,
-        ahead,
-        behind,
-    ) = {
+    let (is_single, is_git, op_active, initials, tone, proj_name_opt, branch, ahead, behind) = {
         let project = model.active_project();
         (
             project.is_some_and(|p| p.is_single_file),
@@ -673,7 +670,8 @@ fn draw_cupertino_omni(
     let shortcut_hint = crate::keybindings::resolved(model, Action::OpenPalette)
         .map(|b| crate::keybindings::binding_display(Some(b)))
         .unwrap_or_else(|| "⌘⇧A".to_string());
-    let kbd_w = crate::widgets::text_width(&painter, &shortcut_hint, FontId::monospace(10.5)) + 12.0;
+    let kbd_w =
+        crate::widgets::text_width(&painter, &shortcut_hint, FontId::monospace(10.5)) + 12.0;
     let kbd_rect = Rect::from_center_size(
         Pos2::new(omni_rect.right() - 8.0 - kbd_w * 0.5, cy),
         Vec2::new(kbd_w, 18.0),
@@ -726,7 +724,10 @@ fn draw_cupertino_omni(
             &painter,
             Rect::from_min_max(
                 Pos2::new(mid_rect.left() + 22.0, mid_rect.top()),
-                Pos2::new((mid_rect.right() - 14.0 - status_w).max(mid_rect.left() + 28.0), mid_rect.bottom()),
+                Pos2::new(
+                    (mid_rect.right() - 14.0 - status_w).max(mid_rect.left() + 28.0),
+                    mid_rect.bottom(),
+                ),
             ),
             &branch,
             FontId::proportional(12.5),
@@ -763,7 +764,11 @@ fn draw_cupertino_omni(
             rt.toggle_menu(MenuKind::Branch, mid_rect, None);
         }
     } else if mid_rect.width() > 36.0 {
-        let search_resp = ui.interact(mid_rect, ui.scope_id().with("omni-search-fill"), Sense::click());
+        let search_resp = ui.interact(
+            mid_rect,
+            ui.scope_id().with("omni-search-fill"),
+            Sense::click(),
+        );
         *hovered_acc |= search_resp.hovered();
         control_rects.push(search_resp.rect);
         text_clipped(
@@ -904,7 +909,11 @@ fn draw_worktree_branch_chips(
     let worktree_response = ui.interact(worktree_rect, wt_id, Sense::click());
     *hovered_acc |= worktree_response.hovered();
     control_rects.push(worktree_response.rect);
-    let wt_ht = hover_t(ui, wt_id.with("hov"), worktree_enabled && worktree_response.hovered());
+    let wt_ht = hover_t(
+        ui,
+        wt_id.with("hov"),
+        worktree_enabled && worktree_response.hovered(),
+    );
     if theme.scheme == UiScheme::FloatingBento {
         painter.rect_filled(
             worktree_rect,
@@ -930,7 +939,10 @@ fn draw_worktree_branch_chips(
     }
     paint_icon(
         &painter,
-        Rect::from_center_size(Pos2::new(worktree_rect.left() + 14.0, cy), Vec2::splat(14.5)),
+        Rect::from_center_size(
+            Pos2::new(worktree_rect.left() + 14.0, cy),
+            Vec2::splat(14.5),
+        ),
         Icon::Worktree,
         if is_git { p.accent } else { p.text3 },
     );
@@ -949,7 +961,10 @@ fn draw_worktree_branch_chips(
     if worktree_enabled {
         paint_icon(
             ui.painter(),
-            Rect::from_center_size(Pos2::new(worktree_rect.right() - 10.0, cy), Vec2::splat(11.0)),
+            Rect::from_center_size(
+                Pos2::new(worktree_rect.right() - 10.0, cy),
+                Vec2::splat(11.0),
+            ),
             Icon::ChevronDown,
             p.text3,
         );
@@ -1027,7 +1042,10 @@ fn draw_worktree_branch_chips(
         ui.painter(),
         Rect::from_min_max(
             Pos2::new(bx, branch_rect.top()),
-            Pos2::new((branch_rect.right() - status_reserve).max(bx + 12.0), branch_rect.bottom()),
+            Pos2::new(
+                (branch_rect.right() - status_reserve).max(bx + 12.0),
+                branch_rect.bottom(),
+            ),
         ),
         display_name,
         FontId::proportional(13.0),
@@ -1240,13 +1258,9 @@ fn draw_right_cluster(
     rx -= 32.0;
 
     let search_rect = Rect::from_center_size(Pos2::new(rx - 14.0, cy), Vec2::splat(28.0));
-    let search_resp = icon_button(ui, search_rect, Icon::Search, false, theme)
-        .on_hover_text(tool_tooltip(
-            model,
-            "Command palette",
-            "命令面板",
-            Action::OpenPalette,
-        ));
+    let search_resp = icon_button(ui, search_rect, Icon::Search, false, theme).on_hover_text(
+        tool_tooltip(model, "Command palette", "命令面板", Action::OpenPalette),
+    );
     *hovered_acc |= search_resp.hovered();
     control_rects.push(search_resp.rect);
     if search_resp.clicked() {
@@ -1258,7 +1272,11 @@ fn draw_right_cluster(
     // Zen focus toggle (prominent pill in InkSanctuary or when active, subtle icon elsewhere)
     let show_zen_pill = model.ui.zen_mode || theme.scheme == UiScheme::InkSanctuary;
     let zen_w = if show_zen_pill {
-        if model.ui.zen_mode { 84.0 } else { 62.0 }
+        if model.ui.zen_mode {
+            84.0
+        } else {
+            62.0
+        }
     } else {
         28.0
     };
@@ -1334,10 +1352,8 @@ fn draw_right_cluster(
             ui.painter()
                 .layout_no_wrap(badge.text.clone(), FontId::proportional(11.0), p.green);
         let width = (galley.size().x + 34.0).clamp(88.0, 170.0);
-        let badge_rect = Rect::from_center_size(
-            Pos2::new(rx - width * 0.5, cy),
-            Vec2::new(width, 24.0),
-        );
+        let badge_rect =
+            Rect::from_center_size(Pos2::new(rx - width * 0.5, cy), Vec2::new(width, 24.0));
         if badge_rect.left() > rect.left() + 360.0 {
             let response = ui.interact(
                 badge_rect,
@@ -1443,11 +1459,8 @@ fn toolbar_button_sized(
             },
         );
     } else if enabled && ht > 0.01 {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(r),
-            p.hover.gamma_multiply(ht),
-        );
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(r), p.hover.gamma_multiply(ht));
     }
     let color = if !enabled {
         p.text3.gamma_multiply(if theme.dark { 0.45 } else { 0.62 })

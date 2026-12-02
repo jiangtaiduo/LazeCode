@@ -14,8 +14,10 @@ pub struct TerminalOutput {
 #[derive(Default)]
 pub struct GraphicsCache {
     pub(super) images: HashMap<u32, CachedImage>,
-    /// A full re-upload was already requested for the current empty state.
-    resynced: bool,
+    /// Placed image IDs whose last read/upload produced no usable texture
+    /// (e.g. exceeding `max_texture_side`), cleared whenever new image updates
+    /// arrive or live IDs drop them.
+    unrecoverable: std::collections::HashSet<u32>,
 }
 
 pub(super) struct CachedImage {
@@ -24,42 +26,73 @@ pub(super) struct CachedImage {
 }
 
 impl GraphicsCache {
-    /// Upload decoded images and prune textures the terminal no longer holds.
-    pub fn sync(&mut self, ctx: &egui::Context, session: &Session, snapshot: &Snapshot) {
-        if self.images.is_empty() && !snapshot.graphics_images.is_empty() && !self.resynced {
-            // The frontend lost its textures (a fresh context, a cleared cache)
-            // while the terminal still holds pixels: ask for a full re-upload
-            // once, then accept the terminal's answer.
-            self.resynced = true;
-            session.resync_graphics();
-        }
-        let images = session.take_graphics_updates();
-        if !images.is_empty() {
-            self.resynced = false;
-        }
-        self.apply(ctx, images, &snapshot.graphics_images);
-    }
-
-    /// Upload `images` and drop every texture not in `live_ids`.
-    pub(super) fn apply(
+    /// Upload decoded images from the current snapshot and recover any placed
+    /// images missing from the frontend texture cache.
+    ///
+    /// Pruning against `snapshot.graphics_images` only runs when
+    /// `snapshot_updated` is true (so `updates` and `snapshot` were captured
+    /// atomically under the terminal lock). Held or unrefreshed frames leave
+    /// unrelated queued updates untouched so newer textures are never dropped
+    /// against a stale snapshot.
+    pub fn sync_snapshot(
         &mut self,
         ctx: &egui::Context,
-        images: Vec<lazecode_terminal::KittyImage>,
-        live_ids: &[u32],
+        session: &Session,
+        snapshot: &Snapshot,
+        updates: Vec<lazecode_terminal::KittyImage>,
+        snapshot_updated: bool,
     ) {
+        if snapshot_updated {
+            self.apply(ctx, updates, &snapshot.graphics_images);
+        }
+        let missing = self.missing_placed_ids(snapshot);
+        if !missing.is_empty() {
+            let recovered = session.read_kitty_images(&missing);
+            self.upload_images(ctx, recovered);
+            for id in missing {
+                if !self.images.contains_key(&id) {
+                    self.unrecoverable.insert(id);
+                }
+            }
+        }
+    }
+
+    fn missing_placed_ids(&self, snapshot: &Snapshot) -> Vec<u32> {
+        let mut missing = Vec::new();
+        for id in snapshot
+            .graphics
+            .iter()
+            .map(|placement| placement.image_id)
+            .chain(snapshot.virtual_graphics.iter().map(|run| run.image_id))
+        {
+            if !self.images.contains_key(&id) && !self.unrecoverable.contains(&id) {
+                missing.push(id);
+            }
+        }
+        missing.sort_unstable();
+        missing.dedup();
+        missing
+    }
+
+    fn upload_images(&mut self, ctx: &egui::Context, images: Vec<lazecode_terminal::KittyImage>) {
+        if images.is_empty() {
+            return;
+        }
         let max_side = ctx.input(|input| input.max_texture_side);
         for image in images {
+            self.unrecoverable.remove(&image.id);
             if image.width == 0
                 || image.height == 0
                 || image.width > max_side
                 || image.height > max_side
             {
+                self.unrecoverable.insert(image.id);
                 continue;
             }
             if self
                 .images
                 .get(&image.id)
-                .is_some_and(|cached| cached.generation == image.generation)
+                .is_some_and(|cached| cached.generation >= image.generation)
             {
                 continue;
             }
@@ -78,7 +111,18 @@ impl GraphicsCache {
                 },
             );
         }
+    }
+
+    /// Upload `images` and drop every texture not in `live_ids`.
+    pub(super) fn apply(
+        &mut self,
+        ctx: &egui::Context,
+        images: Vec<lazecode_terminal::KittyImage>,
+        live_ids: &[u32],
+    ) {
+        self.upload_images(ctx, images);
         self.images.retain(|id, _| live_ids.contains(id));
+        self.unrecoverable.retain(|id| live_ids.contains(id));
     }
 
     /// Paint the placements that intersect the visible viewport.

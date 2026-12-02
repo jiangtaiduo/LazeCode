@@ -92,7 +92,10 @@ pub fn log_shift_range(
         .position(|commit| commit.id == clicked)
         .unwrap_or(0);
     let (start, end) = (anchor_row.min(clicked_row), anchor_row.max(clicked_row));
-    visible[start..=end].iter().map(|commit| commit.id.clone()).collect()
+    visible[start..=end]
+        .iter()
+        .map(|commit| commit.id.clone())
+        .collect()
 }
 
 fn paint_quad_bezier(painter: &egui::Painter, p0: Pos2, p1: Pos2, p2: Pos2, stroke: Stroke) {
@@ -234,11 +237,7 @@ pub(crate) fn draw_dag_cell(
 
     // 5. Commit node circle: theme-fitted lane colour with row-background ring.
     painter.circle_filled(Pos2::new(xm, half_y), NODE_R, lane_rgb(node));
-    painter.circle_stroke(
-        Pos2::new(xm, half_y),
-        NODE_R,
-        Stroke::new(1.5, row_bg),
-    );
+    painter.circle_stroke(Pos2::new(xm, half_y), NODE_R, Stroke::new(1.5, row_bg));
 
     // 6. Fold break arrows
     if let Some(brk) = brk {
@@ -1121,9 +1120,7 @@ pub(super) fn draw_git_log(
     }
     if del_resp.clicked() {
         if let Some(target) = model.projects[index].ref_selection.first() {
-            if let Some((name, remote)) =
-                delete_branch_dialog(target, &current_branch, &branches)
-            {
+            if let Some((name, remote)) = delete_branch_dialog(target, &current_branch, &branches) {
                 rt.dialog = crate::runtime::DialogState::DeleteBranch {
                     name,
                     force: false,
@@ -1420,6 +1417,7 @@ pub(super) fn draw_git_log(
                     })
             };
             if let Some(next) = crate::list_nav::stepped(current, filtered.len(), mv) {
+                rt.focus_list_region(model, crate::runtime::ActiveListRegion::GitLogCommits);
                 let id = filtered[next].id.clone();
                 {
                     let project = &mut model.projects[index];
@@ -1438,6 +1436,16 @@ pub(super) fn draw_git_log(
     let mut request_more = false;
     let has_more = !model.projects[index].log_reached_end;
     let total_rows = filtered.len();
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let region_focused = rt.list_region_focused(
+        crate::runtime::ActiveListRegion::GitLogCommits,
+        window_focused,
+    );
+    let selected_bg = if region_focused {
+        p.selected_row
+    } else {
+        p.active.gamma_multiply(0.55)
+    };
 
     crate::app_ui::region(ui, list_rect, "log-list", |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -1447,6 +1455,13 @@ pub(super) fn draw_git_log(
                 .position(|c| &c.id == target)
                 .map(|pos| (pos as f32 * row_h - list_rect.height() * 0.5 + row_h * 0.5).max(0.0))
         });
+        if let Some(target) = jump_target {
+            if scroll_offset.is_none()
+                && (model.projects[index].log_loading || model.projects[index].log_paging)
+            {
+                jump_to = Some(target);
+            }
+        }
         let mut scroll_area = egui::ScrollArea::vertical()
             .id_salt("git-log")
             .auto_shrink([false, false]);
@@ -1467,9 +1482,9 @@ pub(super) fn draw_git_log(
                 let is_selected = selected.as_deref() == Some(commit.id.as_str())
                     || model.projects[index].selected_commits.contains(&commit.id);
                 if is_selected {
-                    // .log-row.active → --bg-selected-row #26415f。
+                    // .log-row.active → --bg-selected-row #26415f.
                     ui.painter()
-                        .rect_filled(row, egui::CornerRadius::ZERO, p.selected_row);
+                        .rect_filled(row, egui::CornerRadius::ZERO, selected_bg);
                 } else if response.hovered() {
                     ui.painter()
                         .rect_filled(row, egui::CornerRadius::ZERO, p.hover);
@@ -1485,7 +1500,7 @@ pub(super) fn draw_git_log(
                 // 1. DAG cell (100% continuous vertical lines, zero inter-row gaps)
                 if show_graph {
                     let row_bg = if is_selected {
-                        p.selected_row
+                        selected_bg
                     } else if response.hovered() {
                         p.hover
                     } else {
@@ -1640,6 +1655,10 @@ pub(super) fn draw_git_log(
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     response.clone().show_tooltip_text(&arrow.tooltip);
                     if response.clicked() {
+                        rt.focus_list_region(
+                            model,
+                            crate::runtime::ActiveListRegion::GitLogCommits,
+                        );
                         if arrow.pending {
                             model.projects[index].log_paging = true;
                             model.queue(Command::LogLoadMore);
@@ -1647,13 +1666,13 @@ pub(super) fn draw_git_log(
                         } else {
                             // The row list paints both selection fields; a
                             // stale multi-selection would highlight two rows.
-                            model.projects[index].selected_commits =
-                                vec![arrow.peer_id.clone()];
+                            model.projects[index].selected_commits = vec![arrow.peer_id.clone()];
                             select_commit = Some(arrow.peer_id.clone());
                             jump_to = Some(arrow.peer_id.clone());
                         }
                     }
                 } else if response.clicked() {
+                    rt.focus_list_region(model, crate::runtime::ActiveListRegion::GitLogCommits);
                     let before_selection = model.projects[index].selected_commits.clone();
 
                     let cmd_ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
@@ -1697,12 +1716,14 @@ pub(super) fn draw_git_log(
                     }
                 }
                 if response.double_clicked() {
+                    rt.focus_list_region(model, crate::runtime::ActiveListRegion::GitLogCommits);
                     model.queue(Command::OpenCommitDiff {
                         commit: commit.id.clone(),
                         path: String::new(),
                     });
                 }
                 if response.secondary_clicked() {
+                    rt.focus_list_region(model, crate::runtime::ActiveListRegion::GitLogCommits);
                     let anchor = ui
                         .input(|i| i.pointer.hover_pos())
                         .map(|p| Rect::from_min_size(p, Vec2::splat(1.0)))

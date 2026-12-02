@@ -435,7 +435,11 @@ impl LspManager {
                 }
                 LspEvent::WriterClosed { key, error } => {
                     log::warn!("LSP[{}] writer stopped: {error}", key.language);
-                    self.server_lost(&key, now, format!("language server writer stopped: {error}"));
+                    self.server_lost(
+                        &key,
+                        now,
+                        format!("language server writer stopped: {error}"),
+                    );
                 }
             }
         }
@@ -488,7 +492,11 @@ impl LspManager {
             self.pending.remove(&id);
             self.push_response(id, Err(format!("{method} timed out")));
             if method == "initialize" {
-                self.server_lost(&key, now, "language server initialize timed out".to_string());
+                self.server_lost(
+                    &key,
+                    now,
+                    "language server initialize timed out".to_string(),
+                );
             } else {
                 let _ = self.send_json_to(
                     &key,

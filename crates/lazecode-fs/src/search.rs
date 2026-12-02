@@ -116,7 +116,9 @@ fn candidate_files<'a>(
             {
                 return None;
             }
-            let Ok(metadata) = entry.metadata() else { return None };
+            let Ok(metadata) = entry.metadata() else {
+                return None;
+            };
             if metadata.len() > options.max_file_bytes {
                 return None;
             }
@@ -252,13 +254,22 @@ mod tests {
     fn replace_reaches_files_past_the_display_result_limit() {
         let dir = tempfile::tempdir().unwrap();
         for name in ["a.txt", "b.txt", "c.txt"] {
-            std::fs::write(dir.path().join(name), "needle one needle two\nneedle three\n").unwrap();
+            std::fs::write(
+                dir.path().join(name),
+                "needle one needle two\nneedle three\n",
+            )
+            .unwrap();
         }
         let options = SearchOptions {
             max_results: 1,
             ..Default::default()
         };
-        assert_eq!(search_in_files(dir.path(), "needle", &options, None).unwrap().len(), 1);
+        assert_eq!(
+            search_in_files(dir.path(), "needle", &options, None)
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(
             replace_in_files(dir.path(), "needle", "found", &options, None).unwrap(),
             9

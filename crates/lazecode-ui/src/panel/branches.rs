@@ -211,6 +211,16 @@ pub(super) fn draw_branch_list(
     let needle = model.projects[index].branch_query.to_lowercase();
     let matches = |name: &str| needle.is_empty() || name.to_lowercase().contains(&needle);
     let expanded_dirs: HashSet<String> = model.projects[index].ref_dirs_expanded.clone();
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let branches_focused = rt.list_region_focused(
+        crate::runtime::ActiveListRegion::GitBranchesTree,
+        window_focused,
+    );
+    let selected_bg = if branches_focused {
+        p.selected_row
+    } else {
+        p.active.gamma_multiply(0.55)
+    };
     let cache_key = ref_list_cache_key(
         branches,
         current,
@@ -443,7 +453,7 @@ pub(super) fn draw_branch_list(
                                 ui.painter().rect_filled(
                                     row,
                                     egui::CornerRadius::same(4),
-                                    p.selected_row,
+                                    selected_bg,
                                 );
                             } else if response.hovered() {
                                 ui.painter()
@@ -503,6 +513,10 @@ pub(super) fn draw_branch_list(
                                 );
                             }
                             if response.secondary_clicked() {
+                                rt.focus_list_region(
+                                    model,
+                                    crate::runtime::ActiveListRegion::GitBranchesTree,
+                                );
                                 if !model.projects[index].ref_selection.contains(&branch.name) {
                                     model.projects[index].ref_selection.clear();
                                     model.projects[index]
@@ -520,6 +534,10 @@ pub(super) fn draw_branch_list(
                                 // 复制选中分支全名。
                                 rt.editor_focus = None;
                                 rt.terminal_focus = None;
+                                rt.focus_list_region(
+                                    model,
+                                    crate::runtime::ActiveListRegion::GitBranchesTree,
+                                );
                                 let cmd = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
                                 let shift = ui.input(|i| i.modifiers.shift);
                                 if cmd {
@@ -608,7 +626,7 @@ pub(super) fn draw_branch_list(
                                 ui.painter().rect_filled(
                                     row,
                                     egui::CornerRadius::same(4),
-                                    p.selected_row,
+                                    selected_bg,
                                 );
                             } else if response.hovered() {
                                 ui.painter()
@@ -647,6 +665,10 @@ pub(super) fn draw_branch_list(
                             );
                             let response = response.on_hover_text(&branch.name);
                             if response.secondary_clicked() {
+                                rt.focus_list_region(
+                                    model,
+                                    crate::runtime::ActiveListRegion::GitBranchesTree,
+                                );
                                 if !model.projects[index].ref_selection.contains(&branch.name) {
                                     model.projects[index].ref_selection.clear();
                                     model.projects[index]
@@ -662,6 +684,10 @@ pub(super) fn draw_branch_list(
                             if response.clicked() {
                                 rt.editor_focus = None;
                                 rt.terminal_focus = None;
+                                rt.focus_list_region(
+                                    model,
+                                    crate::runtime::ActiveListRegion::GitBranchesTree,
+                                );
                                 let cmd = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
                                 if cmd {
                                     let selection = &mut model.projects[index].ref_selection;
@@ -704,11 +730,8 @@ pub(super) fn draw_branch_list(
                         let is_selected = model.projects[index].ref_selection.contains(tag);
                         let row = row.shrink2(Vec2::new(2.0, 1.0));
                         if is_selected {
-                            ui.painter().rect_filled(
-                                row,
-                                egui::CornerRadius::same(4),
-                                p.selected_row,
-                            );
+                            ui.painter()
+                                .rect_filled(row, egui::CornerRadius::same(4), selected_bg);
                         } else if response.hovered() {
                             ui.painter()
                                 .rect_filled(row, egui::CornerRadius::same(4), p.hover);
@@ -731,7 +754,21 @@ pub(super) fn draw_branch_list(
                             FontId::proportional(12.0),
                             p.text2,
                         );
+                        if response.clicked() {
+                            rt.editor_focus = None;
+                            rt.terminal_focus = None;
+                            rt.focus_list_region(
+                                model,
+                                crate::runtime::ActiveListRegion::GitBranchesTree,
+                            );
+                            model.projects[index].ref_selection = vec![tag.clone()];
+                        }
                         if response.secondary_clicked() {
+                            rt.focus_list_region(
+                                model,
+                                crate::runtime::ActiveListRegion::GitBranchesTree,
+                            );
+                            model.projects[index].ref_selection = vec![tag.clone()];
                             let anchor = ui
                                 .input(|i| i.pointer.hover_pos())
                                 .map(|p| Rect::from_min_size(p, Vec2::splat(1.0)))

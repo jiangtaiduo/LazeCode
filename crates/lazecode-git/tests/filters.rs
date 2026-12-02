@@ -398,7 +398,10 @@ fn unspecified_text_attribute_respects_core_autocrlf() {
     git(root, &["rm", "-q", "a.txt"]);
     git(root, &["commit", "-qm", "empty"]);
     lazecode_git::checkout_branch(root, "main").unwrap();
-    assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"one\r\ntwo\r\n");
+    assert_eq!(
+        std::fs::read(root.join("a.txt")).unwrap(),
+        b"one\r\ntwo\r\n"
+    );
 }
 
 #[test]

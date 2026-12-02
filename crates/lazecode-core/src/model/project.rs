@@ -859,7 +859,8 @@ impl ProjectState {
         changed |= retarget_set(&mut self.checked_paths);
         changed |= retarget_set(&mut self.change_selection);
         if let Some(anchor) = self.change_anchor.clone() {
-            if let Some(updated) = retarget_relative(&anchor, old_rel.as_deref(), new_rel.as_deref())
+            if let Some(updated) =
+                retarget_relative(&anchor, old_rel.as_deref(), new_rel.as_deref())
             {
                 changed |= updated != anchor;
                 self.change_anchor = Some(updated);

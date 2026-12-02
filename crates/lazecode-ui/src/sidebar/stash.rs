@@ -255,6 +255,15 @@ pub(super) fn stash_view(
     let mut select_stash: Option<String> = None;
     let mut select_file: Option<(String, String)> = None;
     let mut open_diff: Option<(String, String)> = None;
+    let mut focus_region = false;
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let region_focused =
+        rt.list_region_focused(crate::runtime::ActiveListRegion::StashList, window_focused);
+    let selected_bg = if region_focused {
+        p.selected_row
+    } else {
+        p.active.gamma_multiply(0.55)
+    };
 
     // Keyboard: ↑/↓/Home/End step the stash entries (file/dir rows stay
     // mouse-only) and expand the new selection so its files load.
@@ -275,6 +284,7 @@ pub(super) fn stash_view(
                 .as_ref()
                 .and_then(|sel| entries.iter().position(|(_, name)| name == sel));
             if let Some(next) = crate::list_nav::stepped(current, entries.len(), mv) {
+                focus_region = true;
                 let (row_index, name) = entries[next].clone();
                 rt.stash_selected = Some(name.clone());
                 rt.stash_file_sel = None;
@@ -312,7 +322,7 @@ pub(super) fn stash_view(
                             ui.painter().rect_filled(
                                 rect.shrink2(Vec2::new(2.0, 1.0)),
                                 egui::CornerRadius::same(4),
-                                if *selected { p.selected_row } else { p.hover },
+                                if *selected { selected_bg } else { p.hover },
                             );
                         }
                         // 条目折叠箭头：多条贮藏各自展开/折叠。
@@ -382,6 +392,7 @@ pub(super) fn stash_view(
                             toggle = Some(name.clone());
                         }
                         if response.secondary_clicked() {
+                            focus_region = true;
                             rt.stash_selected = Some(name.clone());
                             rt.stash_file_sel = None;
                             rt.open_menu(
@@ -460,6 +471,7 @@ pub(super) fn stash_view(
                             toggle = Some(key.clone());
                         }
                         if response.secondary_clicked() {
+                            focus_region = true;
                             // 目录 / 树根与文件共用同一套右键菜单。
                             let payload = match kind {
                                 Some(kind) => stash_menu_payload(stash, kind, ""),
@@ -495,7 +507,7 @@ pub(super) fn stash_view(
                             ui.painter().rect_filled(
                                 rect.shrink2(Vec2::new(2.0, 1.0)),
                                 egui::CornerRadius::same(4),
-                                if selected { p.selected_row } else { p.hover },
+                                if selected { selected_bg } else { p.hover },
                             );
                         }
                         let x = rect.left() + 10.0 + *depth as f32 * 12.0 + 12.0;
@@ -527,6 +539,7 @@ pub(super) fn stash_view(
                             open_diff = Some((stash.clone(), path.clone()));
                         }
                         if response.secondary_clicked() {
+                            focus_region = true;
                             rt.stash_selected = Some(stash.clone());
                             rt.stash_file_sel = Some(path.clone());
                             rt.open_menu(
@@ -543,6 +556,8 @@ pub(super) fn stash_view(
         });
     });
 
+    focus_region |=
+        toggle.is_some() || select_stash.is_some() || select_file.is_some() || open_diff.is_some();
     if let Some(key) = toggle {
         // 贮藏条目自身：切换展开集合（键即贮藏名）；树根/目录：切换折叠集合。
         if rt.stash_entries.iter().any(|entry| entry.name == key) {
@@ -564,6 +579,9 @@ pub(super) fn stash_view(
             rt.stash_selected = Some(stash);
         }
         rt.stash_file_sel = Some(path);
+    }
+    if focus_region {
+        rt.focus_list_region(model, crate::runtime::ActiveListRegion::StashList);
     }
     if let Some((stash, path)) = open_diff {
         model.queue(Command::OpenStashDiff { stash, path });

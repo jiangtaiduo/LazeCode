@@ -3,12 +3,12 @@
 //! is `#[ignore]`d.
 
 use ring::signature::KeyPair;
-use std::fs::OpenOptions;
-use std::net::TcpListener;
-use std::process::Command;
-use std::io::{Read, Write};
-use std::path::Path;
 use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
@@ -465,9 +465,6 @@ fn bundle_install_stages_next_to_the_target_not_in_the_config_dir() {
     std::fs::write(&binary, "old binary").unwrap();
 
     updater::install_app_bundle(&archive, &binary).expect("install must not use config staging");
-    assert_eq!(
-        std::fs::read_to_string(&binary).unwrap(),
-        "new binary"
-    );
+    assert_eq!(std::fs::read_to_string(&binary).unwrap(), "new binary");
     let _ = std::fs::remove_dir_all(&dir);
 }

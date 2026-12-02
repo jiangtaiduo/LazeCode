@@ -49,12 +49,16 @@ pub fn draw(
     font_size: f32,
 ) -> TerminalOutput {
     let p = theme.palette;
-    let window_focused = ui.ctx().input(|input| input.focused);
-    if focus {
-        let blink = if window_focused { 500 } else { 1000 };
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(blink));
-    } else {
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let blink_age_secs = session
+        .last_input_ms()
+        .map(|ms| ms as f64 / 1000.0)
+        .unwrap_or_else(|| ui.input(|input| input.time));
+    let (blink_visible, blink_delay) = crate::widgets::cursor_blink_state(blink_age_secs);
+    if focus && window_focused {
+        ui.ctx().request_repaint_after(blink_delay);
+    }
+    if !focus {
         preedit.clear();
     }
     let refresh = refresh || snapshot.rows == 0;
@@ -120,8 +124,11 @@ pub fn draw(
     // nothing at all — a black console until the program stops repainting.
     let hold = has_frame && (sync_hold.is_some() || resize_hold.is_some());
     let mut refresh_pending = false;
+    let mut snapshot_updated = false;
+    let mut pending_graphics = Vec::new();
     if want_snapshot && !hold {
-        session.snapshot_into(snapshot);
+        pending_graphics = session.snapshot_with_graphics(snapshot);
+        snapshot_updated = true;
     }
     // Mid-update the snapshot above is a partial frame; retry after ESU so the
     // panel replaces it with the complete one instead of waiting for the next
@@ -382,7 +389,6 @@ pub fn draw(
             }
         }
 
-
         let mut run_start = 0usize;
         let mut run_text = String::new();
         let mut run_color = default_fg;
@@ -530,7 +536,13 @@ pub fn draw(
 
     // Kitty graphics overlays sit on top of the cell grid and below the
     // cursor.
-    graphics.sync(ui.ctx(), session, snapshot);
+    graphics.sync_snapshot(
+        ui.ctx(),
+        session,
+        snapshot,
+        pending_graphics,
+        snapshot_updated,
+    );
     graphics.paint(&painter, snapshot, inner, char_w, line_h, rows);
 
     // Cursor & IME activation.
@@ -551,13 +563,14 @@ pub fn draw(
                 should_interrupt_composition: false,
             });
         });
+    }
 
-        if let Some(cursor) = snapshot.cursor {
-            if cursor.row < rows {
-                let x = inner.left() + cursor.col as f32 * char_w;
-                let y = inner.top() + cursor.row as f32 * line_h;
-                let blink = ((ui.input(|input| input.time) * 1.6) as i64 % 2) == 0;
-                if blink || !preedit.is_empty() {
+    if let Some(cursor) = snapshot.cursor {
+        if cursor.row < rows {
+            let x = inner.left() + cursor.col as f32 * char_w;
+            let y = inner.top() + cursor.row as f32 * line_h;
+            if focus && window_focused {
+                if blink_visible || !preedit.is_empty() {
                     match cursor.shape {
                         lazecode_terminal::CursorShape::Beam => {
                             painter.rect_filled(
@@ -598,28 +611,39 @@ pub fn draw(
                         }
                     }
                 }
-                if !preedit.is_empty() {
-                    let width = char_w * preedit.chars().count() as f32;
-                    painter.rect_filled(
-                        Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, line_h)),
-                        0.0,
-                        p.terminal_bg,
-                    );
-                    painter.text(
-                        Pos2::new(x, y + line_h * 0.5),
-                        Align2::LEFT_CENTER,
-                        preedit.as_str(),
-                        crate::theme::terminal_font(font_size),
-                        p.text,
-                    );
-                    painter.line_segment(
-                        [
-                            Pos2::new(x, y + line_h - 1.0),
-                            Pos2::new(x + width, y + line_h - 1.0),
-                        ],
-                        Stroke::new(1.0, p.accent),
-                    );
-                }
+            } else {
+                // Steady hollow outline when unfocused so cursor position stays clear without blinking.
+                painter.rect_stroke(
+                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(char_w, line_h)),
+                    0.0,
+                    Stroke::new(
+                        1.2,
+                        p.accent.gamma_multiply(if focus { 0.85 } else { 0.45 }),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if focus && !preedit.is_empty() {
+                let width = char_w * preedit.chars().count() as f32;
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, line_h)),
+                    0.0,
+                    p.terminal_bg,
+                );
+                painter.text(
+                    Pos2::new(x, y + line_h * 0.5),
+                    Align2::LEFT_CENTER,
+                    preedit.as_str(),
+                    crate::theme::terminal_font(font_size),
+                    p.text,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(x, y + line_h - 1.0),
+                        Pos2::new(x + width, y + line_h - 1.0),
+                    ],
+                    Stroke::new(1.0, p.accent),
+                );
             }
         }
     }
@@ -640,7 +664,8 @@ pub fn draw(
             // `Scroll::Delta` is positive-up: dragging the thumb up increases
             // display_offset (distance from the top).
             session.scroll_delta(current - target);
-            session.snapshot_into(snapshot);
+            let scrolled_graphics = session.snapshot_with_graphics(snapshot);
+            graphics.sync_snapshot(ui.ctx(), session, snapshot, scrolled_graphics, true);
         }
     }
 

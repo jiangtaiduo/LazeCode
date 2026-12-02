@@ -235,6 +235,7 @@ pub(super) fn draw_tree(
                         .and_then(|rel| rows.iter().position(|row| rel == &row.path))
                 });
             if let Some(next) = crate::list_nav::stepped(current, rows.len(), mv) {
+                rt.focus_list_region(model, crate::runtime::ActiveListRegion::FilesTree);
                 let path = rows[next].path.clone();
                 model.ui.tree_selected = Some(path.clone());
                 model.ui.tree_selection.clear();
@@ -276,6 +277,7 @@ pub(super) fn draw_tree(
                         toggle_folder(model, active_index, &rows[index].path);
                     }
                     TreeKeyOutcome::Select(next) => {
+                        rt.focus_list_region(model, crate::runtime::ActiveListRegion::FilesTree);
                         let path = rows[next].path.clone();
                         model.ui.tree_selected = Some(path.clone());
                         model.ui.tree_selection.clear();
@@ -306,6 +308,9 @@ pub(super) fn draw_tree(
         if let Some(offset) = reveal_offset {
             area = area.vertical_scroll_offset(offset);
         }
+        let window_focused = crate::widgets::window_focused(ui.ctx());
+        let tree_focused =
+            rt.list_region_focused(crate::runtime::ActiveListRegion::FilesTree, window_focused);
         area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
             for index in range {
                 let row = &rows[index];
@@ -319,10 +324,16 @@ pub(super) fn draw_tree(
                             .as_ref()
                             .is_some_and(|sel| sel == &row.path)
                             || (model.ui.tree_selected.is_none()
+                                && tree_focused
                                 && active_rel.as_ref().is_some_and(|rel| rel == &row.path))));
                 if selected {
+                    let bg = if window_focused {
+                        p.active
+                    } else {
+                        p.active.gamma_multiply(0.55)
+                    };
                     ui.painter()
-                        .rect_filled(draw_rect, egui::CornerRadius::same(4), p.active);
+                        .rect_filled(draw_rect, egui::CornerRadius::same(4), bg);
                 } else if response.hovered() {
                     ui.painter()
                         .rect_filled(draw_rect, egui::CornerRadius::same(4), p.hover);
@@ -369,11 +380,8 @@ pub(super) fn draw_tree(
                 if row.depth > 1 {
                     for d in 1..row.depth {
                         let gx = draw_rect.left() + 7.0 + d as f32 * 13.0 + 6.0;
-                        ui.painter().vline(
-                            gx,
-                            draw_rect.y_range(),
-                            Stroke::new(1.0, p.hairline),
-                        );
+                        ui.painter()
+                            .vline(gx, draw_rect.y_range(), Stroke::new(1.0, p.hairline));
                     }
                 }
                 let twisty = Rect::from_center_size(
@@ -533,6 +541,7 @@ pub(super) fn draw_tree(
                     }
                 }
                 if response.secondary_clicked() {
+                    rt.focus_list_region(model, crate::runtime::ActiveListRegion::FilesTree);
                     if !model.ui.tree_selection.contains(&row.path) {
                         model.ui.tree_selection.clear();
                         model.ui.tree_selection.insert(row.path.clone());
@@ -554,6 +563,10 @@ pub(super) fn draw_tree(
                 if response.double_clicked() {
                     match row.kind {
                         NodeKind::Folder => {
+                            rt.focus_list_region(
+                                model,
+                                crate::runtime::ActiveListRegion::FilesTree,
+                            );
                             if row.path.as_os_str().is_empty() {
                                 let project = &mut model.projects[active_index];
                                 project.root_expanded = !project.root_expanded;
@@ -567,12 +580,17 @@ pub(super) fn draw_tree(
                                 Ok(id) => {
                                     model.ui.reveal_editor_area();
                                     rt.set_editor_focus(id);
+                                    rt.focus_list_region(
+                                        model,
+                                        crate::runtime::ActiveListRegion::Editor,
+                                    );
                                 }
                                 Err(err) => model.toast(err, ToastKind::Error),
                             }
                         }
                     }
                 } else if response.clicked() {
+                    rt.focus_list_region(model, crate::runtime::ActiveListRegion::FilesTree);
                     let cmd_down = ui.input(|i| i.modifiers.command);
                     let shift_down = ui.input(|i| i.modifiers.shift);
                     if cmd_down {
@@ -611,6 +629,7 @@ pub(super) fn draw_tree(
         });
     });
     if let Some(path) = chevron_click {
+        rt.focus_list_region(model, crate::runtime::ActiveListRegion::FilesTree);
         if path.as_os_str().is_empty() {
             let project = &mut model.projects[active_index];
             project.root_expanded = !project.root_expanded;

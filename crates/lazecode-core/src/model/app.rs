@@ -56,7 +56,12 @@ impl AppModel {
                     settings.commit_drawer_width,
                 ),
                 compare_width: settings.compare_drawer_width,
-                panel_height: clamp_dim(workspace.panel_height, 120.0, 900.0, settings.panel_height),
+                panel_height: clamp_dim(
+                    workspace.panel_height,
+                    120.0,
+                    900.0,
+                    settings.panel_height,
+                ),
                 show_minimap: settings.editor.show_minimap,
                 sidebar_visible: workspace.sidebar_visible.unwrap_or(true),
                 panel_visible: workspace.panel_visible.unwrap_or(true),
@@ -946,9 +951,8 @@ impl AppModel {
                     .tabs
                     .iter()
                     .filter_map(|tab| match &tab.kind {
-                        TabKind::File(file) => {
-                            (!is_revision_snapshot_path(&file.doc.path)).then(|| file.doc.path.clone())
-                        }
+                        TabKind::File(file) => (!is_revision_snapshot_path(&file.doc.path))
+                            .then(|| file.doc.path.clone()),
                         TabKind::Image(img) => {
                             (!is_revision_snapshot_path(&img.path)).then(|| img.path.clone())
                         }

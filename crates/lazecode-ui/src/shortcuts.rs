@@ -121,11 +121,7 @@ pub fn handle(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
             open_commit = true;
         }
         if consumed(input, model, Action::CloseTab) {
-            if blocked
-                || rt.find.open
-                || rt.tree_submenu.is_some()
-                || rt.branch_submenu.is_some()
-            {
+            if blocked || rt.find.open || rt.tree_submenu.is_some() || rt.branch_submenu.is_some() {
                 close_overlay = true;
             } else {
                 close_tab = true;

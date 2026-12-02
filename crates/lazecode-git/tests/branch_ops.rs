@@ -24,7 +24,10 @@ fn checkout_switches_tracked_file_to_directory_and_back() {
     let root = dir.path();
 
     checkout_branch(root, "main").unwrap();
-    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "hello\n");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "hello\n"
+    );
     assert!(!root.join("a.txt/child.txt").exists());
 
     checkout_branch(root, "dir").unwrap();
@@ -61,8 +64,11 @@ fn rename_branch_rolls_back_every_ref_when_one_lock_fails() {
     assert!(rename_branch(root, "main", "renamed").is_err());
     assert_eq!(git(root, &["branch", "--show-current"]), "main");
     assert_eq!(git(root, &["rev-parse", "HEAD"]), old_head);
-    assert!(git(root, &["show-ref", "--verify", "--quiet", "refs/heads/main"])
-        .is_empty());
+    assert!(git(
+        root,
+        &["show-ref", "--verify", "--quiet", "refs/heads/main"]
+    )
+    .is_empty());
     assert!(!root.join(".git/refs/heads/renamed").exists());
 
     std::fs::remove_file(&lock).unwrap();

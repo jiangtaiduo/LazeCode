@@ -201,7 +201,10 @@ mod skin_ui_tests {
                     let theme = Theme::with_scheme(mode, skin, scheme, true);
                     let ctx = egui::Context::default();
                     let input = egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(1000.0, 700.0),
+                        )),
                         ..Default::default()
                     };
                     let mut output = ctx.run_ui(input, |ui| {

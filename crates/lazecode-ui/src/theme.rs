@@ -240,13 +240,13 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// Default dark palette (Graphite / PrecisionCockpit), used by tests and
+    /// Default dark palette (Graphite / InkSanctuary), used by tests and
     /// callers that only know the mode.
     pub fn dark() -> Self {
         crate::skins::palette(lazecode_core::ThemeSkin::Graphite, true)
     }
 
-    /// Default light palette (Graphite / PrecisionCockpit).
+    /// Default light palette (Graphite / InkSanctuary).
     pub fn light() -> Self {
         crate::skins::palette(lazecode_core::ThemeSkin::Graphite, false)
     }
@@ -303,7 +303,9 @@ impl Theme {
     /// Titlebar surface fill (translucent frosted tint when Cupertino vibrancy is on).
     pub fn chrome_titlebar(&self) -> Color32 {
         if self.style.translucent_chrome {
-            self.palette.titlebar.gamma_multiply(if self.dark { 0.90 } else { 0.92 })
+            self.palette
+                .titlebar
+                .gamma_multiply(if self.dark { 0.90 } else { 0.92 })
         } else if self.scheme == UiScheme::FloatingBento {
             self.palette.shell_bg
         } else {
@@ -314,7 +316,9 @@ impl Theme {
     /// Left rail surface fill.
     pub fn chrome_rail(&self) -> Color32 {
         if self.style.translucent_chrome {
-            self.palette.rail.gamma_multiply(if self.dark { 0.88 } else { 0.91 })
+            self.palette
+                .rail
+                .gamma_multiply(if self.dark { 0.88 } else { 0.91 })
         } else {
             self.palette.rail
         }
@@ -323,7 +327,9 @@ impl Theme {
     /// Sidebar drawer surface fill.
     pub fn chrome_sidebar(&self) -> Color32 {
         if self.style.translucent_chrome {
-            self.palette.sidebar.gamma_multiply(if self.dark { 0.92 } else { 0.94 })
+            self.palette
+                .sidebar
+                .gamma_multiply(if self.dark { 0.92 } else { 0.94 })
         } else {
             self.palette.sidebar
         }
@@ -332,7 +338,9 @@ impl Theme {
     /// Statusbar surface fill.
     pub fn chrome_statusbar(&self) -> Color32 {
         if self.style.translucent_chrome {
-            self.palette.statusbar.gamma_multiply(if self.dark { 0.90 } else { 0.92 })
+            self.palette
+                .statusbar
+                .gamma_multiply(if self.dark { 0.90 } else { 0.92 })
         } else if self.scheme == UiScheme::FloatingBento {
             self.palette.shell_bg
         } else {

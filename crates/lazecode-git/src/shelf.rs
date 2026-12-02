@@ -248,10 +248,8 @@ pub fn stash_push(
         .new_commit(&stash_message, work_tree, parents)?
         .id()
         .detach();
-    let mut touched: std::collections::BTreeSet<String> = snapshot
-        .iter()
-        .map(|change| change.path.clone())
-        .collect();
+    let mut touched: std::collections::BTreeSet<String> =
+        snapshot.iter().map(|change| change.path.clone()).collect();
     for path in head_map.keys() {
         if head_map.get(path) != index_map.get(path) {
             touched.insert(path.clone());
@@ -285,7 +283,9 @@ pub fn stash_push(
             log::error!("stash push rollback failed: {restore_error}");
         }
         crate::ops::restore_index(&repo, old_index.clone());
-        anyhow::bail!("cannot stash: worktree cleanup failed ({error}); local changes were restored");
+        anyhow::bail!(
+            "cannot stash: worktree cleanup failed ({error}); local changes were restored"
+        );
     }
     let edit = RefEdit::update_with_log(
         "refs/stash".try_into()?,
@@ -1063,7 +1063,8 @@ pub fn stash_drop(root: &Path, stash: &str) -> Result<String> {
 
     // Re-read while both locks are held and verify the expected old value
     // again; another process cannot change either file until we commit.
-    let fresh = std::fs::read_to_string(&log_path).map_err(|_| anyhow!("no stash reflog entries"))?;
+    let fresh =
+        std::fs::read_to_string(&log_path).map_err(|_| anyhow!("no stash reflog entries"))?;
     let mut lines: Vec<&str> = fresh.lines().collect();
     if lines.len() != content.lines().count()
         || index >= lines.len()

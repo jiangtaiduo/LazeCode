@@ -102,17 +102,17 @@ pub fn display_name(skin: ThemeSkin, zh: bool) -> &'static str {
 pub fn scheme_name(scheme: UiScheme, zh: bool) -> &'static str {
     if zh {
         match scheme {
+            UiScheme::InkSanctuary => "东方书墨",
             UiScheme::PrecisionCockpit => "精密驾驶舱",
             UiScheme::CupertinoCraft => "静谧原生",
             UiScheme::FloatingBento => "浮岛极简",
-            UiScheme::InkSanctuary => "东方书墨",
         }
     } else {
         match scheme {
+            UiScheme::InkSanctuary => "Ink & Sanctuary",
             UiScheme::PrecisionCockpit => "Precision Cockpit",
             UiScheme::CupertinoCraft => "Cupertino Craft",
             UiScheme::FloatingBento => "Floating Bento",
-            UiScheme::InkSanctuary => "Ink & Sanctuary",
         }
     }
 }
@@ -121,17 +121,19 @@ pub fn scheme_name(scheme: UiScheme, zh: bool) -> &'static str {
 pub fn scheme_subtitle(scheme: UiScheme, zh: bool) -> &'static str {
     if zh {
         match scheme {
+            UiScheme::InkSanctuary => "低眩光温润纸墨色温、柔和语法与 Zen 专注模式",
             UiScheme::PrecisionCockpit => "暗边亮码，高效紧凑，保留专业 Git 与多窗格肌肉记忆",
             UiScheme::CupertinoCraft => "macOS 磨砂透光、居中指挥胶囊与圆润原生工艺",
             UiScheme::FloatingBento => "深底浮岛卡片留白、焦点光晕边界与 Bento 仪表盘",
-            UiScheme::InkSanctuary => "低眩光温润纸墨色温、柔和语法与 Zen 专注模式",
         }
     } else {
         match scheme {
-            UiScheme::PrecisionCockpit => "Dark chrome, crisp canvas, segmented cockpit controls",
-            UiScheme::CupertinoCraft => "Translucent macOS chrome, centered Omni-bar & capsule tabs",
-            UiScheme::FloatingBento => "Separated floating islands, focus halo & Bento home",
             UiScheme::InkSanctuary => "Low-glare ink & paper tones, serene spacing & Zen mode",
+            UiScheme::PrecisionCockpit => "Dark chrome, crisp canvas, segmented cockpit controls",
+            UiScheme::CupertinoCraft => {
+                "Translucent macOS chrome, centered Omni-bar & capsule tabs"
+            }
+            UiScheme::FloatingBento => "Separated floating islands, focus halo & Bento home",
         }
     }
 }
@@ -144,18 +146,19 @@ pub fn palette(skin: ThemeSkin, dark: bool) -> Palette {
 /// Build the palette for `skin`, `dark`, and `scheme`.
 pub fn palette_for(skin: ThemeSkin, dark: bool, scheme: UiScheme) -> Palette {
     // 56 palettes (4 schemes × 7 skins × 2 modes); derive once, then index.
+    debug_assert_eq!(UiScheme::ALL[scheme as usize], scheme);
     static CACHE: std::sync::LazyLock<Vec<Palette>> = std::sync::LazyLock::new(|| {
         UiScheme::ALL
             .into_iter()
             .flat_map(|scheme| {
-                ThemeSkin::ALL
-                    .into_iter()
-                    .flat_map(move |skin| [compute(skin, true, scheme), compute(skin, false, scheme)])
+                ThemeSkin::ALL.into_iter().flat_map(move |skin| {
+                    [compute(skin, true, scheme), compute(skin, false, scheme)]
+                })
             })
             .collect()
     });
-    let idx = ((scheme as usize * ThemeSkin::ALL.len()) + skin as usize) * 2
-        + if dark { 0 } else { 1 };
+    let idx =
+        ((scheme as usize * ThemeSkin::ALL.len()) + skin as usize) * 2 + if dark { 0 } else { 1 };
     CACHE[idx]
 }
 
@@ -445,7 +448,14 @@ fn build(seed: ModeSpec, dark: bool, scheme: UiScheme) -> Palette {
     );
 
     let text = fit(
-        neutral(text_l, if scheme == UiScheme::InkSanctuary { 0.008 } else { 0.004 }),
+        neutral(
+            text_l,
+            if scheme == UiScheme::InkSanctuary {
+                0.008
+            } else {
+                0.004
+            },
+        ),
         editor_bg,
         if dark { 9.0 } else { 11.5 },
         dark,
@@ -467,7 +477,11 @@ fn build(seed: ModeSpec, dark: bool, scheme: UiScheme) -> Palette {
     );
     let text_bright = if dark {
         if scheme == UiScheme::InkSanctuary {
-            lch_color(Lch { l: 0.955, c: 0.006, h: seed.hue })
+            lch_color(Lch {
+                l: 0.955,
+                c: 0.006,
+                h: seed.hue,
+            })
         } else {
             Color32::from_rgb(0xff, 0xff, 0xff)
         }
@@ -488,9 +502,17 @@ fn build(seed: ModeSpec, dark: bool, scheme: UiScheme) -> Palette {
 
     let semantic = |h: f32, min: f32, cap: f32| {
         let l = if dark { 0.72 } else { 0.50 };
-        let hue = if !dark && (h - 75.0).abs() < 1.0 { 56.0 } else { h };
+        let hue = if !dark && (h - 75.0).abs() < 1.0 {
+            56.0
+        } else {
+            h
+        };
         let c = if scheme == UiScheme::InkSanctuary {
-            if dark { 0.115 } else { 0.150 }
+            if dark {
+                0.115
+            } else {
+                0.150
+            }
         } else if dark {
             0.14
         } else {
@@ -521,7 +543,11 @@ fn build(seed: ModeSpec, dark: bool, scheme: UiScheme) -> Palette {
     // number terracotta/amber. Light mode boosts chroma so mineral inks never
     // collapse into near-monochrome charcoal when fitted for WCAG contrast.
     let syntax_c = if scheme == UiScheme::InkSanctuary {
-        if dark { 0.100 } else { 0.145 }
+        if dark {
+            0.100
+        } else {
+            0.145
+        }
     } else if dark {
         0.12
     } else {
@@ -545,7 +571,11 @@ fn build(seed: ModeSpec, dark: bool, scheme: UiScheme) -> Palette {
     let tok_type = syntax(252.0, 4.8, 0.28);
     let tok_str = syntax(148.0, 4.8, 0.28);
     let tok_num = syntax(if dark { 70.0 } else { 42.0 }, 4.8, 0.28);
-    let tok_fn = if dark { tok_type } else { syntax(224.0, 4.8, 0.28) };
+    let tok_fn = if dark {
+        tok_type
+    } else {
+        syntax(224.0, 4.8, 0.28)
+    };
     let tok_com = fit(
         mix(text3, editor_bg, if dark { 0.10 } else { 0.12 }),
         editor_bg,

@@ -255,6 +255,18 @@ pub fn diff_commits(root: &Path, from_spec: &str, to_spec: &str, path: &str) -> 
     ))
 }
 
+/// Read the raw file bytes of `path` at commit `commit_spec`.
+pub fn revision_file_bytes(root: &Path, commit_spec: &str, path: &str) -> Result<Vec<u8>> {
+    validate_repo_path(path)?;
+    let repo = discover(root)?;
+    let commit_id = resolve_commit(&repo, commit_spec)?;
+    let map = commit_tree_map(&repo, commit_id)?;
+    let entry = map
+        .get(path)
+        .ok_or_else(|| anyhow::anyhow!("{path} is not present in {commit_spec}"))?;
+    blob_bytes(&repo, entry.oid)
+}
+
 pub fn diff_ref_worktree(root: &Path, ref_spec: &str, path: &str) -> Result<FileDiff> {
     let repo = discover(root)?;
     let workdir = workdir(&repo)?;
@@ -263,8 +275,7 @@ pub fn diff_ref_worktree(root: &Path, ref_spec: &str, path: &str) -> Result<File
     let mut filters = FilterContext::new(&repo)?;
     if !path.is_empty() {
         validate_repo_path(path)?;
-        let (diff, _) =
-            diff_ref_worktree_path(&repo, &workdir, &ref_map, path, &mut filters)?;
+        let (diff, _) = diff_ref_worktree_path(&repo, &workdir, &ref_map, path, &mut filters)?;
         return Ok(diff);
     }
 

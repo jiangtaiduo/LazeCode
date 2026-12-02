@@ -202,11 +202,8 @@ pub fn row_response(
     } else {
         let t = hover_t(ui, scope_id.with("hov"), response.hovered());
         if t > 0.01 {
-            ui.painter().rect_filled(
-                rect,
-                egui::CornerRadius::same(r),
-                p.hover.gamma_multiply(t),
-            );
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(r), p.hover.gamma_multiply(t));
         }
     }
     response
@@ -410,7 +407,14 @@ pub fn secondary_button(
     ui.painter().rect_stroke(
         rect,
         egui::CornerRadius::same(r),
-        Stroke::new(1.0, if response.hovered() { p.border_strong } else { p.border }),
+        Stroke::new(
+            1.0,
+            if response.hovered() {
+                p.border_strong
+            } else {
+                p.border
+            },
+        ),
         StrokeKind::Inside,
     );
     let mut text_rect = rect;
@@ -514,11 +518,8 @@ pub fn icon_button(ui: &mut Ui, rect: Rect, icon: Icon, active: bool, theme: &Th
             },
         );
     } else if t > 0.01 {
-        ui.painter().rect_filled(
-            rect,
-            egui::CornerRadius::same(r),
-            p.hover.gamma_multiply(t),
-        );
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(r), p.hover.gamma_multiply(t));
     }
     let color = if active {
         if theme.style.duotone_icons {
@@ -621,6 +622,70 @@ pub fn project_badge_colors(tone: Color32, theme: &Theme) -> (Color32, Color32) 
     }
 }
 
+/// Linearly interpolate two colors in sRGB space (`t` clamped to `[0, 1]`).
+pub fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let lerp =
+        |u: u8, v: u8| -> u8 { (u as f32 * inv + v as f32 * t).round().clamp(0.0, 255.0) as u8 };
+    Color32::from_rgba_unmultiplied(
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+        lerp(a.a(), b.a()),
+    )
+}
+
+fn rgb_hue_chroma(color: Color32) -> (f32, u8) {
+    let r = color.r();
+    let g = color.g();
+    let b = color.b();
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let chroma = max.saturating_sub(min);
+    if chroma == 0 {
+        return (0.0, 0);
+    }
+    let d = chroma as f32;
+    let hue = if max == r {
+        60.0 * (((g as f32 - b as f32) / d).rem_euclid(6.0))
+    } else if max == g {
+        60.0 * ((b as f32 - r as f32) / d + 2.0)
+    } else {
+        60.0 * ((r as f32 - g as f32) / d + 4.0)
+    };
+    (hue, chroma)
+}
+
+/// Accent color for active PTY streaming indicators across the rail and console
+/// sidebar. Falls back to `p.amber` when the active theme's `p.accent` sits in
+/// the same green hue band as `p.running`, preserving visual separation between
+/// "live output" and "steady foreground process".
+pub fn output_stream_color(p: &crate::theme::Palette) -> Color32 {
+    let (h_a, c_a) = rgb_hue_chroma(p.accent);
+    let (h_r, c_r) = rgb_hue_chroma(p.running);
+    if c_a >= 20 && c_r >= 20 {
+        let diff = (h_a - h_r).abs();
+        let angular = diff.min(360.0 - diff);
+        if angular < 48.0 {
+            return p.amber;
+        }
+    }
+    p.accent
+}
+
+/// Compact elapsed duration label shared by the console sidebar, project tooltips
+/// and rail context menu.
+pub fn format_elapsed(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h {:02}m", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
 /// Pick white or dark ink with crisp legibility over an arbitrary saturated fill.
 pub fn contrast_ink_on(fill: Color32) -> Color32 {
     let luma = 0.2126 * fill.r() as f32 + 0.7152 * fill.g() as f32 + 0.0722 * fill.b() as f32;
@@ -628,5 +693,113 @@ pub fn contrast_ink_on(fill: Color32) -> Color32 {
         Color32::from_rgb(0x11, 0x14, 0x1a)
     } else {
         Color32::WHITE
+    }
+}
+
+pub(crate) const CURSOR_BLINK_HALF_PERIOD_SECS: f64 = 0.53;
+
+/// True when the active root viewport holds OS focus (`ViewportInfo` + `InputState`).
+pub(crate) fn window_focused(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().focused.unwrap_or(true) && i.focused)
+}
+
+/// Compute `(visible, delay_until_next_edge)` for a cursor that stays solid
+/// during `0..0.53s` after activity and then alternates cleanly every `0.53s`
+/// without phase drift or beating.
+pub(crate) fn cursor_blink_state(age_secs: f64) -> (bool, std::time::Duration) {
+    let age = age_secs.max(0.0);
+    let step = (age / CURSOR_BLINK_HALF_PERIOD_SECS).floor() as u64;
+    let visible = step.is_multiple_of(2);
+    let next_edge = (step + 1) as f64 * CURSOR_BLINK_HALF_PERIOD_SECS;
+    let remaining = (next_edge - age).max(0.004);
+    let delay = std::time::Duration::from_secs_f64(remaining) + std::time::Duration::from_millis(2);
+    (visible, delay)
+}
+
+/// Update horizontal tab-strip drag reordering and draw the insertion indicator.
+/// Returns `(completed_reorder: Option<(tab_id, target_slot)>, is_actively_dragging)`.
+pub(crate) fn finish_or_paint_tab_drag(
+    ui: &mut Ui,
+    drag: &mut Option<crate::runtime::TabDragState>,
+    tab_rects: &[(u64, Rect)],
+    clip_y: std::ops::RangeInclusive<f32>,
+    accent: Color32,
+) -> (Option<(u64, usize)>, bool) {
+    let Some(mut state) = *drag else {
+        return (None, false);
+    };
+    let Some((from_idx, &(_, dragged_rect))) = tab_rects
+        .iter()
+        .enumerate()
+        .find(|(_, (id, _))| *id == state.tab_id)
+    else {
+        *drag = None;
+        return (None, false);
+    };
+    let pointer_pos = ui
+        .input(|i| i.pointer.latest_pos())
+        .unwrap_or(state.start_pos);
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    if !state.active && (pointer_pos.x - state.start_pos.x).abs() >= 5.0 {
+        state.active = true;
+    }
+    if !primary_down {
+        let was_active = state.active;
+        let result = if was_active {
+            let (slot, _) = tab_drop_slot(tab_rects, pointer_pos.x);
+            Some((state.tab_id, slot))
+        } else {
+            None
+        };
+        *drag = None;
+        return (result, was_active);
+    }
+    *drag = Some(state);
+    if !state.active {
+        return (None, false);
+    }
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    let (slot, line_x) = tab_drop_slot(tab_rects, pointer_pos.x);
+    ui.painter().rect_stroke(
+        dragged_rect.shrink(1.0),
+        egui::CornerRadius::same(4),
+        Stroke::new(1.0, accent.gamma_multiply(0.55)),
+        StrokeKind::Inside,
+    );
+    if slot != from_idx && slot != from_idx + 1 {
+        ui.painter().vline(line_x, clip_y, Stroke::new(2.0, accent));
+    }
+    (None, true)
+}
+
+fn tab_drop_slot(tab_rects: &[(u64, Rect)], pointer_x: f32) -> (usize, f32) {
+    for (idx, (_, rect)) in tab_rects.iter().enumerate() {
+        if pointer_x < rect.center().x {
+            return (idx, rect.left());
+        }
+    }
+    let end_x = tab_rects.last().map_or(pointer_x, |(_, r)| r.right());
+    (tab_rects.len(), end_x)
+}
+
+#[cfg(test)]
+mod widget_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_blink_state_alternates_cleanly_at_half_period() {
+        let (vis0, delay0) = cursor_blink_state(0.0);
+        assert!(vis0);
+        assert_eq!(delay0.as_millis(), 532);
+
+        let (vis_mid, _) = cursor_blink_state(0.25);
+        assert!(vis_mid);
+
+        let (vis_off, delay_off) = cursor_blink_state(0.535);
+        assert!(!vis_off);
+        assert!(delay_off.as_millis() >= 525 && delay_off.as_millis() <= 532);
+
+        let (vis_on2, _) = cursor_blink_state(1.065);
+        assert!(vis_on2);
     }
 }

@@ -1,0 +1,1306 @@
+//! Regressions for tab bar wheel/drag, Compare Branches context menus,
+//! cross-region focus clearing (Option 5A), and cursor blink scheduling.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use egui::{
+    vec2, Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect,
+    TouchPhase, Vec2, ViewportId, ViewportInfo,
+};
+use lazecode_core::{
+    AppModel, Command, CompareBranchesState, CompareDetail, GitSubtab, PanelTab, ProjectState,
+    Settings, SidebarView, UiState,
+};
+use lazecode_git::{
+    BranchInfo, Change, ChangeKind, CommitInfo, CompareBranches, CompareFile, RepoSnapshot,
+};
+use lazecode_terminal::{CursorShape, CursorView, SessionKind, Snapshot};
+use lazecode_ui::runtime::{ActiveListRegion, CommitTab, MenuKind};
+use lazecode_ui::{app_ui, install_fonts, UiRuntime};
+
+const W: f32 = 1440.0;
+const H: f32 = 900.0;
+const SCALE: f32 = 2.0;
+
+fn base_model(settings: &Settings) -> AppModel {
+    AppModel {
+        settings: settings.clone(),
+        projects: Vec::new(),
+        active_project: None,
+        ui: UiState::default(),
+        toasts: Vec::new(),
+        recent: Vec::new(),
+        recent_files: Vec::new(),
+        commands: Vec::new(),
+        notifier: None,
+        lsp: lazecode_core::LspManager::new(false, None),
+        should_quit: false,
+        version: "test",
+        favorite_branches: HashSet::new(),
+        git_cmd_log: Vec::new(),
+    }
+}
+
+fn temp_repo(tag: &str, files: &[(&str, &str)]) -> (Settings, PathBuf, AppModel) {
+    let dir = std::env::temp_dir().join(format!(
+        "lazecode-ux-reg-{tag}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    for (rel, content) in files {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&path, content).expect("write test file");
+    }
+    let settings = Settings {
+        lsp_enabled: false,
+        ..Settings::default()
+    };
+    let mut model = base_model(&settings);
+    let project = ProjectState::open(dir.clone(), &settings, None).expect("open project");
+    model.projects.push(project);
+    model.active_project = Some(0);
+    (settings, dir, model)
+}
+
+fn draw_frame(
+    ctx: &egui::Context,
+    model: &mut AppModel,
+    rt: &mut UiRuntime,
+    events: Vec<Event>,
+    t: f64,
+    focused: bool,
+) -> (egui::Id, egui::FullOutput) {
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H));
+    let mut viewports = egui::ViewportIdMap::default();
+    viewports.insert(
+        ViewportId::ROOT,
+        ViewportInfo {
+            native_pixels_per_point: Some(SCALE),
+            inner_rect: Some(rect),
+            outer_rect: Some(rect),
+            focused: Some(focused),
+            ..Default::default()
+        },
+    );
+    let mut root_scope = egui::Id::NULL;
+    let mut output = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(rect),
+            viewports,
+            time: Some(t),
+            events,
+            ..Default::default()
+        },
+        |ui| {
+            root_scope = ui.scope_id();
+            app_ui::draw(ui, model, rt);
+        },
+    );
+    output.textures_delta.clear();
+    (root_scope, output)
+}
+
+fn text_positions(output: &egui::FullOutput) -> Vec<(String, Pos2, Rect)> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<(String, Pos2, Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let rect = text.visual_bounding_rect();
+                out.push((text.galley.text().to_string(), text.pos, rect));
+            }
+            egui::Shape::Vec(list) => {
+                for s in list {
+                    walk(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
+}
+
+fn find_text_center(output: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+    text_positions(output)
+        .into_iter()
+        .find(|(text, _, _)| text == needle)
+        .map(|(_, pos, rect)| {
+            if rect.width() > 0.0 && rect.height() > 0.0 {
+                rect.center()
+            } else {
+                pos + vec2(12.0, 6.0)
+            }
+        })
+}
+
+fn find_text_in_rect(
+    output: &egui::FullOutput,
+    bounds: Rect,
+    needle: &str,
+) -> Option<(Pos2, Rect)> {
+    text_positions(output)
+        .into_iter()
+        .find(|(text, pos, rect)| {
+            let center = if rect.width() > 0.0 && rect.height() > 0.0 {
+                rect.center()
+            } else {
+                *pos + vec2(12.0, 6.0)
+            };
+            bounds.contains(center) && text.contains(needle)
+        })
+        .map(|(_, pos, rect)| {
+            let center = if rect.width() > 0.0 && rect.height() > 0.0 {
+                rect.center()
+            } else {
+                pos + vec2(12.0, 6.0)
+            };
+            (center, rect)
+        })
+}
+
+fn find_text_containing(output: &egui::FullOutput, needle: &str) -> Option<(Pos2, Rect)> {
+    text_positions(output)
+        .into_iter()
+        .find(|(text, _, _)| text.contains(needle))
+        .map(|(_, pos, rect)| {
+            let center = if rect.width() > 0.0 && rect.height() > 0.0 {
+                rect.center()
+            } else {
+                pos + vec2(12.0, 6.0)
+            };
+            (center, rect)
+        })
+}
+
+fn region_scroll_id(root_scope: egui::Id, region: &'static str, area: egui::IdSalt) -> egui::Id {
+    root_scope.with(egui::IdSalt::new(region)).with(area)
+}
+
+fn scroll_offset_x(ctx: &egui::Context, id: egui::Id) -> f32 {
+    egui::scroll_area::State::load(ctx, id)
+        .expect("horizontal scroll state")
+        .clamped_offset()
+        .x
+}
+
+fn click_at(pos: Pos2, button: PointerButton) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(pos),
+        Event::PointerButton {
+            pos,
+            button,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        },
+        Event::PointerButton {
+            pos,
+            button,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        },
+    ]
+}
+
+fn wheel_at(pos: Pos2, delta: Vec2) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(pos),
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta,
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        },
+    ]
+}
+
+#[test]
+fn editor_tabbar_scrolls_without_shift_and_does_not_snap_back() {
+    let files: Vec<(String, String)> = (0..18)
+        .map(|i| {
+            (
+                format!("module_file_{i:02}.rs"),
+                format!("pub fn f{i}() {{}}\n"),
+            )
+        })
+        .collect();
+    let file_refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let (settings, dir, mut model) = temp_repo("editor-tab-wheel", &file_refs);
+    for (rel, _) in &files {
+        model.projects[0]
+            .open_file(dir.join(rel), &settings)
+            .expect("open file tab");
+    }
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+
+    let (root_scope, _) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
+    for step in 1..=10 {
+        let _ = draw_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            Vec::new(),
+            0.5 + step as f64 * 0.05,
+            true,
+        );
+    }
+    let scroll_id = region_scroll_id(
+        root_scope,
+        "editor-tabbar-scroll-region",
+        egui::IdSalt::new(("editor-tabs-scroll", 0usize)),
+    );
+    let initial_x = scroll_offset_x(&ctx, scroll_id);
+    assert!(
+        initial_x > 100.0,
+        "active rightmost tab must start scrolled right; got x={initial_x}"
+    );
+
+    let layout = app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
+    let bar_hover = Pos2::new(layout.editor.center().x, layout.editor.top() + 14.0);
+    for step in 0..8 {
+        let t = 1.1 + step as f64 * 0.05;
+        let _ = draw_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            wheel_at(bar_hover, vec2(0.0, 3.0)),
+            t,
+            true,
+        );
+    }
+    let scrolled_x = scroll_offset_x(&ctx, scroll_id);
+    assert!(
+        scrolled_x < initial_x - 20.0,
+        "plain mouse wheel must scroll editor tab bar horizontally without Shift ({initial_x} -> {scrolled_x})"
+    );
+
+    // Subsequent idle frames let smooth wheel deceleration settle and must NOT
+    // snap the scroll offset back toward the active rightmost tab.
+    for step in 0..8 {
+        let _ = draw_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            Vec::new(),
+            1.6 + step as f64 * 0.05,
+            true,
+        );
+    }
+    let settled_x = scroll_offset_x(&ctx, scroll_id);
+    assert!(
+        settled_x <= scrolled_x + 1.0 && settled_x < initial_x - 20.0,
+        "editor tab bar snapped back toward right ({initial_x} -> {scrolled_x} -> {settled_x})"
+    );
+    for step in 0..5 {
+        let _ = draw_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            Vec::new(),
+            2.1 + step as f64 * 0.05,
+            true,
+        );
+    }
+    let steady_x = scroll_offset_x(&ctx, scroll_id);
+    assert!(
+        (steady_x - settled_x).abs() < 1.0,
+        "editor tab bar shifted unexpectedly after settling ({settled_x} -> {steady_x})"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn terminal_tabbar_scrolls_without_shift_and_does_not_snap_back() {
+    let (settings, dir, mut model) = temp_repo("term-tab-wheel", &[("a.rs", "fn main() {}\n")]);
+    model.ui.terminal_visible = true;
+    for i in 0..11 {
+        model.projects[0]
+            .open_terminal(
+                None,
+                Some(format!("TermLongTitleForScrollTest-{i:02}")),
+                SessionKind::Shell,
+                &settings,
+                None,
+            )
+            .expect("open terminal tab");
+    }
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+
+    let (root_scope, _) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
+    for step in 1..=10 {
+        let _ = draw_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            Vec::new(),
+            0.5 + step as f64 * 0.05,
+            true,
+        );
+    }
+    let scroll_id = region_scroll_id(
+        root_scope,
+        "term-tabbar-scroll-region",
+        egui::IdSalt::new(("term-tabs-scroll", 0usize)),
+    );
+    let initial_x = scroll_offset_x(&ctx, scroll_id);
+    assert!(
+        initial_x > 100.0,
+        "overflowing terminal tabs must start scrolled right to active tab; got x={initial_x}"
+    );
+
+    let layout = app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
+    let dock = layout.terminal_dock.expect("terminal dock");
+    let header_hover = Pos2::new(dock.left() + dock.width() * 0.35, dock.top() + 14.0);
+    for step in 0..8 {
+        let t = 1.1 + step as f64 * 0.05;
+        let _ = draw_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            wheel_at(header_hover, vec2(0.0, 3.0)),
+            t,
+            true,
+        );
+    }
+    let scrolled_x = scroll_offset_x(&ctx, scroll_id);
+    assert!(
+        scrolled_x < initial_x - 20.0,
+        "plain wheel must scroll terminal tabs horizontally without Shift ({initial_x} -> {scrolled_x})"
+    );
+
+    for step in 0..8 {
+        let _ = draw_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            Vec::new(),
+            1.6 + step as f64 * 0.05,
+            true,
+        );
+    }
+    let settled_x = scroll_offset_x(&ctx, scroll_id);
+    assert!(
+        settled_x <= scrolled_x + 1.0 && settled_x < initial_x - 20.0,
+        "terminal tab bar snapped back toward right ({initial_x} -> {scrolled_x} -> {settled_x})"
+    );
+    for step in 0..5 {
+        let _ = draw_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            Vec::new(),
+            2.1 + step as f64 * 0.05,
+            true,
+        );
+    }
+    let steady_x = scroll_offset_x(&ctx, scroll_id);
+    assert!(
+        (steady_x - settled_x).abs() < 1.0,
+        "terminal tab bar shifted unexpectedly after settling ({settled_x} -> {steady_x})"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn drag_to_reorder_editor_and_terminal_tabs() {
+    let (settings, dir, mut model) =
+        temp_repo("tab-drag", &[("a.rs", "a"), ("b.rs", "b"), ("c.rs", "c")]);
+    for rel in ["a.rs", "b.rs", "c.rs"] {
+        model.projects[0]
+            .open_file(dir.join(rel), &settings)
+            .expect("open editor tab");
+    }
+    model.ui.terminal_visible = true;
+    for label in ["t1", "t2", "t3"] {
+        model.projects[0]
+            .open_terminal(
+                None,
+                Some(label.to_string()),
+                SessionKind::Shell,
+                &settings,
+                None,
+            )
+            .expect("open terminal tab");
+    }
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    let (_, out0) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
+    let layout = app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
+    let editor_tabbar =
+        Rect::from_min_size(layout.editor.min, Vec2::new(layout.editor.width(), 44.0));
+    let dock = layout.terminal_dock.expect("terminal dock");
+    let term_tabbar = Rect::from_min_size(dock.min, Vec2::new(dock.width(), 32.0));
+
+    // Drag editor tab "a.rs" past "c.rs".
+    let (a_pos, _) = find_text_in_rect(&out0, editor_tabbar, "a.rs").expect("a.rs tab label");
+    let (c_pos, _) = find_text_in_rect(&out0, editor_tabbar, "c.rs").expect("c.rs tab label");
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![
+            Event::PointerMoved(a_pos),
+            Event::PointerButton {
+                pos: a_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        0.53,
+        true,
+    );
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::PointerMoved(Pos2::new(a_pos.x + 12.0, a_pos.y))],
+        0.56,
+        true,
+    );
+    let drag_end = Pos2::new(c_pos.x + 60.0, a_pos.y);
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::PointerMoved(drag_end)],
+        0.59,
+        true,
+    );
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::PointerButton {
+            pos: drag_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        0.62,
+        true,
+    );
+    let editor_order: Vec<String> = model.projects[0]
+        .active_worktree_tabs()
+        .map(|t| t.title().to_string())
+        .collect();
+    assert_eq!(editor_order, vec!["b.rs", "c.rs", "a.rs"]);
+
+    // Drag terminal tab "t1" past "t3".
+    let (_, out1) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.65, true);
+    let (t1_pos, _) = find_text_in_rect(&out1, term_tabbar, "t1").expect("t1 label");
+    let (t3_pos, _) = find_text_in_rect(&out1, term_tabbar, "t3").expect("t3 label");
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![
+            Event::PointerMoved(t1_pos),
+            Event::PointerButton {
+                pos: t1_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        0.68,
+        true,
+    );
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::PointerMoved(Pos2::new(t1_pos.x + 12.0, t1_pos.y))],
+        0.71,
+        true,
+    );
+    let t_end = Pos2::new(t3_pos.x + 60.0, t1_pos.y);
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::PointerMoved(t_end)],
+        0.74,
+        true,
+    );
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::PointerButton {
+            pos: t_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        0.77,
+        true,
+    );
+    let term_order: Vec<String> = model.projects[0]
+        .active_worktree()
+        .terminals
+        .iter()
+        .map(|t| t.title().to_string())
+        .collect();
+    assert_eq!(
+        &term_order[term_order.len().saturating_sub(3)..],
+        ["t2", "t3", "t1"]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compare_branches_context_menus_support_commit_actions_show_in_log_and_single_commit_get_revision(
+) {
+    let (settings, dir, mut model) = temp_repo("cb-ctx", &[("src/lib.rs", "pub fn x() {}\n")]);
+    model.ui.sidebar_visible = false;
+    model.ui.panel_visible = false;
+
+    let c1_id = "1111111111111111111111111111111111111111".to_string();
+    let c2_id = "2222222222222222222222222222222222222222".to_string();
+    let c1 = CommitInfo {
+        id: c1_id.clone(),
+        short: "1111111".to_string(),
+        message: "feat: first compare commit".to_string(),
+        body: String::new(),
+        author: "Alice".to_string(),
+        email: "alice@example.com".to_string(),
+        time: 1_700_000_100,
+        parents: vec![c2_id.clone()],
+        in_head: Some(true),
+        refs: Vec::new(),
+        lane: 0,
+        lane_count: 1,
+        edges: Vec::new(),
+    };
+    let c2 = CommitInfo {
+        id: c2_id.clone(),
+        short: "2222222".to_string(),
+        message: "fix: second compare commit".to_string(),
+        body: String::new(),
+        author: "Bob".to_string(),
+        email: "bob@example.com".to_string(),
+        time: 1_700_000_000,
+        parents: vec![],
+        in_head: Some(true),
+        refs: Vec::new(),
+        lane: 0,
+        lane_count: 1,
+        edges: Vec::new(),
+    };
+    model.projects[0].log = vec![c1.clone(), c2.clone()];
+
+    let compare_tab = model.projects[0].open_compare_branches(
+        "feat".to_string(),
+        "main".to_string(),
+        "Compare: feat and main".to_string(),
+    );
+    model.ui.compare_branches = CompareBranchesState {
+        root: model.projects[0].active_root().to_path_buf(),
+        left_ref: "feat".to_string(),
+        right_ref: "main".to_string(),
+        sides: Some(CompareBranches {
+            left: lazecode_git::CompareSide {
+                commits: vec![c1.clone(), c2.clone()],
+                truncated: false,
+                files: vec![CompareFile {
+                    path: "src/lib.rs".to_string(),
+                    status: 'M',
+                    additions: 3,
+                    deletions: 1,
+                }],
+            },
+            right: Default::default(),
+            merge_base: Some(c2_id.clone()),
+        }),
+        ..Default::default()
+    };
+    model.ui.compare_branches.left_view.selected = vec![c1_id.clone()];
+    model.ui.compare_branches.left_view.anchor = Some(c1_id.clone());
+    model.ui.compare_branches.left_view.detail = Some(CompareDetail {
+        key: format!("c:{c1_id}"),
+        loading: false,
+        error: None,
+        files: vec![CompareFile {
+            path: "src/lib.rs".to_string(),
+            status: 'M',
+            additions: 3,
+            deletions: 1,
+        }],
+    });
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    let (_, out0) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
+
+    // 1. Right-click a single commit row and trigger "Show in Git Log".
+    let (commit_pos, _) =
+        find_text_containing(&out0, "feat: first compare commit").expect("left commit row");
+    let (_, out1) = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(commit_pos, PointerButton::Secondary),
+        0.55,
+        true,
+    );
+    assert!(matches!(
+        rt.menu.as_ref().map(|m| m.kind),
+        Some(MenuKind::CompareBranchCommitMenu { side: 0, .. })
+    ));
+    let show_in_log_pos = find_text_center(&out1, "Show in Git Log")
+        .or_else(|| find_text_center(&out1, "在 Git 日志中显示"))
+        .expect("Show in Git Log menu row");
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(show_in_log_pos, PointerButton::Primary),
+        0.60,
+        true,
+    );
+    assert!(model.ui.panel_visible);
+    assert_eq!(model.ui.panel_tab, PanelTab::Git);
+    assert_eq!(model.ui.git_subtab, GitSubtab::Log);
+    assert_eq!(
+        model.projects[0].selected_commit.as_deref(),
+        Some(c1_id.as_str())
+    );
+    assert_eq!(rt.active_list_region, Some(ActiveListRegion::GitLogCommits));
+
+    // Re-focus Compare Branches tab to test details file tree menu.
+    model.projects[0].active_tab = Some(compare_tab);
+    model.ui.panel_visible = false;
+    model.commands.clear();
+    let (_, out2) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.65, true);
+
+    // 2. Single-commit selection: "Get from Revision" is enabled and queues GetFileFromRevision.
+    let (file_pos, _) = find_text_containing(&out2, "lib.rs").expect("detail file row");
+    let (_, out3) = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(file_pos, PointerButton::Secondary),
+        0.70,
+        true,
+    );
+    assert!(matches!(
+        rt.menu.as_ref().map(|m| m.kind),
+        Some(MenuKind::CompareBranchFileMenu { side: 0, .. })
+    ));
+    let get_rev_pos = find_text_center(&out3, "Get from Revision")
+        .or_else(|| find_text_center(&out3, "获取此版本"))
+        .expect("Get from Revision row");
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(get_rev_pos, PointerButton::Primary),
+        0.75,
+        true,
+    );
+    assert!(
+        model.commands.iter().any(|cmd| matches!(
+            cmd,
+            Command::GetFileFromRevision { path, revision } if path == "src/lib.rs" && revision == &c1_id
+        )),
+        "single-commit Get from Revision must queue GetFileFromRevision; got {:?}",
+        model.commands
+    );
+
+    // 3. Multi-commit selection: "Get from Revision" is disabled (no command queued), "Show Diff" queues range diff.
+    model.commands.clear();
+    model.ui.compare_branches.left_view.selected = vec![c1_id.clone(), c2_id.clone()];
+    model.ui.compare_branches.left_view.detail = Some(CompareDetail {
+        key: format!("r:4b825dc642cb6eb9a060e54bf8d69288fbee4904..{c1_id}"),
+        loading: false,
+        error: None,
+        files: vec![CompareFile {
+            path: "src/lib.rs".to_string(),
+            status: 'M',
+            additions: 3,
+            deletions: 1,
+        }],
+    });
+    let (_, out4) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.80, true);
+    let (file_pos2, _) = find_text_containing(&out4, "lib.rs").expect("detail file row range");
+    let (_, out5) = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(file_pos2, PointerButton::Secondary),
+        0.85,
+        true,
+    );
+    let get_rev_pos2 = find_text_center(&out5, "Get from Revision")
+        .or_else(|| find_text_center(&out5, "获取此版本"))
+        .expect("disabled Get from Revision row");
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(get_rev_pos2, PointerButton::Primary),
+        0.90,
+        true,
+    );
+    assert!(
+        !model
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, Command::GetFileFromRevision { .. })),
+        "multi-commit Get from Revision must stay disabled"
+    );
+
+    // Re-open right-click and click "Show Diff" -> must queue OpenCompareCommitsDiff.
+    let (_, out6) = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(file_pos2, PointerButton::Secondary),
+        0.95,
+        true,
+    );
+    let show_diff_pos = find_text_center(&out6, "Show Diff")
+        .or_else(|| find_text_center(&out6, "查看差异"))
+        .expect("Show Diff row");
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(show_diff_pos, PointerButton::Primary),
+        1.00,
+        true,
+    );
+    assert!(model.commands.iter().any(|cmd| matches!(
+        cmd,
+        Command::OpenCompareCommitsDiff { path, .. } if path == "src/lib.rs"
+    )));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_region_focus_clears_pure_selections_and_dims_context_lists() {
+    let (settings, dir, mut model) = temp_repo(
+        "cross-focus",
+        &[("alpha.rs", "fn a() {}\n"), ("beta.rs", "fn b() {}\n")],
+    );
+    model.ui.sidebar_visible = true;
+    model.ui.sidebar_view = SidebarView::Files;
+    model.ui.panel_visible = true;
+    model.ui.panel_tab = PanelTab::Git;
+    model.ui.git_subtab = GitSubtab::Log;
+    model.projects[0].active_worktree_mut().git = Some(RepoSnapshot {
+        root: dir.clone(),
+        branch: Some("main".to_string()),
+        detached: false,
+        unborn: false,
+        ahead: 0,
+        behind: 0,
+        changes: vec![Change {
+            path: "alpha.rs".to_string(),
+            staged: Some(ChangeKind::Modified),
+            unstaged: None,
+            untracked: false,
+            conflicted: false,
+            additions: 1,
+            deletions: 0,
+            binary: false,
+        }],
+        ignored_files: Vec::new(),
+        ignored_dirs: Vec::new(),
+        head: None,
+    });
+    model.projects[0].branches = vec![BranchInfo {
+        name: "main".to_string(),
+        full_name: "refs/heads/main".to_string(),
+        remote: false,
+        current: true,
+        target: "111".to_string(),
+        tracking: None,
+        ahead: 0,
+        behind: 0,
+    }];
+    model.projects[0].log = vec![CommitInfo {
+        id: "1111111111111111111111111111111111111111".to_string(),
+        short: "1111111".to_string(),
+        message: "ctx commit".to_string(),
+        body: String::new(),
+        author: "Dev".to_string(),
+        email: "dev@example.com".to_string(),
+        time: 1_700_000_000,
+        parents: vec![],
+        in_head: Some(true),
+        refs: Vec::new(),
+        lane: 0,
+        lane_count: 1,
+        edges: Vec::new(),
+    }];
+    model.projects[0]
+        .open_file(dir.join("beta.rs"), &settings)
+        .expect("open editor");
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+
+    // 1. Click alpha.rs in FilesTree.
+    let (_, out0) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
+    let (alpha_pos, _) = find_text_containing(&out0, "alpha.rs").expect("alpha.rs in tree");
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(alpha_pos, PointerButton::Primary),
+        0.55,
+        true,
+    );
+    assert_eq!(
+        model.ui.tree_selected.as_deref(),
+        Some(Path::new("alpha.rs"))
+    );
+    assert_eq!(rt.active_list_region, Some(ActiveListRegion::FilesTree));
+
+    // 2. Switch to Changes sidebar and click alpha.rs there -> FilesTree selection must clear.
+    model.ui.sidebar_view = SidebarView::Git;
+    model.ui.git_subtab = GitSubtab::Log;
+    rt.commit_tab = CommitTab::Commit;
+    let (_, out1) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.60, true);
+    let (chg_pos, _) = find_text_containing(&out1, "alpha.rs").expect("alpha.rs in changes");
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(chg_pos, PointerButton::Primary),
+        0.65,
+        true,
+    );
+    assert!(model.ui.tree_selection.is_empty());
+    assert_eq!(model.ui.tree_selected, None);
+    assert!(model.projects[0].change_selection.contains("alpha.rs"));
+    assert_eq!(rt.active_list_region, Some(ActiveListRegion::ChangesList));
+
+    // 3. Click commit row in Git Log -> ChangesList selection clears; GitLogCommits holds selected commit.
+    let (commit_pos, _) = find_text_containing(&out1, "ctx commit").expect("git log commit row");
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(commit_pos, PointerButton::Primary),
+        0.70,
+        true,
+    );
+    assert!(model.projects[0].change_selection.is_empty());
+    assert_eq!(
+        model.projects[0].selected_commit.as_deref(),
+        Some("1111111111111111111111111111111111111111")
+    );
+    assert!(rt.list_region_focused(ActiveListRegion::GitLogCommits, true));
+
+    // 4. Click inside Editor -> GitLogCommits stays populated for details pane, but visually unfocuses.
+    let layout = app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
+    let editor_click = Pos2::new(layout.editor.center().x, layout.editor.center().y);
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(editor_click, PointerButton::Primary),
+        0.75,
+        true,
+    );
+    assert_eq!(
+        model.projects[0].selected_commit.as_deref(),
+        Some("1111111111111111111111111111111111111111"),
+        "context-driving commit list must keep selected_commit for details column"
+    );
+    assert!(!rt.list_region_focused(ActiveListRegion::GitLogCommits, true));
+    assert!(rt.list_region_focused(ActiveListRegion::Editor, true));
+
+    // 5. Window unfocused -> even Editor reports list_region_focused == false.
+    assert!(!rt.list_region_focused(ActiveListRegion::Editor, false));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cursor_blink_schedules_precise_edges_and_stops_polling_when_window_unfocused() {
+    let (settings, dir, mut model) = temp_repo("blink", &[("main.rs", "let x = 1;\n")]);
+    let tab_id = model.projects[0]
+        .open_file(dir.join("main.rs"), &settings)
+        .expect("open file");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    rt.set_editor_focus(tab_id);
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.9, true);
+    let layout = app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
+    // Clicking inside the focused editor sets caret timestamp at t=1.0 -> next blink edge at ~1.532s.
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(layout.editor.center(), PointerButton::Primary),
+        1.0,
+        true,
+    );
+    // Move pointer out of editor content so lsp_ui's hover tooltip timer clears.
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::PointerMoved(Pos2::new(5.0, 5.0))],
+        1.02,
+        true,
+    );
+    // Advance past egui's brief post-click animation (83ms) so only the cursor
+    // blink transition edge drives repaint_delay (at t=1.532s => ~282ms remaining).
+    for step in 1..=5 {
+        let _ = draw_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            Vec::new(),
+            1.02 + step as f64 * 0.04,
+            true,
+        );
+    }
+    let (_, out_focused) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 1.25, true);
+    let delay_focused = out_focused
+        .viewport_output
+        .get(&ViewportId::ROOT)
+        .expect("root viewport output")
+        .repaint_delay;
+    assert!(
+        delay_focused >= Duration::from_millis(265) && delay_focused <= Duration::from_millis(300),
+        "expected precise ~282ms remaining blink edge delay, got {delay_focused:?}"
+    );
+
+    // Unfocused window: once blur animation/events settle, editor stops scheduling periodic blink wakeups.
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::WindowFocused(false)],
+        1.6,
+        false,
+    );
+    for step in 1..=4 {
+        let _ = draw_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            Vec::new(),
+            1.6 + step as f64 * 0.04,
+            false,
+        );
+    }
+    let (_, out_unfocused) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 1.80, false);
+    let delay_unfocused = out_unfocused
+        .viewport_output
+        .get(&ViewportId::ROOT)
+        .expect("root viewport output")
+        .repaint_delay;
+    assert!(
+        delay_unfocused >= Duration::from_secs(4),
+        "unfocused editor must not schedule blink repaints, got {delay_unfocused:?}"
+    );
+
+    // Unfocused terminal still paints the steady hollow cursor outline when snapshot has a cursor.
+    let session = lazecode_terminal::spawn(lazecode_terminal::SpawnOptions {
+        cols: 40,
+        rows: 10,
+        cwd: dir.clone(),
+        ..Default::default()
+    })
+    .expect("spawn terminal");
+    let mut snapshot = Snapshot {
+        rows: 10,
+        cols: 40,
+        cursor: Some(CursorView {
+            row: 2,
+            col: 4,
+            shape: CursorShape::Block,
+            blinking: true,
+        }),
+        ..Default::default()
+    };
+    let mut selection = None;
+    let mut search = lazecode_ui::runtime::TermSearchState::default();
+    let mut resize = lazecode_ui::runtime::TermResizeGate::default();
+    let mut preedit = String::new();
+    let mut wheel = 0.0;
+    let mut graphics = lazecode_ui::terminal::GraphicsCache::default();
+    let theme = lazecode_ui::theme::Theme::for_settings(&settings);
+    let term_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 220.0));
+    let raw = RawInput {
+        screen_rect: Some(term_rect),
+        viewports: std::iter::once((
+            ViewportId::ROOT,
+            ViewportInfo {
+                native_pixels_per_point: Some(SCALE),
+                inner_rect: Some(term_rect),
+                outer_rect: Some(term_rect),
+                focused: Some(false),
+                ..Default::default()
+            },
+        ))
+        .collect(),
+        time: Some(2.0),
+        events: vec![Event::WindowFocused(false)],
+        ..Default::default()
+    };
+    let mut out_term = ctx.run_ui(raw, |ui| {
+        lazecode_ui::terminal::draw(
+            ui,
+            &session,
+            &mut snapshot,
+            &mut selection,
+            &mut search,
+            &mut resize,
+            true,
+            &mut preedit,
+            &mut wheel,
+            &mut graphics,
+            false,
+            &theme,
+            term_rect,
+            1,
+            13.0,
+        );
+    });
+    out_term.textures_delta.clear();
+    let has_hollow_outline = out_term.shapes.iter().any(|c| match &c.shape {
+        egui::Shape::Rect(r) => r.stroke.width > 0.0 && r.fill == egui::Color32::TRANSPARENT,
+        egui::Shape::Vec(v) => v.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.fill == egui::Color32::TRANSPARENT)),
+        _ => false,
+    });
+    assert!(
+        has_hollow_outline,
+        "unfocused terminal must draw a steady hollow outline cursor"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn two_project_fixture(tag: &str) -> (Settings, PathBuf, PathBuf, AppModel) {
+    let (settings, dir_a, mut model) = temp_repo(&format!("{tag}-a"), &[("a.rs", "fn a() {}\n")]);
+    let (_, dir_b, mut model_b) = temp_repo(&format!("{tag}-b"), &[("b.rs", "fn b() {}\n")]);
+    let mut proj_b = model_b.projects.remove(0);
+    model.projects[0].name = "Alpha".into();
+    model.projects[0].initials = "AL".into();
+    proj_b.name = "Beta".into();
+    proj_b.initials = "BE".into();
+    model.projects.push(proj_b);
+    model.active_project = Some(0);
+    (settings, dir_a, dir_b, model)
+}
+
+#[test]
+fn output_stream_color_avoids_emerald_running_collision() {
+    for mode in [
+        lazecode_core::ThemeMode::Dark,
+        lazecode_core::ThemeMode::Light,
+    ] {
+        for scheme in lazecode_core::UiScheme::ALL {
+            let tundra_s = Settings {
+                theme: mode,
+                theme_skin: Some(lazecode_core::ThemeSkin::Tundra),
+                ui_scheme: scheme,
+                ..Settings::default()
+            };
+            let tundra = lazecode_ui::theme::Theme::for_settings(&tundra_s);
+            assert_eq!(
+                lazecode_ui::widgets::output_stream_color(&tundra.palette),
+                tundra.palette.amber,
+                "Tundra accent collides with green running hue in {mode:?}/{scheme:?}"
+            );
+
+            let graphite_s = Settings {
+                theme: mode,
+                theme_skin: Some(lazecode_core::ThemeSkin::Graphite),
+                ui_scheme: scheme,
+                ..Settings::default()
+            };
+            let graphite = lazecode_ui::theme::Theme::for_settings(&graphite_s);
+            assert_eq!(
+                lazecode_ui::widgets::output_stream_color(&graphite.palette),
+                graphite.palette.accent,
+                "Graphite accent stays distinct from green in {mode:?}/{scheme:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn project_rail_multi_console_badge_and_direct_jump() {
+    let (settings, dir_a, dir_b, mut model) = two_project_fixture("rail-badge");
+    let pane_steady = model.projects[1]
+        .open_terminal(None, None, SessionKind::Shell, &settings, None)
+        .expect("open steady terminal");
+    let pane_stream = model.projects[1]
+        .open_terminal(None, None, SessionKind::Shell, &settings, None)
+        .expect("open streaming terminal");
+    model.ui.terminal_visible = false;
+
+    let mut rt = UiRuntime::default();
+    rt.terminal_busy.insert(
+        pane_steady,
+        lazecode_ui::runtime::TerminalBusyState {
+            busy: true,
+            outputting: false,
+            commands: vec!["sleep".to_string()],
+            last_output_ms: Some(4_000),
+        },
+    );
+    rt.terminal_busy.insert(
+        pane_stream,
+        lazecode_ui::runtime::TerminalBusyState {
+            busy: true,
+            outputting: true,
+            commands: vec!["cargo build".to_string()],
+            last_output_ms: Some(120),
+        },
+    );
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+
+    let strip_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(72.0, H));
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
+    let (_, out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.6, true);
+    let (badge_pos, _) = find_text_in_rect(&out, strip_rect, "2")
+        .expect("expected multi-console count badge '2' on project rail");
+
+    // Clicking the count badge focuses the project AND jumps directly to the outputting console.
+    let (_, _) = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(badge_pos, PointerButton::Primary),
+        0.7,
+        true,
+    );
+    assert_eq!(model.active_project, Some(1));
+    assert!(model.ui.terminal_visible);
+    assert_eq!(rt.terminal_focus, Some(pane_stream));
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn project_rail_context_menu_lists_and_focuses_active_consoles() {
+    let (settings, dir_a, dir_b, mut model) = two_project_fixture("rail-ctx");
+    let pane_id = model.projects[1]
+        .open_terminal(None, None, SessionKind::Shell, &settings, None)
+        .expect("open background terminal");
+    let initials_b = model.projects[1].initials.clone();
+    model.ui.terminal_visible = false;
+
+    let mut rt = UiRuntime::default();
+    rt.terminal_busy.insert(
+        pane_id,
+        lazecode_ui::runtime::TerminalBusyState {
+            busy: true,
+            outputting: true,
+            commands: vec!["cargo test".to_string()],
+            last_output_ms: Some(80),
+        },
+    );
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+
+    let strip_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(72.0, H));
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
+    let (_, out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.6, true);
+    let (tile_b_pos, _) = find_text_in_rect(&out, strip_rect, &initials_b)
+        .expect("find project B tile in project strip");
+
+    let (_, menu_out) = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(tile_b_pos, PointerButton::Secondary),
+        0.7,
+        true,
+    );
+    let (cmd_row_pos, _) = find_text_containing(&menu_out, "cargo test")
+        .expect("context menu must list active console command");
+
+    let (_, _) = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(cmd_row_pos, PointerButton::Primary),
+        0.8,
+        true,
+    );
+    assert_eq!(model.active_project, Some(1));
+    assert!(model.ui.terminal_visible);
+    assert_eq!(rt.terminal_focus, Some(pane_id));
+    assert!(rt.menu.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn background_project_attention_cleared_on_project_switch() {
+    let (settings, dir_a, dir_b, mut model) = two_project_fixture("rail-attn");
+    let root_b = model.projects[1].root.clone();
+    let initials_b = model.projects[1].initials.clone();
+
+    let mut rt = UiRuntime::default();
+    rt.note_background_terminal_exit(&root_b, Some(101), true);
+    assert_eq!(
+        rt.project_activity(&model.projects[1]).attention,
+        Some(lazecode_ui::runtime::ProjectAttention::Failed)
+    );
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let strip_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(72.0, H));
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
+    let (_, out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.6, true);
+    let (tile_b_pos, _) = find_text_in_rect(&out, strip_rect, &initials_b)
+        .expect("find project B tile in project strip");
+
+    let (_, _) = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        click_at(tile_b_pos, PointerButton::Primary),
+        0.7,
+        true,
+    );
+    assert_eq!(model.active_project, Some(1));
+    assert_eq!(rt.project_attention.get(&root_b), None);
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}

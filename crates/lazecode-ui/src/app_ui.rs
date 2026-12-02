@@ -50,7 +50,11 @@ pub fn compute_layout_for(full: Rect, model: &AppModel, theme: &Theme) -> Layout
 
     if model.ui.zen_mode {
         let status = Rect::from_min_max(pos2(full.left(), full.bottom()), full.max);
-        let pad_x = (gap * 2.0).max(if s.editor_content_pad > 0.0 { 16.0 } else { 0.0 });
+        let pad_x = (gap * 2.0).max(if s.editor_content_pad > 0.0 {
+            16.0
+        } else {
+            0.0
+        });
         let pad_b = pad_x.min(12.0);
         let workspace = Rect::from_min_max(
             pos2(full.left() + pad_x, titlebar.bottom() + pad_b * 0.5),
@@ -260,6 +264,20 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
     // releases that surface's keyboard focus before the click is handled.
     if ui.ctx().input(|input| input.pointer.any_pressed()) {
         if let Some(pos) = ui.ctx().pointer_interact_pos() {
+            let blocked = rt.blocks_input(model)
+                || rt.menu.is_some()
+                || rt.menu_hit_rects.iter().any(|r| r.contains(pos));
+            if !blocked {
+                let on_compare_branches = model
+                    .active_project()
+                    .and_then(|project| project.active_tab.and_then(|id| project.tab_by_id(id)))
+                    .is_some_and(|tab| matches!(tab.kind, lazecode_core::TabKind::Compare(_)));
+                if layout.terminal_dock.is_some_and(|dock| dock.contains(pos)) {
+                    rt.focus_list_region(model, crate::runtime::ActiveListRegion::Terminal);
+                } else if layout.editor.contains(pos) && !on_compare_branches {
+                    rt.focus_list_region(model, crate::runtime::ActiveListRegion::Editor);
+                }
+            }
             if !layout.editor.contains(pos) {
                 rt.editor_focus = None;
                 if let Some(state) = rt.lsp.completion.take() {
@@ -307,9 +325,8 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
         }
         if let Some(sidebar) = layout.sidebar {
             if island_mode {
-                let sb_focus = !editor_focused
-                    && !terminal_focused
-                    && ui.rect_contains_pointer(sidebar);
+                let sb_focus =
+                    !editor_focused && !terminal_focused && ui.rect_contains_pointer(sidebar);
                 paint_island_frame(&painter, sidebar, p.sidebar, sb_focus, &theme);
             } else {
                 painter.rect_filled(sidebar, 0.0, theme.chrome_sidebar());
@@ -338,8 +355,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
     }
     if let Some(panel) = layout.panel {
         if island_mode {
-            let p_focus =
-                !editor_focused && !terminal_focused && ui.rect_contains_pointer(panel);
+            let p_focus = !editor_focused && !terminal_focused && ui.rect_contains_pointer(panel);
             paint_island_frame(&painter, panel, p.panel, p_focus, &theme);
         } else {
             painter.rect_filled(panel, 0.0, p.panel);
@@ -451,8 +467,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
         }
         crate::panel::draw(ui, model, rt, &theme, panel);
         if island_mode {
-            let p_focus =
-                !editor_focused && !terminal_focused && ui.rect_contains_pointer(panel);
+            let p_focus = !editor_focused && !terminal_focused && ui.rect_contains_pointer(panel);
             paint_island_border_overlay(&painter, panel, p_focus, &theme);
         }
     }

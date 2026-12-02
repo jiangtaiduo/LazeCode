@@ -116,19 +116,14 @@ pub fn draw_terminal_dock(
         head.bottom() - 0.5,
         Stroke::new(1.0, p.border_soft),
     );
-    let bar = ui.interact(head, ui.scope_id().with("term-head-bar"), Sense::click());
-    if bar.double_clicked() {
-        model.ui.terminal_maximised = !model.ui.terminal_maximised;
-        model.save_workspace();
-    }
     let Some(index) = model.active_project else {
         draw_empty(ui, theme, rect, "No project open");
         return;
     };
     // 一页一个标签：标题取活动分屏，激活态 = 拥有活动分屏的标签。
+    let active_tab_id = model.projects[index].active_worktree().active_tab_id();
     let tabs: Vec<(u64, String, u64, bool)> = {
         let worktree = model.projects[index].active_worktree();
-        let active_tab = worktree.active_tab_id();
         worktree
             .terminals
             .iter()
@@ -137,124 +132,245 @@ pub fn draw_terminal_dock(
                     tab.id,
                     tab.title().to_string(),
                     tab.active_pane,
-                    Some(tab.id) == active_tab,
+                    Some(tab.id) == active_tab_id,
                 )
             })
             .collect()
     };
 
-    // 页签：底对齐 26px；激活 = 终端底色 + 2px accent 顶边（稳定版 tab-item）。
+    // Reserve right-side action buttons (`Agent`, `Dock`, `Max`, `Close`).
+    let actions_left = head.right() - 106.0;
+    let tab_widths: Vec<f32> = tabs
+        .iter()
+        .map(|(_, title, _, _)| (title.chars().count() as f32 * 7.0 + 54.0).clamp(92.0, 184.0))
+        .collect();
+    let total_tabs_w: f32 = tab_widths.iter().sum::<f32>() + (tabs.len() as f32 * 2.0);
+    let avail_w = (actions_left - (head.left() + 6.0)).max(24.0);
+    let overflow = total_tabs_w + 28.0 > avail_w;
+    let tabs_viewport = Rect::from_min_max(
+        Pos2::new(head.left() + 4.0, head.top()),
+        Pos2::new(
+            (actions_left - if overflow { 28.0 } else { 0.0 }).max(head.left() + 28.0),
+            head.bottom(),
+        ),
+    );
+
+    // 页签：底对齐 26px；支持无 Shift 滚轮横滑、仅切换时揭示以及拖拽重排。
+    let reveal_changed = active_tab_id != rt.last_revealed_terminal_tab;
     let mut close_tab = None;
-    let mut x = head.left() + 6.0;
-    for (id, title, active_pane, is_active) in &tabs {
-        let width = (title.chars().count() as f32 * 6.2 + 46.0).clamp(84.0, 178.0);
-        let tab = Rect::from_min_size(Pos2::new(x, head.bottom() - 26.0), Vec2::new(width, 26.0));
-        let close_rect_inner = Rect::from_center_size(
-            Pos2::new(tab.right() - 12.0, tab.center().y),
-            Vec2::splat(14.0),
-        );
-        let response = ui.interact(
-            Rect::from_min_max(tab.min, Pos2::new(close_rect_inner.left(), tab.max.y)),
-            ui.scope_id().with(("ctab", id)),
-            Sense::click(),
-        );
-        let close_response = ui.interact(
-            close_rect_inner,
-            ui.scope_id().with(("ctab-close", id)),
-            Sense::click(),
-        );
-        if *is_active {
-            if theme.style.pill_tabs {
-                let pill = tab.shrink2(Vec2::new(2.0, 2.0));
-                let cr = egui::CornerRadius::same(theme.style.control_radius);
-                ui.painter().rect_filled(pill, cr, p.terminal_bg);
-                ui.painter().rect_stroke(
-                    pill,
-                    cr,
-                    Stroke::new(1.0, p.border_soft),
-                    StrokeKind::Inside,
+    let mut tab_rects: Vec<(u64, Rect)> = Vec::with_capacity(tabs.len());
+    let mut drag_reorder: Option<(u64, usize)> = None;
+    let mut plus_drawn_inline = false;
+    crate::app_ui::region(ui, tabs_viewport, "term-tabbar-scroll-region", |ui| {
+        ui.style_mut().always_scroll_the_only_direction = true;
+        egui::ScrollArea::horizontal()
+            .id_salt(("term-tabs-scroll", index))
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                let inline_plus_w = if overflow { 0.0 } else { 28.0 };
+                let content_w = (total_tabs_w + inline_plus_w + 4.0).max(tabs_viewport.width());
+                let (canvas, _) = ui.allocate_exact_size(
+                    Vec2::new(content_w, tabs_viewport.height()),
+                    Sense::hover(),
                 );
-            } else {
-                ui.painter().rect_filled(
-                    tab,
-                    egui::CornerRadius {
-                        nw: 4,
-                        ne: 4,
-                        se: 0,
-                        sw: 0,
-                    },
-                    p.terminal_bg,
-                );
-                ui.painter().rect_filled(
-                    Rect::from_min_max(tab.min, Pos2::new(tab.right(), tab.top() + 2.0)),
-                    egui::CornerRadius::ZERO,
+                let mut x = canvas.left() + 2.0;
+                for ((id, title, active_pane, is_active), width) in
+                    tabs.iter().zip(tab_widths.iter())
+                {
+                    let tab = Rect::from_min_size(
+                        Pos2::new(x, canvas.bottom() - 26.0),
+                        Vec2::new(*width, 26.0),
+                    );
+                    tab_rects.push((*id, tab));
+                    if *is_active && reveal_changed && !ui.clip_rect().contains_rect(tab) {
+                        ui.scroll_to_rect(tab, None);
+                    }
+                    let close_rect_inner = Rect::from_center_size(
+                        Pos2::new(tab.right() - 12.0, tab.center().y),
+                        Vec2::splat(14.0),
+                    );
+                    let body =
+                        Rect::from_min_max(tab.min, Pos2::new(close_rect_inner.left(), tab.max.y));
+                    let response = ui.interact(
+                        body,
+                        ui.scope_id().with(("ctab", *id)),
+                        Sense::click_and_drag(),
+                    );
+                    let close_response = ui.interact(
+                        close_rect_inner,
+                        ui.scope_id().with(("ctab-close", *id)),
+                        Sense::click(),
+                    );
+                    if response.drag_started_by(egui::PointerButton::Primary)
+                        && !close_response.hovered()
+                        && rt.terminal_tab_drag.is_none()
+                    {
+                        rt.terminal_tab_drag = Some(crate::runtime::TabDragState {
+                            tab_id: *id,
+                            start_pos: response
+                                .interact_pointer_pos()
+                                .unwrap_or_else(|| body.center()),
+                            active: false,
+                        });
+                    }
+                    if *is_active {
+                        if theme.style.pill_tabs {
+                            let pill = tab.shrink2(Vec2::new(2.0, 2.0));
+                            let cr = egui::CornerRadius::same(theme.style.control_radius);
+                            ui.painter().rect_filled(pill, cr, p.terminal_bg);
+                            ui.painter().rect_stroke(
+                                pill,
+                                cr,
+                                Stroke::new(1.0, p.border_soft),
+                                StrokeKind::Inside,
+                            );
+                        } else {
+                            ui.painter().rect_filled(
+                                tab,
+                                egui::CornerRadius {
+                                    nw: 4,
+                                    ne: 4,
+                                    se: 0,
+                                    sw: 0,
+                                },
+                                p.terminal_bg,
+                            );
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    tab.min,
+                                    Pos2::new(tab.right(), tab.top() + 2.0),
+                                ),
+                                egui::CornerRadius::ZERO,
+                                p.accent,
+                            );
+                        }
+                    } else if response.hovered() || close_response.hovered() {
+                        ui.painter().rect_filled(
+                            tab,
+                            egui::CornerRadius::same(theme.style.control_radius.min(5)),
+                            p.hover,
+                        );
+                    }
+                    paint_icon(
+                        ui.painter(),
+                        Rect::from_center_size(
+                            Pos2::new(tab.left() + 14.0, tab.center().y),
+                            Vec2::splat(12.0),
+                        ),
+                        Icon::Terminal,
+                        if *is_active { p.accent } else { p.text3 },
+                    );
+                    text_clipped(
+                        ui.painter(),
+                        Rect::from_min_max(
+                            Pos2::new(tab.left() + 26.0, tab.top()),
+                            Pos2::new(tab.right() - 21.0, tab.bottom()),
+                        ),
+                        title,
+                        FontId::proportional(11.0),
+                        if *is_active { p.text_bright } else { p.text2 },
+                        Align2::LEFT_CENTER,
+                    );
+                    if close_response.hovered() {
+                        ui.painter()
+                            .circle_filled(close_rect_inner.center(), 7.0, p.hover);
+                    }
+                    if close_response.hovered() || *is_active {
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(close_rect_inner.center(), Vec2::splat(10.0)),
+                            Icon::X,
+                            if close_response.hovered() {
+                                p.text_bright
+                            } else {
+                                p.text3
+                            },
+                        );
+                    }
+                    let dragging_now = rt.terminal_tab_drag.is_some_and(|d| d.active);
+                    if close_response.clicked() || response.middle_clicked() {
+                        close_tab = Some(*id);
+                    } else if response.clicked() && !dragging_now {
+                        rt.focus_list_region(model, crate::runtime::ActiveListRegion::Terminal);
+                        model.projects[index].active_worktree_mut().active_terminal =
+                            Some(*active_pane);
+                        rt.set_terminal_focus(*active_pane);
+                        model.ui.terminal_visible = true;
+                    } else if response.secondary_clicked() {
+                        rt.focus_list_region(model, crate::runtime::ActiveListRegion::Terminal);
+                        rt.open_menu(
+                            crate::runtime::MenuKind::TerminalTabContext {
+                                project: index,
+                                tab_id: *id,
+                                terminal_id: *active_pane,
+                            },
+                            response.rect,
+                            Some(title.clone()),
+                        );
+                    }
+                    x += *width + 2.0;
+                }
+                let (completed, is_dragging) = crate::widgets::finish_or_paint_tab_drag(
+                    ui,
+                    &mut rt.terminal_tab_drag,
+                    &tab_rects,
+                    (canvas.bottom() - 26.0)..=canvas.bottom(),
                     p.accent,
                 );
-            }
-        } else if response.hovered() || close_response.hovered() {
-            ui.painter().rect_filled(
-                tab,
-                egui::CornerRadius::same(theme.style.control_radius.min(5)),
-                p.hover,
-            );
-        }
-        paint_icon(
-            ui.painter(),
-            Rect::from_center_size(Pos2::new(tab.left() + 14.0, tab.center().y), Vec2::splat(12.0)),
-            Icon::Terminal,
-            if *is_active { p.accent } else { p.text3 },
-        );
-        text_clipped(
-            ui.painter(),
-            Rect::from_min_max(
-                Pos2::new(tab.left() + 26.0, tab.top()),
-                Pos2::new(tab.right() - 21.0, tab.bottom()),
-            ),
-            title,
-            FontId::proportional(11.0),
-            if *is_active { p.text_bright } else { p.text2 },
-            Align2::LEFT_CENTER,
-        );
-        if close_response.hovered() {
-            ui.painter()
-                .circle_filled(close_rect_inner.center(), 7.0, p.hover);
-        }
-        if close_response.hovered() || *is_active {
-            paint_icon(
-                ui.painter(),
-                Rect::from_center_size(close_rect_inner.center(), Vec2::splat(10.0)),
-                Icon::X,
-                if close_response.hovered() {
-                    p.text_bright
-                } else {
-                    p.text3
-                },
-            );
-        }
-        if close_response.clicked() || response.middle_clicked() {
-            close_tab = Some(*id);
-        } else if response.clicked() {
-            model.projects[index].active_worktree_mut().active_terminal = Some(*active_pane);
-            rt.set_terminal_focus(*active_pane);
-            model.ui.terminal_visible = true;
-        } else if response.secondary_clicked() {
-            rt.open_menu(
-                crate::runtime::MenuKind::TerminalTabContext {
-                    project: index,
-                    tab_id: *id,
-                    terminal_id: *active_pane,
-                },
-                response.rect,
-                Some(title.clone()),
-            );
-        }
-        x += width + 2.0;
+                drag_reorder = completed;
+                let mut empty_left = x;
+                if !overflow {
+                    let plus = Rect::from_center_size(
+                        Pos2::new(x + 12.0, canvas.bottom() - 15.0),
+                        Vec2::splat(22.0),
+                    );
+                    let response =
+                        ui.interact(plus, ui.scope_id().with("new-console"), Sense::click());
+                    if response.hovered() {
+                        ui.painter()
+                            .rect_filled(plus, egui::CornerRadius::same(6), p.hover);
+                    }
+                    paint_icon(ui.painter(), plus.shrink(4.5), Icon::Plus, p.text2);
+                    if response.clicked() {
+                        model.queue(Command::NewTerminal);
+                    }
+                    plus_drawn_inline = true;
+                    empty_left = plus.right() + 4.0;
+                }
+                if !is_dragging && empty_left < canvas.right() - 4.0 {
+                    let empty_bar =
+                        Rect::from_min_max(Pos2::new(empty_left, canvas.top()), canvas.max);
+                    if ui
+                        .interact(
+                            empty_bar,
+                            ui.scope_id().with("term-head-bar"),
+                            Sense::click(),
+                        )
+                        .double_clicked()
+                    {
+                        model.ui.terminal_maximised = !model.ui.terminal_maximised;
+                        model.save_workspace();
+                    }
+                }
+            });
+    });
+    if !tabs.is_empty() {
+        rt.last_revealed_terminal_tab = active_tab_id;
     }
-    // 新建按钮（22×22，底对齐）。
-    if x + 22.0 < head.right() - 120.0 {
-        let plus =
-            Rect::from_center_size(Pos2::new(x + 11.0, head.bottom() - 15.0), Vec2::splat(22.0));
-        let response = ui.interact(plus, ui.scope_id().with("new-console"), Sense::click());
+    if let Some((tab_id, target_slot)) = drag_reorder {
+        model.projects[index].move_terminal_tab(tab_id, target_slot);
+    }
+    if overflow && !plus_drawn_inline {
+        let plus = Rect::from_center_size(
+            Pos2::new(actions_left - 13.0, head.bottom() - 15.0),
+            Vec2::splat(22.0),
+        );
+        let response = ui.interact(
+            plus,
+            ui.scope_id().with("new-console-pinned"),
+            Sense::click(),
+        );
         if response.hovered() {
             ui.painter()
                 .rect_filled(plus, egui::CornerRadius::same(6), p.hover);
@@ -497,6 +613,7 @@ pub fn draw_terminal_dock(
         }
         worktree.active_terminal = Some(pane_id);
         rt.set_terminal_focus(pane_id);
+        rt.focus_list_region(model, crate::runtime::ActiveListRegion::Terminal);
     }
     // OSC titles are not mapped onto tab names: a shell alias must not rename
     // the user-visible console tab.

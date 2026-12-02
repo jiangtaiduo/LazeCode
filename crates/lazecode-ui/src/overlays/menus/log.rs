@@ -1044,8 +1044,11 @@ pub(super) fn draw_log_path_filter_menu(
         Vec2::new(rect.width() - 20.0, 26.0),
     );
     let input_r = theme.style.control_radius.min(6);
-    ui.painter()
-        .rect_filled(input_rect, egui::CornerRadius::same(input_r), p.surface_sunken);
+    ui.painter().rect_filled(
+        input_rect,
+        egui::CornerRadius::same(input_r),
+        p.surface_sunken,
+    );
     ui.painter().rect_stroke(
         input_rect,
         egui::CornerRadius::same(input_r),

@@ -73,10 +73,7 @@ fn scheme_card_preview(
                 p.titlebar.gamma_multiply(0.85),
             );
             // Centered Spotlight Omni-pill
-            let omni = Rect::from_center_size(
-                header.center(),
-                Vec2::new(rect.width() * 0.42, 6.0),
-            );
+            let omni = Rect::from_center_size(header.center(), Vec2::new(rect.width() * 0.42, 6.0));
             painter.rect_filled(omni, CornerRadius::same(3), p.elev);
             painter.rect_stroke(
                 omni,
@@ -123,7 +120,10 @@ fn scheme_card_preview(
             painter.rect_filled(rail, CornerRadius::same(3), p.rail);
             let sidebar = Rect::from_min_max(
                 Pos2::new(rail.right() + gap, header.bottom() + gap * 0.5),
-                Pos2::new(rail.right() + gap + rect.width() * 0.22, rect.bottom() - gap),
+                Pos2::new(
+                    rail.right() + gap + rect.width() * 0.22,
+                    rect.bottom() - gap,
+                ),
             );
             painter.rect_filled(sidebar, CornerRadius::same(3), p.sidebar);
             let editor = Rect::from_min_max(
@@ -318,9 +318,9 @@ pub(super) fn appearance(
             .show(ui, |ui| {
                 let width = ui.available_width();
                 let skin_rows = ThemeSkin::ALL.len().div_ceil(3);
-                let total_h = 24.0 + 2.0 * 96.0 + 18.0 + 42.0 + 26.0 + skin_rows as f32 * 86.0 + 180.0;
-                let (canvas, _) =
-                    ui.allocate_exact_size(Vec2::new(width, total_h), Sense::hover());
+                let total_h =
+                    24.0 + 2.0 * 96.0 + 18.0 + 42.0 + 26.0 + skin_rows as f32 * 86.0 + 180.0;
+                let (canvas, _) = ui.allocate_exact_size(Vec2::new(width, total_h), Sense::hover());
 
                 let mut y = canvas.top() + 8.0;
 
@@ -435,9 +435,11 @@ pub(super) fn appearance(
                         },
                     );
                     let galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
-                    ui.painter()
-                        .with_clip_rect(card.shrink(6.0))
-                        .galley(Pos2::new(text_left, card.top() + 33.0), galley, p.text3);
+                    ui.painter().with_clip_rect(card.shrink(6.0)).galley(
+                        Pos2::new(text_left, card.top() + 33.0),
+                        galley,
+                        p.text3,
+                    );
 
                     if resp.clicked() {
                         chosen_scheme = Some(scheme);

@@ -133,7 +133,11 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             Align2::CENTER_CENTER,
             scheme_chip,
             FontId::proportional(11.0),
-            if chip_resp.hovered() { p.text2 } else { p.text3 },
+            if chip_resp.hovered() {
+                p.text2
+            } else {
+                p.text3
+            },
         );
         if chip_resp.clicked() {
             rt.settings_open = true;
@@ -215,7 +219,11 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             ui.painter(),
             Rect::from_center_size(Pos2::new(x + 6.0, y), Vec2::splat(12.0)),
             Icon::Git,
-            if response.hovered() { p.accent } else { p.text3 },
+            if response.hovered() {
+                p.accent
+            } else {
+                p.text3
+            },
         );
         let mut bx = x + 16.0;
         text_clipped(
@@ -296,7 +304,11 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         if running > 0 { p.text2 } else { p.text3 },
     );
     let run_clicked = response.clicked();
-    response.on_hover_text(crate::tr!(model, "Show consoles & terminal", "显示控制台与终端"));
+    response.on_hover_text(crate::tr!(
+        model,
+        "Show consoles & terminal",
+        "显示控制台与终端"
+    ));
     if run_clicked {
         model.ui.sidebar_view = SidebarView::Consoles;
         model.ui.sidebar_visible = true;
@@ -341,7 +353,9 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                 color: p.rose,
                 icon: Some(Icon::Error),
                 action: Some(StatusAction::OpenSymbols),
-                tooltip: Some(crate::tr!(model, "Errors in active file", "当前文件错误").to_string()),
+                tooltip: Some(
+                    crate::tr!(model, "Errors in active file", "当前文件错误").to_string(),
+                ),
             });
         }
         if warnings > 0 {
@@ -351,7 +365,9 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                 color: p.amber,
                 icon: Some(Icon::Alert),
                 action: Some(StatusAction::OpenSymbols),
-                tooltip: Some(crate::tr!(model, "Warnings in active file", "当前文件警告").to_string()),
+                tooltip: Some(
+                    crate::tr!(model, "Warnings in active file", "当前文件警告").to_string(),
+                ),
             });
         }
     }
@@ -426,7 +442,8 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                 Sense::click(),
             );
             if resp.hovered() {
-                ui.painter().rect_filled(pill, CornerRadius::same(4), p.hover);
+                ui.painter()
+                    .rect_filled(pill, CornerRadius::same(4), p.hover);
             }
             if let Some(tip) = &item.tooltip {
                 let clicked = resp.clicked();

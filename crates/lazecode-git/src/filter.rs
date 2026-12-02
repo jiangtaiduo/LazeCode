@@ -57,7 +57,6 @@ fn attributes(repo: &gix::Repository, path: &str) -> Result<Attributes> {
     Ok(attributes)
 }
 
-
 fn config_string(repo: &gix::Repository, key: &str) -> Option<String> {
     repo.config_snapshot()
         .string(key)
@@ -508,7 +507,6 @@ fn lfs_clean_file(repo: &gix::Repository, source: &Path) -> Result<Vec<u8>> {
     let _ = std::fs::remove_dir_all(&private);
     published?;
     Ok(format!("version {LFS_POINTER_VERSION}\noid sha256:{oid}\nsize {length}\n").into_bytes())
-
 }
 fn lfs_smudge(repo: &gix::Repository, data: &[u8]) -> Result<Vec<u8>> {
     let Some((oid, size)) = lfs_pointer(data) else {
@@ -609,7 +607,9 @@ fn smudge_lfs_to_file_with(
     };
     let published = (|| -> Result<bool> {
         if copied != expected {
-            log::warn!("LFS object {oid} has size {copied}, expected {expected}; leaving pointer text");
+            log::warn!(
+                "LFS object {oid} has size {copied}, expected {expected}; leaving pointer text"
+            );
             return Ok(false);
         }
         commit_lfs_temp(&temp, output, &target)?;

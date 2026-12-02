@@ -783,17 +783,21 @@ fn diff_normalizes_crlf_and_ident_worktree_bytes() {
     std::fs::write(root.join("a.txt"), "$Id: 0123456789abcdef $\r\n").unwrap();
     let diff = lazecode_git::file_diff(root, "a.txt").unwrap();
     assert_eq!(diff.old_text, "$Id$\n");
-    assert_eq!(diff.new_text, "$Id$\n", "diff must use cleaned worktree bytes");
-    assert!(diff.diff.hunks.is_empty(), "{:?}", diff.diff);
-    assert!(
-        lazecode_git::snapshot(root)
-            .unwrap()
-            .changes
-            .iter()
-            .all(|change| change.path != "a.txt")
+    assert_eq!(
+        diff.new_text, "$Id$\n",
+        "diff must use cleaned worktree bytes"
     );
+    assert!(diff.diff.hunks.is_empty(), "{:?}", diff.diff);
+    assert!(lazecode_git::snapshot(root)
+        .unwrap()
+        .changes
+        .iter()
+        .all(|change| change.path != "a.txt"));
     let first = lazecode_git::diff_ref_worktree(root, "HEAD", "").unwrap();
-    assert!(first.path.is_empty(), "CRLF-only change must not be a diff candidate");
+    assert!(
+        first.path.is_empty(),
+        "CRLF-only change must not be a diff candidate"
+    );
 }
 
 #[test]
@@ -817,7 +821,10 @@ fn stash_apply_lock_failure_leaves_worktree_untouched() {
     let root = dir.path();
     std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
     stash_push(root, Some("locked apply"), false, false).unwrap();
-    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.txt")).unwrap(),
+        "one\n"
+    );
 
     let lock_path = root.join(".git/index.lock");
     std::fs::write(&lock_path, "").unwrap();
@@ -894,7 +901,10 @@ fn stash_drop_rejects_stale_ref_target() {
     let head = git(root, &["rev-parse", "HEAD"]);
     std::fs::write(root.join(".git/refs/stash"), format!("{head}\n")).unwrap();
     let error = stash_drop(root, "stash@{0}").unwrap_err().to_string();
-    assert!(error.contains("disagree") || error.contains("concurrently"), "{error}");
+    assert!(
+        error.contains("disagree") || error.contains("concurrently"),
+        "{error}"
+    );
     assert_eq!(stash_list(root).unwrap().len(), 2);
 }
 
@@ -920,10 +930,16 @@ fn stash_apply_reports_unsafe_lfs_path_instead_of_writing_pointer_text() {
     );
     std::fs::write(root.join("a.bin"), &unsafe_pointer).unwrap();
     git(root, &["stash", "push", "-q", "-m", "unsafe lfs"]);
-    assert_eq!(std::fs::read_to_string(root.join("a.bin")).unwrap(), base_pointer);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.bin")).unwrap(),
+        base_pointer
+    );
 
     let error = stash_apply(root, "stash@{0}").unwrap_err().to_string();
-    assert!(error.contains("unsafe LFS") || error.contains("escape"), "{error}");
+    assert!(
+        error.contains("unsafe LFS") || error.contains("escape"),
+        "{error}"
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("a.bin")).unwrap(),
         base_pointer,

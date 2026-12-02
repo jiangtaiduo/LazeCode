@@ -130,6 +130,7 @@ pub(super) fn shelf_view(
                 .as_ref()
                 .and_then(|sel| entries.iter().position(|(_, name)| name == sel));
             if let Some(next) = crate::list_nav::stepped(current, entries.len(), mv) {
+                rt.focus_list_region(model, crate::runtime::ActiveListRegion::ShelfList);
                 let (row_index, name) = entries[next].clone();
                 rt.shelf_selected = Some(name);
                 rt.shelf_file_sel.clear();
@@ -138,6 +139,14 @@ pub(super) fn shelf_view(
         }
     }
 
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let region_focused =
+        rt.list_region_focused(crate::runtime::ActiveListRegion::ShelfList, window_focused);
+    let selected_bg = if region_focused {
+        p.selected_row
+    } else {
+        p.active.gamma_multiply(0.55)
+    };
     crate::app_ui::region(ui, rect, "shelf-rows", |ui| {
         let mut area = egui::ScrollArea::vertical()
             .id_salt("shelf-scroll")
@@ -185,7 +194,7 @@ pub(super) fn shelf_view(
                             ui.painter().rect_filled(
                                 rect.shrink2(Vec2::new(2.0, 0.0)),
                                 egui::CornerRadius::same(4),
-                                if selected { p.selected_row } else { p.hover },
+                                if selected { selected_bg } else { p.hover },
                             );
                         }
                         let expanded =
@@ -247,10 +256,18 @@ pub(super) fn shelf_view(
                             p.text3,
                         );
                         if response.clicked() {
+                            rt.focus_list_region(
+                                model,
+                                crate::runtime::ActiveListRegion::ShelfList,
+                            );
                             rt.shelf_selected = Some(name.clone());
                             rt.shelf_file_sel.clear();
                         }
                         if response.secondary_clicked() {
+                            rt.focus_list_region(
+                                model,
+                                crate::runtime::ActiveListRegion::ShelfList,
+                            );
                             let payload = format!("{name}\u{1}{}\u{1}", u8::from(*deleted));
                             rt.open_menu(
                                 crate::runtime::MenuKind::ShelfContext {
@@ -277,7 +294,7 @@ pub(super) fn shelf_view(
                             ui.painter().rect_filled(
                                 row_rect,
                                 egui::CornerRadius::same(4),
-                                if selected { p.selected_row } else { p.hover },
+                                if selected { selected_bg } else { p.hover },
                             );
                         }
                         let name = path.rsplit('/').next().unwrap_or(path);
@@ -313,6 +330,10 @@ pub(super) fn shelf_view(
                             Align2::RIGHT_CENTER,
                         );
                         if response.clicked() {
+                            rt.focus_list_region(
+                                model,
+                                crate::runtime::ActiveListRegion::ShelfList,
+                            );
                             if !rt.shelf_selected.as_deref().is_some_and(|s| s == shelf) {
                                 rt.shelf_selected = Some(shelf.clone());
                                 rt.shelf_file_sel.clear();
@@ -326,6 +347,10 @@ pub(super) fn shelf_view(
                             }
                         }
                         if response.secondary_clicked() {
+                            rt.focus_list_region(
+                                model,
+                                crate::runtime::ActiveListRegion::ShelfList,
+                            );
                             let paths = if rt.shelf_file_sel.contains(path) {
                                 rt.shelf_file_sel.clone()
                             } else {

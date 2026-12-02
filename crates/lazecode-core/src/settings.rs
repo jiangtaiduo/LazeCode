@@ -82,6 +82,10 @@ impl ThemeSkin {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UiScheme {
+    /// 东方意境护眼 — Ink & Sanctuary: warm low-glare ink/paper tone curves,
+    /// desaturated syntax comfort, editorial tabs and Zen focus mode (default).
+    #[default]
+    InkSanctuary,
     /// 精密驾驶舱 — Precision engineering cockpit: crisp panels, segmented toolbar,
     /// high-contrast code canvas, refined Git DAG and Commit dock.
     PrecisionCockpit,
@@ -91,26 +95,22 @@ pub enum UiScheme {
     /// 浮岛卡片极简 — Floating Bento: deep outer shell, rounded floating workspace
     /// islands with breathing gaps, active focus halo and bento home dashboard.
     FloatingBento,
-    /// 东方意境护眼 — Ink & Sanctuary: warm low-glare ink/paper tone curves,
-    /// desaturated syntax comfort, editorial tabs and Zen focus mode (default).
-    #[default]
-    InkSanctuary,
 }
 
 impl UiScheme {
     pub const ALL: [UiScheme; 4] = [
+        UiScheme::InkSanctuary,
         UiScheme::PrecisionCockpit,
         UiScheme::CupertinoCraft,
         UiScheme::FloatingBento,
-        UiScheme::InkSanctuary,
     ];
 
     pub fn id(self) -> &'static str {
         match self {
+            UiScheme::InkSanctuary => "ink-sanctuary",
             UiScheme::PrecisionCockpit => "precision-cockpit",
             UiScheme::CupertinoCraft => "cupertino-craft",
             UiScheme::FloatingBento => "floating-bento",
-            UiScheme::InkSanctuary => "ink-sanctuary",
         }
     }
 }
@@ -306,7 +306,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
-            ui_scheme: UiScheme::PrecisionCockpit,
+            ui_scheme: UiScheme::InkSanctuary,
             window_translucency: true,
             theme_skin: Some(ThemeSkin::Graphite),
             dark_skin: None,
@@ -462,18 +462,39 @@ impl Settings {
         self.editor.font_family = self.editor.font_family.trim().to_string();
         self.terminal.font_family = self.terminal.font_family.trim().to_string();
         let defaults = Settings::default();
-        self.editor.font_size = clamp_finite(self.editor.font_size, 9.0, 24.0, defaults.editor.font_size);
+        self.editor.font_size =
+            clamp_finite(self.editor.font_size, 9.0, 24.0, defaults.editor.font_size);
         self.editor.tab_width = self.editor.tab_width.clamp(1, 8);
-        self.terminal.font_size = clamp_finite(self.terminal.font_size, 9.0, 24.0, defaults.terminal.font_size);
+        self.terminal.font_size = clamp_finite(
+            self.terminal.font_size,
+            9.0,
+            24.0,
+            defaults.terminal.font_size,
+        );
         self.terminal.scrollback = self.terminal.scrollback.clamp(1_000, 200_000);
         self.terminal.max_agent_consoles = self.terminal.max_agent_consoles.clamp(1, 100);
         self.terminal.graphics_cache_mb = self.terminal.graphics_cache_mb.clamp(8, 512);
         self.sidebar_width = clamp_finite(self.sidebar_width, 180.0, 520.0, defaults.sidebar_width);
-        self.commit_drawer_width = clamp_finite(self.commit_drawer_width, 240.0, 640.0, defaults.commit_drawer_width);
-        self.compare_drawer_width = clamp_finite(self.compare_drawer_width, 240.0, 640.0, defaults.compare_drawer_width);
+        self.commit_drawer_width = clamp_finite(
+            self.commit_drawer_width,
+            240.0,
+            640.0,
+            defaults.commit_drawer_width,
+        );
+        self.compare_drawer_width = clamp_finite(
+            self.compare_drawer_width,
+            240.0,
+            640.0,
+            defaults.compare_drawer_width,
+        );
         self.panel_height = clamp_finite(self.panel_height, 120.0, 900.0, defaults.panel_height);
         self.compare_split = clamp_finite(self.compare_split, 20.0, 80.0, defaults.compare_split);
-        self.compare_details_width = clamp_finite(self.compare_details_width, 24.0, 62.0, defaults.compare_details_width);
+        self.compare_details_width = clamp_finite(
+            self.compare_details_width,
+            24.0,
+            62.0,
+            defaults.compare_details_width,
+        );
         self.update_endpoint = self.update_endpoint.trim().to_string();
         self.update_public_key = self.update_public_key.trim().to_string();
         self.ignored_update_version = self.ignored_update_version.trim().to_string();
@@ -762,7 +783,10 @@ update_public_key = \"\"\n",
 
     #[test]
     fn every_ui_scheme_round_trips() {
-        for scheme in UiScheme::ALL {
+        assert_eq!(Settings::default().ui_scheme, UiScheme::InkSanctuary);
+        assert_eq!(UiScheme::ALL[0], UiScheme::InkSanctuary);
+        for (index, scheme) in UiScheme::ALL.into_iter().enumerate() {
+            assert_eq!(scheme as usize, index);
             let settings = Settings {
                 ui_scheme: scheme,
                 window_translucency: false,

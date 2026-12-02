@@ -548,6 +548,7 @@ struct LazeApp {
     fingerprint_rx: Receiver<(std::path::PathBuf, GitFingerprint)>,
     fingerprint_in_flight: bool,
     last_busy_poll: std::time::Instant,
+    early_busy_probe_at: Option<Instant>,
     busy_tx: Sender<Vec<TerminalBusyRow>>,
     busy_rx: Receiver<Vec<TerminalBusyRow>>,
     busy_in_flight: bool,
@@ -555,7 +556,7 @@ struct LazeApp {
     modifiers: ModifiersState,
     last_workspace_save: std::time::Instant,
     last_autosave: std::time::Instant,
-    repaint_after: std::time::Duration,
+    repaint_at: Option<Instant>,
     pacer: FramePacer,
     wants_frame: bool,
     last_shift_press: Option<Instant>,
@@ -597,6 +598,7 @@ impl LazeApp {
             last_busy_poll: std::time::Instant::now()
                 .checked_sub(Duration::from_secs(3))
                 .unwrap_or_else(std::time::Instant::now),
+            early_busy_probe_at: None,
             busy_tx,
             busy_rx,
             busy_in_flight: false,
@@ -604,7 +606,7 @@ impl LazeApp {
             modifiers: ModifiersState::empty(),
             last_workspace_save: std::time::Instant::now(),
             last_autosave: std::time::Instant::now(),
-            repaint_after: std::time::Duration::MAX,
+            repaint_at: None,
             pacer: FramePacer::new(),
             wants_frame: false,
             last_shift_press: None,
@@ -1338,42 +1340,89 @@ impl LazeApp {
         true
     }
 
+    fn schedule_early_busy_probe(&mut self) {
+        let target = Instant::now() + Duration::from_millis(160);
+        self.early_busy_probe_at = Some(match self.early_busy_probe_at {
+            Some(existing) => existing.min(target),
+            None => target,
+        });
+    }
+
     fn poll_terminal_busy(&mut self) -> bool {
         let mut changed = false;
         while let Ok(rows) = self.busy_rx.try_recv() {
             self.busy_in_flight = false;
-            self.runtime.terminal_busy = rows
-                .into_iter()
-                .map(|row| {
-                    (
-                        row.session_id,
-                        lazecode_ui::runtime::TerminalBusyState {
-                            busy: row.busy,
-                            outputting: row.outputting,
-                            commands: row.commands,
-                            last_output_ms: row.last_output_ms,
-                        },
-                    )
-                })
-                .collect();
+            let next: std::collections::HashMap<u64, lazecode_ui::runtime::TerminalBusyState> =
+                rows.into_iter()
+                    .map(|row| {
+                        (
+                            row.session_id,
+                            lazecode_ui::runtime::TerminalBusyState {
+                                busy: row.busy,
+                                outputting: row.outputting,
+                                commands: row.commands,
+                                last_output_ms: row.last_output_ms,
+                            },
+                        )
+                    })
+                    .collect();
+            let active_idx = self.model.active_project;
+            for (proj_idx, project) in self.model.projects.iter().enumerate() {
+                if active_idx == Some(proj_idx) {
+                    continue;
+                }
+                for pane in project
+                    .worktrees
+                    .iter()
+                    .flat_map(|worktree| worktree.terminals.iter())
+                    .flat_map(|tab| tab.panes.iter())
+                {
+                    let Some(prev) = self.runtime.terminal_busy.get(&pane.id) else {
+                        continue;
+                    };
+                    if prev.busy && next.get(&pane.id).is_none_or(|state| !state.busy) {
+                        let was_substantive = prev.outputting || !prev.commands.is_empty();
+                        self.runtime.note_background_terminal_exit(
+                            &project.root,
+                            pane.session.exit_code(),
+                            was_substantive,
+                        );
+                    }
+                }
+            }
+            if let Some(root) = active_idx
+                .and_then(|idx| self.model.projects.get(idx))
+                .map(|project| project.root.clone())
+            {
+                self.runtime.clear_project_attention(&root);
+            }
+            self.runtime.terminal_busy = next;
             changed = true;
         }
         changed
     }
 
     fn start_terminal_busy_poll(&mut self) {
-        if self.busy_in_flight || self.last_busy_poll.elapsed() < Duration::from_secs(2) {
+        if self.busy_in_flight {
             return;
         }
+        let now = Instant::now();
+        let periodic_due = now.duration_since(self.last_busy_poll) >= Duration::from_secs(2);
+        let early_due = self.early_busy_probe_at.is_some_and(|at| now >= at)
+            && now.duration_since(self.last_busy_poll) >= Duration::from_millis(150);
+        if !periodic_due && !early_due {
+            return;
+        }
+        self.early_busy_probe_at = None;
         // The dots only exist on screen; an occluded window must not keep
         // walking the process table every two seconds.
         if self.pacer.occluded {
             // Advance the schedule here too, or the stale timestamp keeps
             // pulling the idle deadline into the past (1 ms wake loop).
-            self.last_busy_poll = Instant::now();
+            self.last_busy_poll = now;
             return;
         }
-        self.last_busy_poll = std::time::Instant::now();
+        self.last_busy_poll = now;
 
         let mut targets: Vec<BusyProbeTarget> = Vec::new();
         for project in &self.model.projects {
@@ -1405,6 +1454,7 @@ impl LazeApp {
 
         self.busy_in_flight = true;
         let tx = self.busy_tx.clone();
+        let wake = self.model.notifier.clone();
         std::thread::spawn(move || {
             // One `ps` snapshot for all panes; the completion send must run
             // even on panic or the in-flight gate never clears.
@@ -1433,6 +1483,9 @@ impl LazeApp {
             }))
             .unwrap_or_default();
             let _ = tx.send(rows);
+            if let Some(notifier) = &wake {
+                notifier.notify();
+            }
         });
     }
 
@@ -1517,9 +1570,19 @@ impl LazeApp {
     fn process_commands(&mut self) -> bool {
         let commands = self.model.drain_commands();
         let had_commands = !commands.is_empty();
+        let probe_soon = commands.iter().any(|command| {
+            matches!(
+                command,
+                lazecode_core::Command::NewTerminal
+                    | lazecode_core::Command::NewTerminalCommand { .. }
+            )
+        });
         for command in commands {
             self.jobs
                 .execute(&mut self.model, &mut self.runtime, command);
+        }
+        if probe_soon {
+            self.schedule_early_busy_probe();
         }
         had_commands
     }
@@ -1550,11 +1613,18 @@ impl LazeApp {
         // an IME-enabled text surface: losing it ends the composition without
         // any event egui can observe.
         self.runtime.ime_focus_seen = output.platform_output.ime.is_some();
-        self.repaint_after = output
+        let repaint_delay = output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
             .map(|viewport| viewport.repaint_delay)
             .unwrap_or(std::time::Duration::MAX);
+        self.repaint_at = if repaint_delay.is_zero() {
+            Some(std::time::Instant::now())
+        } else if repaint_delay >= std::time::Duration::from_secs(3600) {
+            None
+        } else {
+            std::time::Instant::now().checked_add(repaint_delay)
+        };
         gfx.egui_state
             .handle_platform_output(&window, output.platform_output.clone());
         if output.platform_output.cursor_icon == egui::CursorIcon::Text {
@@ -1663,7 +1733,7 @@ impl ApplicationHandler<AppEvent> for LazeApp {
             WindowEvent::Focused(focused) => {
                 let now = Instant::now();
                 self.pacer.set_focused(focused, now);
-                if focused {
+                if focused || !self.pacer.occluded {
                     window.request_redraw();
                 }
             }
@@ -1728,6 +1798,24 @@ impl ApplicationHandler<AppEvent> for LazeApp {
                     {
                         self.last_shift_press = None;
                     }
+                    if !event.repeat && self.runtime.terminal_focus.is_some() {
+                        let enter_key = event.logical_key
+                            == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter)
+                            || matches!(
+                                event.physical_key,
+                                PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)
+                            );
+                        let ctrl_signal = self.modifiers.control_key()
+                            && !self.modifiers.super_key()
+                            && !self.modifiers.alt_key()
+                            && matches!(
+                                event.physical_key,
+                                PhysicalKey::Code(KeyCode::KeyC | KeyCode::KeyD)
+                            );
+                        if enter_key || ctrl_signal {
+                            self.schedule_early_busy_probe();
+                        }
+                    }
                 }
             }
             WindowEvent::DroppedFile(path) => {
@@ -1767,8 +1855,13 @@ impl ApplicationHandler<AppEvent> for LazeApp {
                         event_loop.exit();
                     }
                 }
-                if had_commands || self.repaint_after.is_zero() {
-                    if self.pacer.due(Instant::now()) {
+                let now = Instant::now();
+                let timer_due = self.repaint_at.is_some_and(|at| at <= now);
+                if had_commands || timer_due {
+                    if self.pacer.due(now) {
+                        if timer_due {
+                            self.repaint_at = None;
+                        }
                         window.request_redraw();
                     } else {
                         self.wants_frame = true;
@@ -1801,6 +1894,7 @@ impl ApplicationHandler<AppEvent> for LazeApp {
         }
 
         let now = std::time::Instant::now();
+        let timer_due = self.repaint_at.is_some_and(|at| at <= now);
         let frame_pending = self.wants_frame
             || had_drops
             || had_jobs
@@ -1809,8 +1903,11 @@ impl ApplicationHandler<AppEvent> for LazeApp {
             || had_busy
             || had_close_probe
             || had_quit_probe
-            || self.repaint_after.is_zero();
-        let mut deadline = now + self.repaint_after.min(std::time::Duration::from_secs(1));
+            || timer_due;
+        let mut deadline = now + std::time::Duration::from_secs(1);
+        if let Some(at) = self.repaint_at {
+            deadline = deadline.min(at);
+        }
         if frame_pending && !self.pacer.occluded {
             deadline = deadline.min(self.pacer.next);
         } else if frame_pending {
@@ -1822,6 +1919,10 @@ impl ApplicationHandler<AppEvent> for LazeApp {
         deadline = deadline.min(self.last_vcs_poll + std::time::Duration::from_secs(2));
         if !self.busy_in_flight {
             deadline = deadline.min(self.last_busy_poll + std::time::Duration::from_secs(2));
+            if let Some(at) = self.early_busy_probe_at {
+                deadline = deadline
+                    .min(at.max(self.last_busy_poll + std::time::Duration::from_millis(150)));
+            }
         }
         if let Some(at) = self.drop_deadline {
             deadline = deadline.min(at);
@@ -1839,6 +1940,7 @@ impl ApplicationHandler<AppEvent> for LazeApp {
         event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         if frame_pending && self.pacer.due(now) {
             self.wants_frame = false;
+            self.repaint_at = None;
             if let Some(gfx) = &self.gfx {
                 gfx.window.request_redraw();
             }
@@ -2308,8 +2410,7 @@ mod tests {
             let now = Instant::now();
             if let Some(err) = app.model.toasts.iter().find(|toast| {
                 matches!(toast.kind, lazecode_core::ToastKind::Error)
-                    && (toast.message.contains("Cannot open")
-                        || toast.message.contains("无法打开"))
+                    && (toast.message.contains("Cannot open") || toast.message.contains("无法打开"))
             }) {
                 panic!(
                     "dropped project failed to load: {} ({})",
@@ -2319,13 +2420,14 @@ mod tests {
             }
             if app.jobs.has_pending_work() {
                 idle_since = None;
-            } else if now.duration_since(*idle_since.get_or_insert(now))
-                > Duration::from_secs(3)
-            {
+            } else if now.duration_since(*idle_since.get_or_insert(now)) > Duration::from_secs(3) {
                 panic!("no load job is in flight; {}", diagnostics(app));
             }
             if now >= deadline {
-                panic!("timed out waiting for dropped project; {}", diagnostics(app));
+                panic!(
+                    "timed out waiting for dropped project; {}",
+                    diagnostics(app)
+                );
             }
             if now >= next_report {
                 eprintln!("waiting for dropped project: {}", diagnostics(app));

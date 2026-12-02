@@ -106,7 +106,9 @@ pub fn compute_graph_layout(commits: &[CommitInfo]) -> (HashMap<String, GraphRow
     }
 
     fn first_lane(lane_map: &HashMap<String, BTreeSet<usize>>, name: &str) -> Option<usize> {
-        lane_map.get(name).and_then(|lanes| lanes.iter().next().copied())
+        lane_map
+            .get(name)
+            .and_then(|lanes| lanes.iter().next().copied())
     }
 
     let mut lanes: Vec<Option<String>> = Vec::new();

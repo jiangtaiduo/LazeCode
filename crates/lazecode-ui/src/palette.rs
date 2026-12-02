@@ -107,9 +107,8 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     if ui.input(|input| input.key_pressed(Key::ArrowUp)) {
         rt.palette.selected = (rt.palette.selected + items.len() - 1) % items.len();
     }
-    let keyboard_navigation = ui.input(|input| {
-        input.key_pressed(Key::ArrowDown) || input.key_pressed(Key::ArrowUp)
-    });
+    let keyboard_navigation =
+        ui.input(|input| input.key_pressed(Key::ArrowDown) || input.key_pressed(Key::ArrowUp));
     // Hover may only claim the selection when the pointer actually moved.
     // A stationary pointer must not undo an ArrowUp/ArrowDown choice.
     let pointer_id = egui::Id::NULL.with(egui::IdSalt::new("lazecode-palette-pointer"));
@@ -976,8 +975,7 @@ fn execute(action: PaletteAction, model: &mut AppModel, rt: &mut UiRuntime) {
             model.ui.settings_section = 3;
         }
         PaletteAction::SwitchProject(index) => {
-            model.switch_project(index);
-            rt.clear_terminal_cache();
+            rt.switch_project(model, index);
         }
         PaletteAction::SwitchWorktree { project, name } => {
             let settings = model.settings.clone();

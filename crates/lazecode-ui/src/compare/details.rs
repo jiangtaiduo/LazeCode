@@ -185,6 +185,13 @@ pub(super) fn draw_details(
     let mut toggle_click_action: Option<String> = None;
     let mut select_click_action: Option<String> = None;
     let mut open_click_action: Option<String> = None;
+    let mut right_click_action: Option<(Rect, String)> = None;
+    let mut root_clicked = false;
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let details_focused = rt.list_region_focused(
+        crate::runtime::ActiveListRegion::CompareBranchesDetails(side_index),
+        window_focused,
+    );
     crate::app_ui::region(ui, list_rect, "cb-tree", |ui| {
         if details_files.is_empty() && !files_loading {
             ui.painter().text(
@@ -198,6 +205,7 @@ pub(super) fn draw_details(
         let mut open_click: Option<String> = None;
         let mut select_click: Option<String> = None;
         let mut toggle_click: Option<String> = None;
+        let mut right_click: Option<(Rect, String)> = None;
         egui::ScrollArea::vertical()
             .id_salt(("cb-tree", side_index))
             .auto_shrink([false, false])
@@ -260,6 +268,14 @@ pub(super) fn draw_details(
                             if response.clicked() {
                                 rt.cb_root_collapsed[side_index_us] =
                                     !rt.cb_root_collapsed[side_index_us];
+                                root_clicked = true;
+                            }
+                            if response.secondary_clicked() {
+                                let anchor = ui
+                                    .input(|i| i.pointer.hover_pos())
+                                    .map(|pos| Rect::from_min_size(pos, Vec2::splat(1.0)))
+                                    .unwrap_or(row);
+                                right_click = Some((anchor, "r\u{1}\u{1}".to_string()));
                             }
                             if range.end <= 1 {
                                 break;
@@ -276,9 +292,14 @@ pub(super) fn draw_details(
                         let indent = 8.0 + file_row.depth as f32 * 12.0;
                         let is_selected = !file_row.is_dir
                             && selected_file.as_deref() == Some(file_row.key.as_str());
+                        let use_accent_fg = is_selected && details_focused;
                         if is_selected {
-                            ui.painter()
-                                .rect_filled(row, egui::CornerRadius::ZERO, p.jb_accent);
+                            let bg = if details_focused {
+                                p.jb_accent
+                            } else {
+                                p.active.gamma_multiply(0.55)
+                            };
+                            ui.painter().rect_filled(row, egui::CornerRadius::ZERO, bg);
                         } else if response.hovered() {
                             ui.painter()
                                 .rect_filled(row, egui::CornerRadius::ZERO, p.hover);
@@ -324,10 +345,18 @@ pub(super) fn draw_details(
                             if response.clicked() {
                                 toggle_click = Some(file_row.key.clone());
                             }
+                            if response.secondary_clicked() {
+                                let anchor = ui
+                                    .input(|i| i.pointer.hover_pos())
+                                    .map(|pos| Rect::from_min_size(pos, Vec2::splat(1.0)))
+                                    .unwrap_or(row);
+                                right_click =
+                                    Some((anchor, format!("d\u{1}{}\u{1}", file_row.key)));
+                            }
                         } else {
                             let Some(file) = &file_row.file else { continue };
                             let status = file.status.to_ascii_uppercase();
-                            let name_color = if is_selected {
+                            let name_color = if use_accent_fg {
                                 p.accent_on_fill
                             } else if status == 'A' || status == '?' || status == 'R' {
                                 p.green
@@ -343,7 +372,11 @@ pub(super) fn draw_details(
                                     Vec2::splat(13.0),
                                 ),
                                 Icon::File,
-                                if is_selected { p.accent_on_fill } else { p.text3 },
+                                if use_accent_fg {
+                                    p.accent_on_fill
+                                } else {
+                                    p.text3
+                                },
                             );
                             ui.painter().text(
                                 Pos2::new(row.left() + indent + 19.0, row.center().y),
@@ -362,7 +395,7 @@ pub(super) fn draw_details(
                                     Align2::LEFT_CENTER,
                                     label,
                                     FontId::monospace(11.5),
-                                    if is_selected {
+                                    if use_accent_fg {
                                         p.accent_on_fill.gamma_multiply(0.86)
                                     } else {
                                         p.rose
@@ -378,7 +411,7 @@ pub(super) fn draw_details(
                                     Align2::LEFT_CENTER,
                                     label,
                                     FontId::monospace(11.5),
-                                    if is_selected {
+                                    if use_accent_fg {
                                         p.accent_on_fill.gamma_multiply(0.86)
                                     } else {
                                         p.green
@@ -391,6 +424,15 @@ pub(super) fn draw_details(
                             if response.double_clicked() {
                                 open_click = Some(file_row.key.clone());
                             }
+                            if response.secondary_clicked() {
+                                select_click = Some(file_row.key.clone());
+                                let anchor = ui
+                                    .input(|i| i.pointer.hover_pos())
+                                    .map(|pos| Rect::from_min_size(pos, Vec2::splat(1.0)))
+                                    .unwrap_or(row);
+                                right_click =
+                                    Some((anchor, format!("f\u{1}{}\u{1}{status}", file_row.key)));
+                            }
                         }
                     }
                 },
@@ -398,10 +440,17 @@ pub(super) fn draw_details(
         toggle_click_action = toggle_click;
         select_click_action = select_click;
         open_click_action = open_click;
+        right_click_action = right_click;
     });
 
     // Apply model mutations only after the borrowed file lists are no longer
     // used by the drawing closure.
+    if root_clicked {
+        rt.focus_list_region(
+            model,
+            crate::runtime::ActiveListRegion::CompareBranchesDetails(side_index),
+        );
+    }
     if let Some(keys) = collapse_all_click {
         let view = if side_index == 0 {
             &mut model.ui.compare_branches.left_view
@@ -419,11 +468,19 @@ pub(super) fn draw_details(
         view.collapsed_dirs.clear();
     }
     if let Some(path) = diff_click {
+        rt.focus_list_region(
+            model,
+            crate::runtime::ActiveListRegion::CompareBranchesDetails(side_index),
+        );
         open_file_diff(
             model, side_index, side, merge_base, select_all, selected, &path, other_ref,
         );
     }
     if let Some(key) = toggle_click_action {
+        rt.focus_list_region(
+            model,
+            crate::runtime::ActiveListRegion::CompareBranchesDetails(side_index),
+        );
         let view = if side_index == 0 {
             &mut model.ui.compare_branches.left_view
         } else {
@@ -436,6 +493,10 @@ pub(super) fn draw_details(
         }
     }
     if let Some(path) = select_click_action {
+        rt.focus_list_region(
+            model,
+            crate::runtime::ActiveListRegion::CompareBranchesDetails(side_index),
+        );
         let view = if side_index == 0 {
             &mut model.ui.compare_branches.left_view
         } else {
@@ -444,8 +505,26 @@ pub(super) fn draw_details(
         view.selected_file = Some(path);
     }
     if let Some(path) = open_click_action {
+        rt.focus_list_region(
+            model,
+            crate::runtime::ActiveListRegion::CompareBranchesDetails(side_index),
+        );
         open_file_diff(
             model, side_index, side, merge_base, select_all, selected, &path, other_ref,
+        );
+    }
+    if let Some((anchor, payload)) = right_click_action {
+        rt.focus_list_region(
+            model,
+            crate::runtime::ActiveListRegion::CompareBranchesDetails(side_index),
+        );
+        rt.open_menu(
+            crate::runtime::MenuKind::CompareBranchFileMenu {
+                project: model.active_project.unwrap_or(0),
+                side: side_index,
+            },
+            anchor,
+            Some(payload),
         );
     }
 
@@ -642,6 +721,64 @@ fn draw_chevron(painter: &egui::Painter, center: Pos2, open: bool, color: Color3
     }
 }
 
+/// Resolved commit or commit-range identity backing the Compare Branches details column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CompareDetailSource {
+    Single(String),
+    Range { from: String, to: String },
+}
+
+/// Resolve the active diff source (`Single` commit or `Range`) for Compare Branches side `side_index`.
+pub(crate) fn resolve_detail_source(
+    model: &AppModel,
+    side_index: u8,
+) -> Option<CompareDetailSource> {
+    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let state = &model.ui.compare_branches;
+    let view = if side_index == 0 {
+        &state.left_view
+    } else {
+        &state.right_view
+    };
+    let sides = state.sides.as_ref()?;
+    let side = if side_index == 0 {
+        &sides.left
+    } else {
+        &sides.right
+    };
+    let (this_ref, other_ref) = if side_index == 0 {
+        (&state.left_ref, &state.right_ref)
+    } else {
+        (&state.right_ref, &state.left_ref)
+    };
+    if view.select_all || view.selected.is_empty() {
+        let from = sides
+            .merge_base
+            .clone()
+            .unwrap_or_else(|| other_ref.clone());
+        return Some(CompareDetailSource::Range {
+            from,
+            to: this_ref.clone(),
+        });
+    }
+    if view.selected.len() == 1 {
+        return Some(CompareDetailSource::Single(view.selected[0].clone()));
+    }
+    let positions: Vec<usize> = view
+        .selected
+        .iter()
+        .filter_map(|id| side.commits.iter().position(|commit| &commit.id == id))
+        .collect();
+    let (newest, oldest) = (*positions.iter().min()?, *positions.iter().max()?);
+    let from = side.commits[oldest]
+        .parents
+        .first()
+        .cloned()
+        .unwrap_or_else(|| EMPTY_TREE.to_string());
+    let to = side.commits[newest].id.clone();
+    Some(CompareDetailSource::Range { from, to })
+}
+
 /// File-diff source, stable rules: ⌘A whole side = merge-base..side; multi
 /// selection = parent of oldest..newest (empty tree for a root); else the
 /// commit itself.
@@ -649,52 +786,27 @@ fn draw_chevron(painter: &egui::Painter, center: Pos2, open: bool, color: Color3
 pub(super) fn open_file_diff(
     model: &mut AppModel,
     side_index: u8,
-    side: &lazecode_git::CompareSide,
-    merge_base: &Option<String>,
-    select_all: bool,
-    selected: &[String],
+    _side: &lazecode_git::CompareSide,
+    _merge_base: &Option<String>,
+    _select_all: bool,
+    _selected: &[String],
     path: &str,
-    other_ref: &str,
+    _other_ref: &str,
 ) {
-    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-    if select_all || selected.is_empty() {
-        let from = merge_base.clone().unwrap_or_else(|| other_ref.to_string());
-        let to = if side_index == 0 {
-            model.ui.compare_branches.left_ref.clone()
-        } else {
-            model.ui.compare_branches.right_ref.clone()
-        };
-        model.queue(Command::OpenCompareCommitsDiff {
-            from,
-            to,
-            path: path.to_string(),
-        });
-        return;
+    match resolve_detail_source(model, side_index) {
+        Some(CompareDetailSource::Single(commit)) => {
+            model.queue(Command::OpenCommitDiff {
+                commit,
+                path: path.to_string(),
+            });
+        }
+        Some(CompareDetailSource::Range { from, to }) => {
+            model.queue(Command::OpenCompareCommitsDiff {
+                from,
+                to,
+                path: path.to_string(),
+            });
+        }
+        None => {}
     }
-    if selected.len() == 1 {
-        model.queue(Command::OpenCommitDiff {
-            commit: selected[0].clone(),
-            path: path.to_string(),
-        });
-        return;
-    }
-    let positions: Vec<usize> = selected
-        .iter()
-        .filter_map(|id| side.commits.iter().position(|commit| &commit.id == id))
-        .collect();
-    let (newest, oldest) = match (positions.iter().min(), positions.iter().max()) {
-        (Some(newest), Some(oldest)) => (*newest, *oldest),
-        _ => return,
-    };
-    let from = side.commits[oldest]
-        .parents
-        .first()
-        .cloned()
-        .unwrap_or_else(|| EMPTY_TREE.to_string());
-    let to = side.commits[newest].id.clone();
-    model.queue(Command::OpenCompareCommitsDiff {
-        from,
-        to,
-        path: path.to_string(),
-    });
 }

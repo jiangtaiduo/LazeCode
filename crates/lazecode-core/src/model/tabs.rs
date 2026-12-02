@@ -530,4 +530,41 @@ impl ProjectState {
             }
         }
     }
+
+    /// Reorder one tab belonging to the active worktree before `target_slot`.
+    pub fn move_active_worktree_tab(&mut self, id: u64, target_slot: usize) -> bool {
+        let worktree = self.active_root().to_path_buf();
+        let wt_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tab)| (tab.worktree == worktree).then_some(i))
+            .collect();
+        let Some(from) = wt_indices.iter().position(|&idx| self.tabs[idx].id == id) else {
+            return false;
+        };
+        let mut wt_tabs = Vec::with_capacity(wt_indices.len());
+        let mut rest = Vec::with_capacity(self.tabs.len() - wt_indices.len());
+        let mut positions = Vec::with_capacity(self.tabs.len());
+        for tab in self.tabs.drain(..) {
+            if tab.worktree == worktree {
+                positions.push(true);
+                wt_tabs.push(tab);
+            } else {
+                positions.push(false);
+                rest.push(tab);
+            }
+        }
+        let moved = move_item_to_slot(&mut wt_tabs, from, target_slot);
+        let mut wt_iter = wt_tabs.into_iter();
+        let mut rest_iter = rest.into_iter();
+        for is_wt in positions {
+            self.tabs.push(if is_wt {
+                wt_iter.next().expect("wt tab")
+            } else {
+                rest_iter.next().expect("other tab")
+            });
+        }
+        moved
+    }
 }

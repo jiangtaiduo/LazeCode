@@ -906,7 +906,10 @@ fn fast_forward_pull_refuses_to_overwrite_tracked_changes() {
 
     let bare = tempfile::tempdir().unwrap();
     git(bare.path(), &["init", "-q", "--bare", "-b", "main"]);
-    git(root, &["remote", "add", "origin", bare.path().to_str().unwrap()]);
+    git(
+        root,
+        &["remote", "add", "origin", bare.path().to_str().unwrap()],
+    );
     git(root, &["push", "-q", "-u", "origin", "main"]);
 
     let clone_dir = tempfile::tempdir().unwrap();
@@ -966,7 +969,6 @@ fn remote_names_are_validated_before_git_sees_them() {
         .to_string();
     assert!(error.contains("unsuitable remote name"), "{error}");
 }
-
 
 #[test]
 fn hung_network_command_is_killed_by_the_watchdog() {

@@ -1917,7 +1917,11 @@ impl JobQueue {
                         model.toast(message, ToastKind::Success);
                     }
                 } else {
-                    let key = format!("workspace-edit:{}:{changed}:{}", active_root.display(), disk_edits.len());
+                    let key = format!(
+                        "workspace-edit:{}:{changed}:{}",
+                        active_root.display(),
+                        disk_edits.len()
+                    );
                     self.spawn("workspace-edit", key, move || {
                         let mut disk_changed = 0usize;
                         let mut failed: Vec<String> = Vec::new();
@@ -2717,6 +2721,36 @@ impl JobQueue {
                     move || {
                         let result = lazecode_git::head_file_bytes(&job_root, &job_relative)
                             .map_err(|err| err.to_string());
+                        JobResult::RepositoryVersionLoaded {
+                            root: job_root,
+                            path: job_relative,
+                            label,
+                            result,
+                        }
+                    },
+                );
+            }
+            Command::OpenRevisionVersion { path, revision } => {
+                let Some(project) = model.active_project_mut() else {
+                    return;
+                };
+                let root = project.active_root().to_path_buf();
+                let relative = path.clone();
+                let short: String = revision.chars().take(8).collect();
+                let name = std::path::Path::new(&relative)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| relative.clone());
+                let label = format!("{name} ({short})");
+                let job_root = root.clone();
+                let job_relative = relative.clone();
+                self.spawn(
+                    "rev-version",
+                    format!("rev-version:{root:?}:{revision}:{relative}"),
+                    move || {
+                        let result =
+                            lazecode_git::revision_file_bytes(&job_root, &revision, &job_relative)
+                                .map_err(|err| err.to_string());
                         JobResult::RepositoryVersionLoaded {
                             root: job_root,
                             path: job_relative,

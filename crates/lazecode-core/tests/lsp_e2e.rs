@@ -103,7 +103,6 @@ fn stdout_closed_while_server_alive_fails_requests_and_records_backoff() {
     manager.shutdown_all();
 }
 
-
 #[test]
 #[ignore = "requires rust-analyzer and cargo on PATH"]
 fn rust_analyzer_initializes_and_answers_hover() {

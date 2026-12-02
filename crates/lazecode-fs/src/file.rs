@@ -100,10 +100,10 @@ pub fn read_text_file_with_limit(path: &Path, limit: u64) -> Result<TextFile> {
     })?;
 
     let has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
-    let has_utf32_bom =
-        bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]);
-    let has_utf16_bom = !has_utf32_bom
-        && (bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]));
+    let has_utf32_bom = bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+        || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]);
+    let has_utf16_bom =
+        !has_utf32_bom && (bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]));
     if !has_utf8_bom && !has_utf16_bom {
         if let Some(index) = bytes.iter().position(|b| *b == 0) {
             // A NUL in the first 8 KiB is a solid binary signal; a stray NUL deep

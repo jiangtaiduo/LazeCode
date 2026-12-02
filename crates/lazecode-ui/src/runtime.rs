@@ -54,6 +54,29 @@ pub(crate) type DiffRowCacheEntry = (
 pub(crate) type CompareDagCacheEntry = ((usize, String, String), lazecode_git::DagLayout);
 use terminal::{PendingCloseProbe, PendingQuitProbe};
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TabDragState {
+    pub(crate) tab_id: u64,
+    pub(crate) start_pos: egui::Pos2,
+    pub(crate) active: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveListRegion {
+    FilesTree,
+    ChangesList,
+    StashList,
+    ShelfList,
+    CompareDrawer,
+    GitBranchesTree,
+    GitLogCommits,
+    GitCommitDetails,
+    CompareBranchesPane(u8),
+    CompareBranchesDetails(u8),
+    Editor,
+    Terminal,
+}
+
 /// Overlay state remembered after the previous frame's shortcut pass. Escape
 /// is often consumed while an overlay is drawn (search, menus, dialogs);
 /// comparing this snapshot keeps the shared handler from closing two layers
@@ -146,6 +169,8 @@ pub struct UiRuntime {
     pub(crate) terminal_graphics: HashMap<u64, crate::terminal::GraphicsCache>,
     /// Per-pane process activity from the 2s background probe.
     pub terminal_busy: HashMap<u64, TerminalBusyState>,
+    /// Unread completion/failure badges for non-active projects keyed by project root.
+    pub project_attention: HashMap<PathBuf, ProjectAttention>,
     /// Filtered Git-log view + lane layout, reused until its inputs change.
     pub(crate) git_log_cache: Option<GitLogCache>,
     /// Filtered/sorted Git branch rows, rebuilt only when their inputs change.
@@ -225,6 +250,11 @@ pub struct UiRuntime {
     pub(crate) frame_count: u64,
     pub(crate) branch_create_error: Option<String>,
     pub(crate) last_revealed_tab: Option<u64>,
+    pub(crate) last_revealed_terminal_tab: Option<u64>,
+    pub(crate) editor_tab_drag: Option<TabDragState>,
+    pub(crate) terminal_tab_drag: Option<TabDragState>,
+    pub active_list_region: Option<ActiveListRegion>,
+    pub(crate) editor_cursor_moved_at: Option<f64>,
     pub(crate) last_revealed_cmp_file: Option<String>,
     pub(crate) ime_preedit: String,
     /// True while a Chinese/Japanese/Korean IME owns an uncommitted
@@ -310,6 +340,7 @@ impl Default for UiRuntime {
             terminal_wake: HashMap::new(),
             terminal_graphics: HashMap::new(),
             terminal_busy: HashMap::new(),
+            project_attention: HashMap::new(),
             git_log_cache: None,
             ref_list_cache: None,
             commit_file_cache: None,
@@ -355,6 +386,11 @@ impl Default for UiRuntime {
             frame_count: 0,
             branch_create_error: None,
             last_revealed_tab: None,
+            last_revealed_terminal_tab: None,
+            editor_tab_drag: None,
+            terminal_tab_drag: None,
+            active_list_region: None,
+            editor_cursor_moved_at: None,
             last_revealed_cmp_file: None,
             ime_preedit: String::new(),
             ime_composing: false,
@@ -678,6 +714,57 @@ impl UiRuntime {
         self.editor_focus = None;
     }
 
+    /// Move list/region focus to `region`, clearing stale selections in other
+    /// pure-selection regions while letting context-driving commit lists retain
+    /// their data in an unfocused visual state.
+    pub fn focus_list_region(&mut self, model: &mut AppModel, region: ActiveListRegion) {
+        if self.active_list_region == Some(region) {
+            return;
+        }
+        self.active_list_region = Some(region);
+        if region != ActiveListRegion::FilesTree {
+            model.ui.tree_selection.clear();
+            model.ui.tree_selected = None;
+        }
+        if region != ActiveListRegion::StashList {
+            self.stash_file_sel = None;
+        }
+        if region != ActiveListRegion::ShelfList {
+            self.shelf_file_sel.clear();
+        }
+        if region != ActiveListRegion::CompareDrawer {
+            self.last_revealed_cmp_file = None;
+        }
+        if let Some(project) = model.active_project_mut() {
+            if region != ActiveListRegion::ChangesList {
+                project.change_selection.clear();
+                project.change_anchor = None;
+            }
+            if region != ActiveListRegion::CompareDrawer {
+                if let Some(session) = project.compare_session.as_mut() {
+                    session.selected = None;
+                }
+            }
+            if region != ActiveListRegion::GitBranchesTree {
+                project.ref_selection.clear();
+            }
+        }
+        for side in 0..=1u8 {
+            if region != ActiveListRegion::CompareBranchesDetails(side) {
+                let view = if side == 0 {
+                    &mut model.ui.compare_branches.left_view
+                } else {
+                    &mut model.ui.compare_branches.right_view
+                };
+                view.selected_file = None;
+            }
+        }
+    }
+
+    pub fn list_region_focused(&self, region: ActiveListRegion, window_focused: bool) -> bool {
+        window_focused && self.active_list_region == Some(region)
+    }
+
     /// True when a text surface (console or editor) owns the keyboard: no
     /// overlay/text field is taking keys, and the focused surface is the
     /// active pane/tab of the active project.
@@ -794,30 +881,156 @@ impl UiRuntime {
         }
     }
 
-    /// Aggregate live process activity for one project.
-    pub fn project_busy(&self, project: &ProjectState) -> TerminalBusyState {
-        let mut out = TerminalBusyState::default();
-        for pane in project
-            .worktrees
-            .iter()
-            .flat_map(|worktree| worktree.terminals.iter())
-            .flat_map(|tab| tab.panes.iter())
+    /// Clear any unread background terminal completion/failure badge for `root`.
+    pub fn clear_project_attention(&mut self, root: &std::path::Path) {
+        self.project_attention.remove(root);
+    }
+
+    /// Record completion/failure of a foreground command in a non-active project.
+    /// `Failed` takes precedence over `Completed`.
+    pub fn note_background_terminal_exit(
+        &mut self,
+        root: &std::path::Path,
+        exit_code: Option<i32>,
+        was_substantive: bool,
+    ) {
+        if exit_code.is_some_and(|code| code != 0) {
+            self.project_attention
+                .insert(root.to_path_buf(), ProjectAttention::Failed);
+        } else if was_substantive {
+            self.project_attention
+                .entry(root.to_path_buf())
+                .or_insert(ProjectAttention::Completed);
+        }
+    }
+
+    /// Switch active project, clear any unread background completion badge on
+    /// the destination project, and reset per-session terminal rendering state.
+    pub fn switch_project(&mut self, model: &mut AppModel, index: usize) {
+        model.switch_project(index);
+        if let Some(root) = model
+            .projects
+            .get(index)
+            .map(|project| project.root.clone())
         {
-            let Some(state) = self.terminal_busy.get(&pane.id) else {
-                continue;
-            };
-            if !state.busy {
-                continue;
-            }
-            out.busy = true;
-            out.outputting |= state.outputting;
-            for command in &state.commands {
-                if !out.commands.iter().any(|existing| existing == command) {
-                    out.commands.push(command.clone());
+            self.clear_project_attention(&root);
+        }
+        self.clear_terminal_cache();
+    }
+
+    /// Jump directly to a specific project's terminal pane, revealing the
+    /// terminal dock, clearing any background attention dot on that project,
+    /// and giving that pane keyboard focus.
+    pub fn activate_terminal_pane(
+        &mut self,
+        model: &mut AppModel,
+        project_index: usize,
+        worktree_index: usize,
+        pane_id: u64,
+    ) -> bool {
+        let valid = model
+            .projects
+            .get(project_index)
+            .and_then(|project| project.worktrees.get(worktree_index))
+            .is_some_and(|worktree| {
+                worktree
+                    .terminals
+                    .iter()
+                    .any(|tab| tab.pane(pane_id).is_some())
+            });
+        if !valid {
+            return false;
+        }
+        let switched_project = model.active_project != Some(project_index);
+        if switched_project {
+            self.switch_project(model, project_index);
+        } else if let Some(root) = model
+            .projects
+            .get(project_index)
+            .map(|project| project.root.clone())
+        {
+            self.clear_project_attention(&root);
+        }
+        if let Some(project) = model.projects.get_mut(project_index) {
+            project.active_worktree = worktree_index;
+            if let Some(worktree) = project.worktrees.get_mut(worktree_index) {
+                if let Some(tab) = worktree
+                    .terminals
+                    .iter_mut()
+                    .find(|tab| tab.pane(pane_id).is_some())
+                {
+                    tab.active_pane = pane_id;
                 }
+                worktree.active_terminal = Some(pane_id);
             }
         }
+        model.ui.terminal_visible = true;
+        if model.ui.terminal_placement == lazecode_core::TerminalPlacement::Bottom {
+            model.ui.panel_visible = false;
+        }
+        model.ui.panel_tab = lazecode_core::PanelTab::Console;
+        if !switched_project {
+            self.clear_terminal_cache();
+        }
+        self.focus_list_region(model, ActiveListRegion::Terminal);
+        self.set_terminal_focus(pane_id);
+        true
+    }
+
+    /// Aggregate live process activity and unread background attention for
+    /// one project. Outputting consoles float first in `active_entries`.
+    pub fn project_activity(&self, project: &ProjectState) -> ProjectActivity {
+        let mut out = ProjectActivity {
+            attention: self.project_attention.get(&project.root).copied(),
+            ..ProjectActivity::default()
+        };
+        for (worktree_index, worktree) in project.worktrees.iter().enumerate() {
+            for pane in worktree.terminals.iter().flat_map(|tab| tab.panes.iter()) {
+                let Some(state) = self.terminal_busy.get(&pane.id) else {
+                    continue;
+                };
+                if !state.busy {
+                    continue;
+                }
+                out.busy_count += 1;
+                if state.outputting {
+                    out.outputting_count += 1;
+                }
+                for command in &state.commands {
+                    if !out.commands.iter().any(|existing| existing == command) {
+                        out.commands.push(command.clone());
+                    }
+                }
+                let label = if !state.commands.is_empty() {
+                    state.commands.join(" ")
+                } else {
+                    pane.title.clone()
+                };
+                out.active_entries.push(ActiveConsoleEntry {
+                    worktree_index,
+                    worktree_name: worktree.name.clone(),
+                    pane_id: pane.id,
+                    label,
+                    commands: state.commands.clone(),
+                    outputting: state.outputting,
+                    elapsed_secs: pane.started.elapsed().as_secs(),
+                });
+            }
+        }
+        out.active_entries
+            .sort_by_key(|entry| std::cmp::Reverse(entry.outputting));
         out
+    }
+
+    /// Aggregate live process activity for one project.
+    pub fn project_busy(&self, project: &ProjectState) -> TerminalBusyState {
+        let activity = self.project_activity(project);
+        TerminalBusyState {
+            busy: activity.busy_count > 0,
+            outputting: activity.outputting_count > 0,
+            commands: activity.commands,
+            last_output_ms: None,
+        }
     }
 
     pub fn busy_count(&self) -> usize {
@@ -1237,7 +1450,9 @@ impl UiRuntime {
     /// kitty texture caches from outliving their panes.
     pub fn prune_terminal_caches(&mut self, model: &AppModel) {
         let mut live = std::collections::HashSet::new();
+        let mut live_roots = std::collections::HashSet::new();
         for project in &model.projects {
+            live_roots.insert(project.root.clone());
             for worktree in &project.worktrees {
                 for tab in &worktree.terminals {
                     live.extend(tab.panes.iter().map(|pane| pane.id));
@@ -1255,6 +1470,8 @@ impl UiRuntime {
         self.terminal_busy.retain(|id, _| alive(id));
         self.terminal_scroll_fraction.retain(|id, _| alive(id));
         self.terminal_resize.retain(|id, _| alive(id));
+        self.project_attention
+            .retain(|root, _| live_roots.contains(root));
         if self.terminal_focus.is_some_and(|id| !alive(&id)) {
             self.terminal_focus = None;
         }
@@ -1411,5 +1628,31 @@ mod tests {
         assert_eq!(commit, None, "a stale preedit must not be committed");
         assert!(!rt.ime_composing);
         assert!(rt.ime_preedit.is_empty());
+    }
+
+    #[test]
+    fn background_attention_prefers_failed_over_completed() {
+        let mut rt = UiRuntime::default();
+        let root = std::path::PathBuf::from("/tmp/attention-demo");
+        rt.note_background_terminal_exit(&root, Some(0), false);
+        assert_eq!(rt.project_attention.get(&root), None);
+        rt.note_background_terminal_exit(&root, Some(0), true);
+        assert_eq!(
+            rt.project_attention.get(&root).copied(),
+            Some(ProjectAttention::Completed)
+        );
+        rt.note_background_terminal_exit(&root, Some(101), false);
+        assert_eq!(
+            rt.project_attention.get(&root).copied(),
+            Some(ProjectAttention::Failed)
+        );
+        // Subsequent zero exit does not downgrade an unread failure.
+        rt.note_background_terminal_exit(&root, Some(0), true);
+        assert_eq!(
+            rt.project_attention.get(&root).copied(),
+            Some(ProjectAttention::Failed)
+        );
+        rt.clear_project_attention(&root);
+        assert_eq!(rt.project_attention.get(&root), None);
     }
 }

@@ -598,12 +598,7 @@ pub fn rebase_abort(root: &Path) -> Result<String> {
         return run(root, &["rebase", "--abort"]).map(|_| "rebase aborted".to_string());
     };
     let tracked = tracked_paths(&repo, tree_of(&repo, meta.orig_head)?)?;
-    reset_with_tracked(
-        root,
-        &meta.orig_head.to_string(),
-        ResetMode::Hard,
-        &tracked,
-    )?;
+    reset_with_tracked(root, &meta.orig_head.to_string(), ResetMode::Hard, &tracked)?;
     if let Some(name) = &meta.head_name {
         attach_head(&repo, name)?;
     }
@@ -783,11 +778,7 @@ fn write_conflict_state(
         Ok(())
     })();
     if let Err(error) = result {
-        ConflictRollback {
-            backup,
-            old_index,
-        }
-        .rollback(repo);
+        ConflictRollback { backup, old_index }.rollback(repo);
         return Err(error);
     }
     // The caller owns the rollback until the sequencer state is durable.

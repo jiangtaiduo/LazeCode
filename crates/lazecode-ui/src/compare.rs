@@ -7,6 +7,7 @@ mod pane;
 mod prelude;
 
 use details::*;
+pub(crate) use details::{resolve_detail_source, CompareDetailSource};
 use pane::*;
 use pane::{DETAILS_HEAD_H, FILE_ROW_H, ROOT_ROW_H};
 

@@ -109,7 +109,7 @@ pub(super) fn consoles(
                     },
                     busy,
                     outputting,
-                    elapsed: format_elapsed(terminal.started.elapsed().as_secs()),
+                    elapsed: crate::widgets::format_elapsed(terminal.started.elapsed().as_secs()),
                 });
             }
             worktree_group.outputting = worktree_group
@@ -264,17 +264,23 @@ pub(super) fn consoles(
                                 Vec2::new(ui.available_width(), 44.0),
                                 Sense::click(),
                             );
-                            let active = console_row_active(
-                                model,
-                                row.project,
-                                row.worktree,
-                                row.terminal,
-                            );
+                            let active =
+                                console_row_active(model, row.project, row.worktree, row.terminal);
                             if active {
+                                let window_focused = crate::widgets::window_focused(ui.ctx());
+                                let focused = rt.list_region_focused(
+                                    crate::runtime::ActiveListRegion::Terminal,
+                                    window_focused,
+                                );
+                                let bg = if focused {
+                                    p.active
+                                } else {
+                                    p.active.gamma_multiply(0.55)
+                                };
                                 ui.painter().rect_filled(
                                     row_rect.shrink2(Vec2::new(6.0, 2.0)),
                                     egui::CornerRadius::same(4),
-                                    p.active,
+                                    bg,
                                 );
                             } else if response.hovered() {
                                 ui.painter().rect_filled(
@@ -283,10 +289,11 @@ pub(super) fn consoles(
                                     p.hover,
                                 );
                             }
-                            // 状态：空闲灰点 / 运行中绿对勾 / 输出中主题色旋转指示。
+                            // 状态：空闲灰点 / 运行中绿对勾 / 输出中流式色旋转指示。
+                            let stream_col = crate::widgets::output_stream_color(&p);
                             let glyph = Pos2::new(row_rect.left() + 46.0, row_rect.center().y);
                             if row.outputting {
-                                paint_output_spinner(ui, glyph, 5.0, p.accent);
+                                paint_output_spinner(ui, glyph, 5.0, stream_col);
                             } else if row.busy {
                                 paint_icon(
                                     ui.painter(),
@@ -327,23 +334,12 @@ pub(super) fn consoles(
                                 if row.busy { p.text2 } else { p.text3 },
                             );
                             if response.clicked() {
-                                model.switch_project(row.project);
-                                model.projects[row.project].active_worktree = row.worktree;
-                                let worktree =
-                                    &mut model.projects[row.project].worktrees[row.worktree];
-                                if let Some(tab) = worktree
-                                    .terminals
-                                    .iter_mut()
-                                    .find(|tab| tab.pane(row.terminal).is_some())
-                                {
-                                    tab.active_pane = row.terminal;
-                                }
-                                worktree.active_terminal = Some(row.terminal);
-                                model.ui.panel_visible = true;
-                                model.ui.terminal_visible = true;
-                                model.ui.panel_visible = false;
-                                rt.clear_terminal_cache();
-                                rt.set_terminal_focus(row.terminal);
+                                rt.activate_terminal_pane(
+                                    model,
+                                    row.project,
+                                    row.worktree,
+                                    row.terminal,
+                                );
                             }
                         }
                     }
@@ -375,19 +371,14 @@ pub(super) fn consoles(
 /// Highlight only the pane the terminal dock actually shows. Every worktree
 /// remembers its own active pane, so checking only `active_terminal` leaves
 /// rows from non-focused checkouts highlighted at the same time.
-fn console_row_active(
-    model: &AppModel,
-    project: usize,
-    worktree: usize,
-    terminal: u64,
-) -> bool {
+fn console_row_active(model: &AppModel, project: usize, worktree: usize, terminal: u64) -> bool {
     model.active_project == Some(project)
         && model.projects[project].active_worktree == worktree
         && model.projects[project].worktrees[worktree].active_terminal == Some(terminal)
 }
 
-/// 组头右侧的状态摘要：只统计控制台条目前面红色转圈（正在输出）的数量。
-/// 没有红圈时显示灰色 `idle`。
+/// 组头右侧的状态摘要：只统计控制台条目前面旋转圆弧（正在输出）的数量。
+/// 没有流式输出时显示灰色 `idle`。
 fn group_summary(
     ui: &Ui,
     model: &AppModel,
@@ -396,6 +387,7 @@ fn group_summary(
     outputting: usize,
     p: crate::theme::Palette,
 ) {
+    let stream_col = crate::widgets::output_stream_color(&p);
     let (text, color) = if outputting > 0 {
         (
             if model.settings.language.is_zh() {
@@ -403,7 +395,7 @@ fn group_summary(
             } else {
                 format!("{outputting} running")
             },
-            p.rose,
+            stream_col,
         )
     } else {
         (crate::tr!(model, "idle", "空闲").to_string(), p.text3)
@@ -422,11 +414,16 @@ fn group_summary(
         color,
     );
     if outputting > 0 {
-        paint_output_spinner(ui, Pos2::new(right - width - 11.0, center_y), 4.5, p.rose);
+        paint_output_spinner(
+            ui,
+            Pos2::new(right - width - 11.0, center_y),
+            4.5,
+            stream_col,
+        );
     }
 }
 
-/// 红色旋转圆弧，语义与项目条 marquee 的“正在输出”一致；按 30 fps 重绘。
+/// 旋转圆弧，语义与项目条轨道流指示“正在输出”一致；按 30 fps 重绘。
 fn paint_output_spinner(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
     let time = ui.ctx().input(|input| input.time) as f32;
     let start = (time * 1.8).rem_euclid(std::f32::consts::TAU);
@@ -442,16 +439,6 @@ fn paint_output_spinner(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
         .add(egui::Shape::line(points, Stroke::new(1.8, color)));
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(33));
-}
-
-fn format_elapsed(seconds: u64) -> String {
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds < 3600 {
-        format!("{}m {:02}s", seconds / 60, seconds % 60)
-    } else {
-        format!("{}h {:02}m", seconds / 3600, (seconds % 3600) / 60)
-    }
 }
 
 #[cfg(test)]
@@ -485,7 +472,9 @@ mod tests {
             favorite_branches: HashSet::new(),
             git_cmd_log: Vec::new(),
         };
-        model.projects.push(ProjectState::open(root.clone(), &settings, None).unwrap());
+        model
+            .projects
+            .push(ProjectState::open(root.clone(), &settings, None).unwrap());
         model.projects[0].worktrees.push(WorktreeState::load(
             "feature".to_string(),
             other,

@@ -368,8 +368,7 @@ pub(super) fn draw_project_menu(
         model.forget_recent(&path);
     }
     if let Some(index) = switch_to {
-        model.switch_project(index);
-        rt.clear_terminal_cache();
+        rt.switch_project(model, index);
     }
     if let Some(path) = open_recent {
         model.queue(Command::OpenProject(path));
@@ -593,15 +592,44 @@ pub(super) fn draw_project_rail_context_menu(
     let is_active = model.active_project == Some(project);
     let root = proj.root.clone();
     let name = proj.name.clone();
+    let activity = rt.project_activity(proj);
+    let active_total = activity.active_entries.len();
+    let consoles: Vec<_> = activity
+        .active_entries
+        .into_iter()
+        .take(5)
+        .map(|entry| {
+            let elapsed = crate::widgets::format_elapsed(entry.elapsed_secs);
+            let label = format!("    {} ({}) · {elapsed}", entry.label, entry.worktree_name);
+            (entry, label)
+        })
+        .collect();
     let labels = [
-        if zh { "切换到此项目" } else { "Switch to Project" },
+        if zh {
+            "切换到此项目"
+        } else {
+            "Switch to Project"
+        },
         if zh { "新建终端" } else { "New Terminal" },
-        if zh { "在 Finder 中显示" } else { "Reveal in Finder" },
+        if zh {
+            "在 Finder 中显示"
+        } else {
+            "Reveal in Finder"
+        },
         if zh { "关闭项目" } else { "Close Project" },
     ];
-    let w = menu_width(ui, labels, 180.0);
+    let width_labels = labels
+        .iter()
+        .copied()
+        .chain(consoles.iter().map(|(_, label)| label.as_str()));
+    let w = menu_width(ui, width_labels, 180.0);
     let pad = 6.0;
-    let h = pad * 2.0 + 4.0 * MENU_ROW_H + 8.0;
+    let console_section_h = if consoles.is_empty() {
+        0.0
+    } else {
+        20.0 + consoles.len() as f32 * MENU_ROW_H + 8.0
+    };
+    let h = pad * 2.0 + console_section_h + 4.0 * MENU_ROW_H + 8.0;
     let rect = popover_rect(rt, screen, menu.anchor, w, h);
     menu_frame(ui, rect, theme);
 
@@ -613,6 +641,60 @@ pub(super) fn draw_project_rail_context_menu(
             Vec2::new(rect.width() - pad * 2.0, MENU_ROW_H),
         )
     };
+    if !consoles.is_empty() {
+        let heading = if active_total > consoles.len() {
+            if zh {
+                format!("活跃终端 ({active_total})")
+            } else {
+                format!("Active Consoles ({active_total})")
+            }
+        } else if zh {
+            "活跃终端".to_owned()
+        } else {
+            "Active Consoles".to_owned()
+        };
+        ui.painter().text(
+            Pos2::new(rect.left() + pad + 10.0, y + 10.0),
+            Align2::LEFT_CENTER,
+            heading,
+            FontId::proportional(10.5),
+            theme.palette.text3,
+        );
+        y += 20.0;
+        let stream_col = crate::widgets::output_stream_color(&theme.palette);
+        for (entry, row_label) in &consoles {
+            let rr = row_rect(y);
+            let clicked = menu_row(
+                ui,
+                theme,
+                rr,
+                ui.scope_id()
+                    .with(("rail-ctx-active", project, entry.pane_id)),
+                row_label,
+                false,
+                true,
+            );
+            let dot_col = if entry.outputting {
+                stream_col
+            } else {
+                theme.palette.running
+            };
+            ui.painter()
+                .circle_filled(Pos2::new(rr.left() + 12.5, rr.center().y), 2.8, dot_col);
+            if clicked {
+                rt.activate_terminal_pane(model, project, entry.worktree_index, entry.pane_id);
+                close = true;
+            }
+            y += MENU_ROW_H;
+        }
+        y += 4.0;
+        ui.painter().hline(
+            (rect.left() + 8.0)..=(rect.right() - 8.0),
+            y - 2.0,
+            Stroke::new(1.0, theme.palette.border_soft),
+        );
+        y += 4.0;
+    }
     if menu_row(
         ui,
         theme,
@@ -622,8 +704,7 @@ pub(super) fn draw_project_rail_context_menu(
         false,
         !is_active,
     ) {
-        model.switch_project(project);
-        rt.clear_terminal_cache();
+        rt.switch_project(model, project);
         close = true;
     }
     y += MENU_ROW_H;
@@ -636,8 +717,7 @@ pub(super) fn draw_project_rail_context_menu(
         false,
         true,
     ) {
-        model.switch_project(project);
-        rt.clear_terminal_cache();
+        rt.switch_project(model, project);
         model.queue(Command::NewTerminal);
         close = true;
     }

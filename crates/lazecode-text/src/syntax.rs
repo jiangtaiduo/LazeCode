@@ -544,7 +544,10 @@ mod tests {
 
         highlighter.ensure(&rope, 0, 1);
         assert!(is_poisoned(&highlighter, 0), "cached line 0 was re-parsed");
-        assert!(!is_poisoned(&highlighter, 1), "missing line 1 was not parsed");
+        assert!(
+            !is_poisoned(&highlighter, 1),
+            "missing line 1 was not parsed"
+        );
         assert!(highlighter.cache[1].is_some());
     }
 }

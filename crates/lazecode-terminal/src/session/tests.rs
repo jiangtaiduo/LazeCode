@@ -1548,8 +1548,6 @@ fn scrolled_viewport_keeps_its_distance_when_cold_rows_are_evicted() {
         first.contains("row-38") || first.contains("row-39"),
         "viewport should show recent history, not the oldest retained row: {first:?}"
     );
-
-
 }
 #[test]
 fn grapheme_cells_keep_bold_and_inverse_attributes() {
@@ -1571,7 +1569,11 @@ fn grapheme_cells_keep_bold_and_inverse_attributes() {
         },
         std::time::Duration::from_secs(5),
     );
-    assert!(found, "grapheme cell never appeared: {:?}", session.history_stats());
+    assert!(
+        found,
+        "grapheme cell never appeared: {:?}",
+        session.history_stats()
+    );
     let cell = (0..snap.rows)
         .flat_map(|row| (0..snap.cols).map(move |col| (row, col)))
         .filter_map(|(row, col)| {
@@ -1581,7 +1583,9 @@ fn grapheme_cells_keep_bold_and_inverse_attributes() {
         .next()
         .expect("grapheme cell");
     assert!(
-        cell.text.as_deref().is_some_and(|text| text.contains('\u{301}')),
+        cell.text
+            .as_deref()
+            .is_some_and(|text| text.contains('\u{301}')),
         "combining mark missing from cell text"
     );
     assert!(
@@ -1622,13 +1626,21 @@ fn invalid_regex_literal_fallback_keeps_smart_case_in_hot_and_cold() {
     );
     let hot = snap.hot_history_size as i32;
     let sensitive = session.search("MIXED-LITERAL[");
-    assert_eq!(sensitive.len(), 2, "uppercase literal must stay case-sensitive: {sensitive:?}");
+    assert_eq!(
+        sensitive.len(),
+        2,
+        "uppercase literal must stay case-sensitive: {sensitive:?}"
+    );
     assert!(
         sensitive.iter().any(|hit| hit.line < -hot),
         "uppercase literal must also match in cold history: {sensitive:?} (hot={hot})"
     );
     let folded = session.search("mixed-literal[");
-    assert_eq!(folded.len(), 3, "lowercase literal must fold case in both tiers: {folded:?}");
+    assert_eq!(
+        folded.len(),
+        3,
+        "lowercase literal must fold case in both tiers: {folded:?}"
+    );
 }
 
 #[test]

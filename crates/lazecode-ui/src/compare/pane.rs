@@ -71,11 +71,7 @@ pub(super) fn draw_pane(
         Align2::LEFT_CENTER,
     );
     if side_index == 0 {
-        let label = if zh {
-            "交换分支"
-        } else {
-            "Swap Branches"
-        };
+        let label = if zh { "交换分支" } else { "Swap Branches" };
         let label_w = crate::widgets::text_width(ui.painter(), label, FontId::proportional(12.0));
         let w = label_w + 30.0;
         let swap = Rect::from_min_size(
@@ -95,9 +91,16 @@ pub(super) fn draw_pane(
         }
         paint_icon(
             ui.painter(),
-            Rect::from_center_size(Pos2::new(swap.left() + 12.0, swap.center().y), Vec2::splat(12.0)),
+            Rect::from_center_size(
+                Pos2::new(swap.left() + 12.0, swap.center().y),
+                Vec2::splat(12.0),
+            ),
             Icon::Swap,
-            if resp.hovered() { p.text_bright } else { p.text2 },
+            if resp.hovered() {
+                p.text_bright
+            } else {
+                p.text2
+            },
         );
         ui.painter().text(
             Pos2::new(swap.left() + 22.0, swap.center().y),
@@ -411,7 +414,14 @@ pub(super) fn draw_pane(
             Vec2::new(toggle_w, 18.0),
         );
         let _ = has_side_data;
-        if cb_toggle(ui, theme, regex_rect, ("cb-regex", side_index), ".*", use_regex) {
+        if cb_toggle(
+            ui,
+            theme,
+            regex_rect,
+            ("cb-regex", side_index),
+            ".*",
+            use_regex,
+        ) {
             let view = if side_index == 0 {
                 &mut model.ui.compare_branches.left_view
             } else {
@@ -419,7 +429,14 @@ pub(super) fn draw_pane(
             };
             view.regex = !view.regex;
         }
-        if cb_toggle(ui, theme, case_rect, ("cb-case", side_index), "Cc", match_case) {
+        if cb_toggle(
+            ui,
+            theme,
+            case_rect,
+            ("cb-case", side_index),
+            "Cc",
+            match_case,
+        ) {
             let view = if side_index == 0 {
                 &mut model.ui.compare_branches.left_view
             } else {
@@ -430,6 +447,16 @@ pub(super) fn draw_pane(
     }
 
     // ---- 过滤后的可见提交（搜索/作者/日期/引用过滤，保持显示顺序）----
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let region_focused = rt.list_region_focused(
+        crate::runtime::ActiveListRegion::CompareBranchesPane(side_index),
+        window_focused,
+    );
+    let selected_bg = if region_focused {
+        p.selected_row
+    } else {
+        p.active.gamma_multiply(0.55)
+    };
     let visible: &[usize] = {
         let view = if side_index == 0 {
             &model.ui.compare_branches.left_view
@@ -486,6 +513,7 @@ pub(super) fn draw_pane(
 
     let mut click: Option<(String, bool, bool)> = None;
     let mut double_click: Option<String> = None;
+    let mut right_click: Option<(String, Rect)> = None;
     let footer_row = side.truncated;
     let row_total = visible.len() + usize::from(footer_row);
     let show_graph = rt.cb_show_graph[side_index_us];
@@ -493,8 +521,14 @@ pub(super) fn draw_pane(
     let dag = if show_graph {
         let dag_key = (
             side.commits.len(),
-            side.commits.first().map(|c| c.id.clone()).unwrap_or_default(),
-            side.commits.last().map(|c| c.id.clone()).unwrap_or_default(),
+            side.commits
+                .first()
+                .map(|c| c.id.clone())
+                .unwrap_or_default(),
+            side.commits
+                .last()
+                .map(|c| c.id.clone())
+                .unwrap_or_default(),
         );
         if rt.compare_dag_cache[side_index_us]
             .as_ref()
@@ -626,9 +660,9 @@ pub(super) fn draw_pane(
                     );
                     let is_selected = selected.contains(&commit.id);
                     if is_selected {
-                        // .log-row.active → #26415f。
+                        // .log-row.active → #26415f (unfocused dims to muted accent).
                         ui.painter()
-                            .rect_filled(row, egui::CornerRadius::ZERO, p.selected_row);
+                            .rect_filled(row, egui::CornerRadius::ZERO, selected_bg);
                     } else if response.hovered() {
                         ui.painter()
                             .rect_filled(row, egui::CornerRadius::ZERO, p.hover);
@@ -642,7 +676,7 @@ pub(super) fn draw_pane(
                     // DAG cell（26px，与行高等高）。
                     if show_graph {
                         let row_bg = if is_selected {
-                            p.selected_row
+                            selected_bg
                         } else if response.hovered() {
                             p.hover
                         } else {
@@ -749,6 +783,13 @@ pub(super) fn draw_pane(
                     if response.double_clicked() {
                         double_click = Some(commit.id.clone());
                     }
+                    if response.secondary_clicked() {
+                        let anchor = ui
+                            .input(|i| i.pointer.hover_pos())
+                            .map(|pos| Rect::from_min_size(pos, Vec2::splat(1.0)))
+                            .unwrap_or(row);
+                        right_click = Some((commit.id.clone(), anchor));
+                    }
                 }
             });
     });
@@ -795,12 +836,47 @@ pub(super) fn draw_pane(
         }
         view.selected_file = None;
         view.detail = None;
+        rt.focus_list_region(
+            model,
+            crate::runtime::ActiveListRegion::CompareBranchesPane(side_index),
+        );
     }
     if let Some(id) = double_click {
+        rt.focus_list_region(
+            model,
+            crate::runtime::ActiveListRegion::CompareBranchesPane(side_index),
+        );
         model.queue(Command::OpenCommitDiff {
             commit: id,
             path: String::new(),
         });
+    }
+    if let Some((hash, anchor)) = right_click {
+        rt.focus_list_region(
+            model,
+            crate::runtime::ActiveListRegion::CompareBranchesPane(side_index),
+        );
+        let state = &mut model.ui.compare_branches;
+        let view = if side_index == 0 {
+            &mut state.left_view
+        } else {
+            &mut state.right_view
+        };
+        if !view.selected.contains(&hash) || view.select_all {
+            view.select_all = false;
+            view.selected = vec![hash.clone()];
+            view.anchor = Some(hash.clone());
+            view.selected_file = None;
+            view.detail = None;
+        }
+        rt.open_menu(
+            crate::runtime::MenuKind::CompareBranchCommitMenu {
+                project: model.active_project.unwrap_or(0),
+                side: side_index,
+            },
+            anchor,
+            Some(hash),
+        );
     }
 
     // 详情文件加载触发（对齐稳定版：选择即加载）。

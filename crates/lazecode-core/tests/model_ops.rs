@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
+use lazecode_core::revision_snapshot_dir;
 use lazecode_core::{
     AppModel, PaneSplit, PanelTab, ProjectState, Settings, SidebarView, TabKind, UiState,
     WorkspaceFile, MAX_PANES_PER_TAB,
 };
-use lazecode_core::revision_snapshot_dir;
 use std::collections::HashSet;
 
 /// Env vars are process-global; hold one lock for every test that points the
@@ -1339,7 +1339,10 @@ fn saving_workspace_syncs_the_active_checkout_view() {
     model.save_workspace();
 
     let saved = WorkspaceFile::load();
-    let views = saved.worktree_views.get(&project_root).expect("project views");
+    let views = saved
+        .worktree_views
+        .get(&project_root)
+        .expect("project views");
     let view = views.get("main").expect("main checkout view");
     assert!(
         !view.sidebar_visible,
@@ -1398,7 +1401,12 @@ fn revision_snapshot_paths_are_not_persisted_in_the_workspace() {
     let mut project = ProjectState::open(root, &settings, None).unwrap();
     project.open_file(source.clone(), &settings).unwrap();
     let snapshot = project
-        .open_revision_snapshot(&source, &b"snapshot text"[..], "note.txt (HEAD)".into(), &settings)
+        .open_revision_snapshot(
+            &source,
+            &b"snapshot text"[..],
+            "note.txt (HEAD)".into(),
+            &settings,
+        )
         .unwrap();
     let snapshot_path = match &project.tab_by_id(snapshot).unwrap().kind {
         TabKind::File(file) => file.doc.path.clone(),
@@ -1412,7 +1420,11 @@ fn revision_snapshot_paths_are_not_persisted_in_the_workspace() {
 
     let saved = WorkspaceFile::load();
     let tabs = saved.open_tabs.get(&model.projects[0].root).expect("tabs");
-    assert_eq!(tabs, &vec![source.clone()], "a temp snapshot has no meaning after restart");
+    assert_eq!(
+        tabs,
+        &vec![source.clone()],
+        "a temp snapshot has no meaning after restart"
+    );
     assert_ne!(
         saved.active_tabs.get(&model.projects[0].root),
         Some(&snapshot_path)
@@ -1496,7 +1508,11 @@ fn legacy_favorites_survive_startup_without_a_project() {
         favorite_branches: vec!["main".into()],
         ..Default::default()
     };
-    std::fs::write(config.join("workspace.toml"), toml::to_string(&workspace).unwrap()).unwrap();
+    std::fs::write(
+        config.join("workspace.toml"),
+        toml::to_string(&workspace).unwrap(),
+    )
+    .unwrap();
 
     let mut model = AppModel::new(Settings::default(), None);
     assert!(

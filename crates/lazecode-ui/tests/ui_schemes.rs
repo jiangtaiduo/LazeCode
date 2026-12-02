@@ -7,8 +7,7 @@ use std::path::PathBuf;
 
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Vec2, ViewportId, ViewportInfo};
 use lazecode_core::{
-    AppModel, Language, PanelTab, ProjectState, Settings, SidebarView, ThemeMode, UiScheme,
-    UiState,
+    AppModel, Language, PanelTab, ProjectState, Settings, SidebarView, ThemeMode, UiScheme, UiState,
 };
 use lazecode_ui::UiRuntime;
 
@@ -162,9 +161,11 @@ fn all_four_schemes_render_full_workspace_and_welcome_cleanly() {
 #[test]
 fn settings_appearance_allows_clicking_all_four_ui_schemes() {
     ensure_temp_config_dir();
+    assert_eq!(Settings::default().ui_scheme, UiScheme::InkSanctuary);
+    assert_eq!(UiScheme::ALL[0], UiScheme::InkSanctuary);
+
     let settings = Settings {
         lsp_enabled: false,
-        ui_scheme: UiScheme::PrecisionCockpit,
         ..Settings::default()
     };
     let mut app = empty_model(&settings);
@@ -179,25 +180,26 @@ fn settings_appearance_allows_clicking_all_four_ui_schemes() {
     // Settings panel is 800x560 centered on 1440x900:
     // panel.left = 320, panel.top = 170; content.left = 320+214 = 534, content.top = 200;
     // scroll body top = 252; scheme grid top = 274, card_w ~ 248, card_h = 88, gap = 10.
-    // Top-right card (CupertinoCraft) center ~ (534 + 248 + 10 + 120, 274 + 44) = (912, 318)
-    // Bottom-left card (FloatingBento) center ~ (534 + 120, 274 + 88 + 10 + 44) = (654, 416)
-    // Bottom-right card (InkSanctuary) center ~ (912, 416)
-    let cupertino_pos = Pos2::new(880.0, 318.0);
-    let bento_pos = Pos2::new(650.0, 416.0);
-    let ink_pos = Pos2::new(880.0, 416.0);
-    let cockpit_pos = Pos2::new(650.0, 318.0);
+    // Top-left card (InkSanctuary) center ~ (650, 318)
+    // Top-right card (PrecisionCockpit) center ~ (880, 318)
+    // Bottom-left card (CupertinoCraft) center ~ (650, 416)
+    // Bottom-right card (FloatingBento) center ~ (880, 416)
+    let ink_pos = Pos2::new(650.0, 318.0);
+    let cockpit_pos = Pos2::new(880.0, 318.0);
+    let cupertino_pos = Pos2::new(650.0, 416.0);
+    let bento_pos = Pos2::new(880.0, 416.0);
 
-    draw_frame(&ctx, &mut app, &mut rt, click(cupertino_pos), 0.2);
+    draw_frame(&ctx, &mut app, &mut rt, click(cockpit_pos), 0.2);
+    assert_eq!(app.settings.ui_scheme, UiScheme::PrecisionCockpit);
+
+    draw_frame(&ctx, &mut app, &mut rt, click(cupertino_pos), 0.3);
     assert_eq!(app.settings.ui_scheme, UiScheme::CupertinoCraft);
 
-    draw_frame(&ctx, &mut app, &mut rt, click(bento_pos), 0.3);
+    draw_frame(&ctx, &mut app, &mut rt, click(bento_pos), 0.4);
     assert_eq!(app.settings.ui_scheme, UiScheme::FloatingBento);
 
-    draw_frame(&ctx, &mut app, &mut rt, click(ink_pos), 0.4);
+    draw_frame(&ctx, &mut app, &mut rt, click(ink_pos), 0.5);
     assert_eq!(app.settings.ui_scheme, UiScheme::InkSanctuary);
-
-    draw_frame(&ctx, &mut app, &mut rt, click(cockpit_pos), 0.5);
-    assert_eq!(app.settings.ui_scheme, UiScheme::PrecisionCockpit);
 }
 
 #[test]
@@ -205,7 +207,6 @@ fn command_palette_can_switch_ui_schemes() {
     ensure_temp_config_dir();
     let settings = Settings {
         lsp_enabled: false,
-        ui_scheme: UiScheme::PrecisionCockpit,
         ..Settings::default()
     };
     let mut app = empty_model(&settings);

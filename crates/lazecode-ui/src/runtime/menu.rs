@@ -79,6 +79,16 @@ pub enum MenuKind {
     CompareRefFilter {
         side: u8,
     },
+    /// Compare Branches commit list right-click menu (`side`: 0=top/left, 1=bottom/right).
+    CompareBranchCommitMenu {
+        project: usize,
+        side: u8,
+    },
+    /// Compare Branches details file tree right-click menu (payload: `<f|d|r>\x01<path>\x01<status>`).
+    CompareBranchFileMenu {
+        project: usize,
+        side: u8,
+    },
     /// Changelist group header context menu (payload: changelist name).
     ChangelistHeaderContext {
         project: usize,

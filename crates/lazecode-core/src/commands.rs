@@ -32,7 +32,10 @@ pub enum Command {
     CheckoutBranch(String),
     /// Atomically validate the dirty state before checking out `branch`, then
     /// rebase it onto `onto`; the application shell runs both in one job.
-    CheckoutAndRebase { branch: String, onto: String },
+    CheckoutAndRebase {
+        branch: String,
+        onto: String,
+    },
     CreateBranch {
         name: String,
         start_point: Option<String>,
@@ -71,7 +74,9 @@ pub enum Command {
     RebaseAbort,
     /// Read the first conflicted file's three-way content in the background;
     /// on success the app opens a ConflictResolve dialog, on failure a toast.
-    LoadConflictContent { path: String },
+    LoadConflictContent {
+        path: String,
+    },
     RebaseSkip,
     ContinueCherryPick,
     AbortCherryPick,
@@ -279,6 +284,11 @@ pub enum Command {
     /// 以只读标签页打开文件在 HEAD（仓库版本）中的内容。
     OpenRepositoryVersion {
         path: String,
+    },
+    /// 以只读标签页打开文件在指定提交中的内容。
+    OpenRevisionVersion {
+        path: String,
+        revision: String,
     },
     /// 只应用贮藏中选中的文件/目录子树（Cherry-Pick Selected Changes）。
     CherryPickStashPaths {

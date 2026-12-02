@@ -46,6 +46,7 @@ pub(super) fn change_row(
     change: &lazecode_git::Change,
     checked: bool,
     selected: bool,
+    selected_bg: Color32,
     radius: egui::CornerRadius,
     depth: usize,
     show_dir_hint: bool,
@@ -58,7 +59,7 @@ pub(super) fn change_row(
         Sense::click(),
     );
     if selected {
-        ui.painter().rect_filled(rect, radius, p.selected_row);
+        ui.painter().rect_filled(rect, radius, selected_bg);
     } else if response.hovered() {
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(3), p.hover);
@@ -1011,6 +1012,7 @@ pub(super) fn source_control(
                 })
             };
             if let Some(next) = crate::list_nav::stepped(current, flat_order.len(), mv) {
+                rt.focus_list_region(model, crate::runtime::ActiveListRegion::ChangesList);
                 let path = changes[flat_order[next]].path.clone();
                 let project = active_mut(model);
                 project.change_selection.clear();
@@ -1024,6 +1026,17 @@ pub(super) fn source_control(
         }
     }
 
+    let mut focus_changes = false;
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let changes_focused = rt.list_region_focused(
+        crate::runtime::ActiveListRegion::ChangesList,
+        window_focused,
+    );
+    let selected_bg = if changes_focused {
+        p.selected_row
+    } else {
+        p.active.gamma_multiply(0.55)
+    };
     crate::app_ui::region(ui, rows_rect, "sc-rows", |ui| {
         let mut area = egui::ScrollArea::vertical()
             .id_salt("changes")
@@ -1064,7 +1077,7 @@ pub(super) fn source_control(
                             ui.painter().rect_filled(
                                 draw_rect,
                                 egui::CornerRadius::same(3),
-                                p.selected_row,
+                                selected_bg,
                             );
                         } else if response.hovered() {
                             ui.painter().rect_filled(
@@ -1074,6 +1087,7 @@ pub(super) fn source_control(
                             );
                         }
                         if response.secondary_clicked() {
+                            focus_changes = true;
                             menu_open = Some((
                                 crate::runtime::MenuKind::ChangelistHeaderContext {
                                     project: model.active_project.unwrap_or(0),
@@ -1122,6 +1136,7 @@ pub(super) fn source_control(
                             Sense::click(),
                         );
                         if chev_resp.clicked() {
+                            focus_changes = true;
                             let project = active_mut(model);
                             if !project.collapsed_lists.remove(&group.key) {
                                 project.collapsed_lists.insert(group.key.clone());
@@ -1144,6 +1159,7 @@ pub(super) fn source_control(
                             p.text3,
                         );
                         if response.clicked() && !chk_resp.clicked() && !chev_resp.clicked() {
+                            focus_changes = true;
                             if response.double_clicked() {
                                 let project = active_mut(model);
                                 if !project.collapsed_lists.remove(&group.key) {
@@ -1227,10 +1243,9 @@ pub(super) fn source_control(
                             )
                             .clicked();
                         if resolve_clicked {
-                            if let Some(command) = conflict_resolve_command(
-                                group.conflicts.first().copied(),
-                                &changes,
-                            ) {
+                            if let Some(command) =
+                                conflict_resolve_command(group.conflicts.first().copied(), &changes)
+                            {
                                 model.queue(command);
                             }
                         }
@@ -1289,6 +1304,7 @@ pub(super) fn source_control(
                                     Sense::click(),
                                 );
                                 if chev_resp.clicked() {
+                                    focus_changes = true;
                                     let project = active_mut(model);
                                     if !project.collapsed_lists.remove(key) {
                                         project.collapsed_lists.insert(key.clone());
@@ -1354,6 +1370,7 @@ pub(super) fn source_control(
                                 );
 
                                 if response.clicked() && !chk_clicked && !chev_resp.clicked() {
+                                    focus_changes = true;
                                     let project = active_mut(model);
                                     if !project.collapsed_lists.remove(key) {
                                         project.collapsed_lists.insert(key.clone());
@@ -1413,12 +1430,14 @@ pub(super) fn source_control(
                             change,
                             is_checked,
                             is_selected,
+                            selected_bg,
                             radius,
                             row.depth,
                             show_dir_hint,
                             is_ignored,
                         );
                         if secondary {
+                            focus_changes = true;
                             // 右键行不在多选内→只选中它（稳定版规则）；
                             // 在多选内→对整个选择生效。
                             let mut payload_paths: Vec<String> = Vec::new();
@@ -1451,8 +1470,10 @@ pub(super) fn source_control(
                             toggled = Some((path.clone(), new_checked));
                         }
                         if double_clicked {
+                            focus_changes = true;
                             open_diff = Some(path.clone());
                         } else if clicked {
+                            focus_changes = true;
                             // 单击只选中行（对齐稳定版）：Cmd/Ctrl 增减，
                             // Shift 自锚点范围选择，普通点击重置为单选。
                             let project = active_mut(model);
@@ -1530,6 +1551,9 @@ pub(super) fn source_control(
     }
     if let Some(paths) = confirm_discard {
         rt.dialog = crate::runtime::DialogState::ConfirmDiscard { paths };
+    }
+    if focus_changes {
+        rt.focus_list_region(model, crate::runtime::ActiveListRegion::ChangesList);
     }
     if let Some(path) = open_diff {
         model.ui.reveal_editor_area();

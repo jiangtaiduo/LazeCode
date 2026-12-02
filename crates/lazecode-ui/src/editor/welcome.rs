@@ -322,7 +322,13 @@ pub(super) fn draw_welcome(
 
     let hero_left = if bento { left + 18.0 } else { left };
     let hero_top = if bento { y + 16.0 } else { y };
-    let icon_sz = if compact { 44.0 } else if bento { 56.0 } else { 72.0 };
+    let icon_sz = if compact {
+        44.0
+    } else if bento {
+        56.0
+    } else {
+        72.0
+    };
     let mark = Rect::from_min_size(Pos2::new(hero_left, hero_top), Vec2::splat(icon_sz));
     let icon_texture = rt.app_icon_texture(ui.ctx());
     ui.painter().image(
@@ -523,7 +529,10 @@ pub(super) fn draw_welcome(
 
     let right_rect = Rect::from_min_size(
         Pos2::new(recent_rect.right() + 16.0, y),
-        Vec2::new(card.right() - pad_x - (recent_rect.right() + 16.0), bottom_h),
+        Vec2::new(
+            card.right() - pad_x - (recent_rect.right() + 16.0),
+            bottom_h,
+        ),
     );
     if home_groups {
         let recent_files: Vec<(PathBuf, bool)> = model
@@ -550,13 +559,7 @@ pub(super) fn draw_welcome(
     }
 }
 
-fn draw_bento_stats_card(
-    ui: &mut Ui,
-    model: &AppModel,
-    rt: &UiRuntime,
-    theme: &Theme,
-    rect: Rect,
-) {
+fn draw_bento_stats_card(ui: &mut Ui, model: &AppModel, rt: &UiRuntime, theme: &Theme, rect: Rect) {
     let p = theme.palette;
     ui.painter().text(
         Pos2::new(rect.left() + 16.0, rect.top() + 20.0),

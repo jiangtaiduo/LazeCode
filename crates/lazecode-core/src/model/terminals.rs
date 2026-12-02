@@ -266,6 +266,15 @@ impl ProjectState {
         wt.active_terminal = Some(id);
         Ok(())
     }
+
+    /// Reorder one terminal tab in the active worktree before `target_slot`.
+    pub fn move_terminal_tab(&mut self, tab_id: u64, target_slot: usize) -> bool {
+        let wt = self.active_worktree_mut();
+        let Some(from) = wt.terminals.iter().position(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        super::move_item_to_slot(&mut wt.terminals, from, target_slot)
+    }
 }
 
 /// Spawn one PTY for a terminal pane.

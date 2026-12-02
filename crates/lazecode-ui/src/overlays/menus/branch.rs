@@ -330,8 +330,11 @@ pub(super) fn draw_branch_menu(
         Vec2::new(rect.width() - 20.0, 28.0),
     );
     let input_r = theme.style.control_radius.min(6);
-    ui.painter()
-        .rect_filled(input_rect, egui::CornerRadius::same(input_r), p.surface_sunken);
+    ui.painter().rect_filled(
+        input_rect,
+        egui::CornerRadius::same(input_r),
+        p.surface_sunken,
+    );
 
     paint_icon(
         ui.painter(),
@@ -353,11 +356,8 @@ pub(super) fn draw_branch_menu(
         Sense::click(),
     );
     if gear_resp.hovered() {
-        ui.painter().rect_filled(
-            gear_rect,
-            egui::CornerRadius::same(input_r.min(4)),
-            p.hover,
-        );
+        ui.painter()
+            .rect_filled(gear_rect, egui::CornerRadius::same(input_r.min(4)), p.hover);
     }
     paint_icon(
         ui.painter(),

@@ -216,9 +216,7 @@ pub fn file_icon_spec(path: &str, theme: &Theme) -> (&'static str, Color32) {
         "html" | "htm" => ("file_html", p.orange),
         "css" | "scss" | "less" | "sass" => ("file_css", p.violet),
         "sh" | "zsh" | "bash" | "fish" => ("file_shell", p.green),
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "icns" | "ico" => {
-            ("file_image", p.pink)
-        }
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "icns" | "ico" => ("file_image", p.pink),
         _ => ("text_file", p.text3),
     }
 }

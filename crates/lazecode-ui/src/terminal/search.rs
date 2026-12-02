@@ -17,7 +17,9 @@ pub fn presentable_search_hit(
         return None;
     }
     let oldest = -i32::try_from(snapshot.history_size).unwrap_or(i32::MAX);
-    let newest = i32::try_from(snapshot.rows).unwrap_or(i32::MAX).saturating_sub(1);
+    let newest = i32::try_from(snapshot.rows)
+        .unwrap_or(i32::MAX)
+        .saturating_sub(1);
     (hit.line >= oldest && hit.line <= newest).then_some(hit)
 }
 

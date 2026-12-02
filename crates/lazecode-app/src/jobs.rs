@@ -1707,15 +1707,16 @@ mod tests {
             !queue.apply_failures(&mut model, &mut runtime),
             "full-queue deferral retries silently without an error toast"
         );
-        assert!(queue.retry_deferred(), "the deferred save must be re-queued");
+        assert!(
+            queue.retry_deferred(),
+            "the deferred save must be re-queued"
+        );
         let completion = queue
             .rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("retried save must complete");
         match &completion.result {
-            JobResult::Saved {
-                result: Ok(()), ..
-            } => {}
+            JobResult::Saved { result: Ok(()), .. } => {}
             _ => panic!("expected the retried save to succeed"),
         }
         run_and_apply(&mut queue, completion);
@@ -1827,10 +1828,7 @@ mod tests {
         queue.apply(&mut model, &mut runtime, completion);
         assert!(!queue.pending_git.contains(&root_path));
         assert!(
-            queue
-                .in_flight
-                .iter()
-                .any(|key| key.starts_with("git:")),
+            queue.in_flight.iter().any(|key| key.starts_with("git:")),
             "the pending refresh must be re-queued"
         );
     }
@@ -1896,10 +1894,7 @@ mod tests {
         }
         queue.apply(&mut model, &mut runtime, completion);
         assert!(
-            queue
-                .in_flight
-                .iter()
-                .any(|key| key.starts_with("git:")),
+            queue.in_flight.iter().any(|key| key.starts_with("git:")),
             "the failed pull must trigger a git refresh"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -1964,7 +1959,10 @@ mod tests {
             model.projects[0].tab_by_id(tab).is_none(),
             "the successfully discarded file's tab must not linger"
         );
-        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "one\n"
+        );
         assert!(
             model
                 .toasts
@@ -2056,7 +2054,10 @@ mod tests {
             .toasts
             .iter()
             .any(|toast| toast.message.contains("snapshot failed")));
-        assert!(worktree_path.exists(), "a failed check must not remove anything");
+        assert!(
+            worktree_path.exists(),
+            "a failed check must not remove anything"
+        );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&remote);
         let _ = std::fs::remove_dir_all(&worktree_path);
@@ -2079,11 +2080,7 @@ mod tests {
         let tab = model.projects[0]
             .open_file(root.join("b.txt"), &settings)
             .unwrap();
-        if let TabKind::File(file) = &mut model.projects[0]
-            .tab_mut_by_id(tab)
-            .unwrap()
-            .kind
-        {
+        if let TabKind::File(file) = &mut model.projects[0].tab_mut_by_id(tab).unwrap().kind {
             file.doc.dirty = true;
         }
         queue.execute(
@@ -2094,14 +2091,16 @@ mod tests {
                 onto: "main".into(),
             },
         );
-        assert!(!queue.has_in_flight(), "dirty editors must block both steps");
-        assert_eq!(git_ok(&root, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+        assert!(
+            !queue.has_in_flight(),
+            "dirty editors must block both steps"
+        );
+        assert_eq!(
+            git_ok(&root, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "main"
+        );
 
-        if let TabKind::File(file) = &mut model.projects[0]
-            .tab_mut_by_id(tab)
-            .unwrap()
-            .kind
-        {
+        if let TabKind::File(file) = &mut model.projects[0].tab_mut_by_id(tab).unwrap().kind {
             file.doc.dirty = false;
         }
         queue.execute(
@@ -2113,10 +2112,7 @@ mod tests {
             },
         );
         assert_eq!(queue.in_flight.len(), 1, "one job must do both steps");
-        assert!(queue
-            .in_flight
-            .iter()
-            .any(|key| key.starts_with("crb:")));
+        assert!(queue.in_flight.iter().any(|key| key.starts_with("crb:")));
         run_command(
             &mut queue,
             &mut model,
@@ -2126,7 +2122,10 @@ mod tests {
                 onto: "main".into(),
             },
         );
-        assert_eq!(git_ok(&root, &["rev-parse", "--abbrev-ref", "HEAD"]), "feature");
+        assert_eq!(
+            git_ok(&root, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "feature"
+        );
         assert_eq!(git_ok(&root, &["rev-parse", "HEAD"]), main_tip);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&remote);

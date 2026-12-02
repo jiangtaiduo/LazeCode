@@ -219,6 +219,34 @@ pub(super) fn draw_menu(
             MenuKind::CompareRefFilter { side } => {
                 draw_compare_ref_menu(ui, model, rt, theme, screen, menu, side);
             }
+            MenuKind::CompareBranchCommitMenu { project, side } => {
+                let payload = menu.payload.clone();
+                draw_compare_branch_commit_menu(
+                    ui,
+                    model,
+                    rt,
+                    theme,
+                    screen,
+                    menu,
+                    project,
+                    side,
+                    payload.as_deref(),
+                );
+            }
+            MenuKind::CompareBranchFileMenu { project, side } => {
+                let payload = menu.payload.clone();
+                draw_compare_branch_file_menu(
+                    ui,
+                    model,
+                    rt,
+                    theme,
+                    screen,
+                    menu,
+                    project,
+                    side,
+                    payload.as_deref().unwrap_or(""),
+                );
+            }
             MenuKind::LogSortOptions { project } => {
                 draw_log_sort_options_menu(ui, model, rt, theme, screen, menu, project);
             }

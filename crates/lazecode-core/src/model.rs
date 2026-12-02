@@ -706,6 +706,26 @@ pub struct Tab {
     pub kind: TabKind,
 }
 
+/// Move element at `from` before insertion slot `target_slot` (`0..=items.len()`).
+pub(super) fn move_item_to_slot<T>(items: &mut Vec<T>, from: usize, target_slot: usize) -> bool {
+    let len = items.len();
+    if from >= len || target_slot == from || target_slot == from + 1 {
+        return false;
+    }
+    let dest = if target_slot > from {
+        target_slot - 1
+    } else {
+        target_slot
+    }
+    .min(len - 1);
+    if dest == from {
+        return false;
+    }
+    let item = items.remove(from);
+    items.insert(dest, item);
+    true
+}
+
 fn short_prefix(text: &str, max_chars: usize) -> &str {
     match text.char_indices().nth(max_chars) {
         Some((idx, _)) => &text[..idx],
@@ -735,11 +755,9 @@ impl Tab {
                 DiffSource::CompareWithLocal { commit, .. } => {
                     format!("Diff (Local ↔ {})", short_prefix(commit, 7))
                 }
-                DiffSource::CompareCommits { from, to, .. } => format!(
-                    "Diff ({} ↔ {})",
-                    short_prefix(from, 7),
-                    short_prefix(to, 7)
-                ),
+                DiffSource::CompareCommits { from, to, .. } => {
+                    format!("Diff ({} ↔ {})", short_prefix(from, 7), short_prefix(to, 7))
+                }
                 DiffSource::Stash { stash, .. } => {
                     format!("Diff ({stash})")
                 }
@@ -1576,5 +1594,18 @@ mod commit_range_tests {
         assert_eq!((pending.from.as_str(), pending.to.as_str()), ("a", "c"));
         assert!(pending.loading);
         assert!(pending.error.is_none());
+    }
+
+    #[test]
+    fn move_item_to_slot_reorders_around_boundaries() {
+        let mut items = vec![10, 20, 30];
+        assert!(!move_item_to_slot(&mut items, 1, 1));
+        assert!(!move_item_to_slot(&mut items, 1, 2));
+        assert!(move_item_to_slot(&mut items, 0, 2));
+        assert_eq!(items, vec![20, 10, 30]);
+        assert!(move_item_to_slot(&mut items, 2, 0));
+        assert_eq!(items, vec![30, 20, 10]);
+        assert!(move_item_to_slot(&mut items, 0, 3));
+        assert_eq!(items, vec![20, 10, 30]);
     }
 }

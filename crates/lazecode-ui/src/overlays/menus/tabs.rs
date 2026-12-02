@@ -275,8 +275,7 @@ pub(super) fn draw_tree_context_menu(
     if hovered_sub.is_none() {
         let pointer = ui.input(|input| input.pointer.interact_pos());
         let still_over_menu = pointer.is_some_and(|pos| {
-            rect.expand(4.0).contains(pos)
-                || sub_rect_opt.is_some_and(|sub| sub.contains(pos))
+            rect.expand(4.0).contains(pos) || sub_rect_opt.is_some_and(|sub| sub.contains(pos))
         });
         if !still_over_menu {
             rt.tree_submenu = None;

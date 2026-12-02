@@ -7,9 +7,7 @@ use std::time::Duration;
 use egui::{Pos2, RawInput, Rect, Vec2, ViewportId, ViewportIdMap, ViewportInfo};
 use lazecode_core::{DatePreset, LogQuery, Settings, ThemeMode};
 use lazecode_git::{BranchInfo, ChangeKind, CommitInfo, FileStat};
-use lazecode_terminal::{
-    spawn, CellData, Snapshot, SpawnOptions, TerminalMatch, ATTR_HIDDEN,
-};
+use lazecode_terminal::{spawn, CellData, Snapshot, SpawnOptions, TerminalMatch, ATTR_HIDDEN};
 use lazecode_ui::panel::{
     branch_dir_expanded, branch_dir_key, branch_section_expanded, branch_section_key,
     commit_file_cache_key, copy_selected_refs, delete_branch_dialog, log_date_since_at,
@@ -17,7 +15,6 @@ use lazecode_ui::panel::{
 };
 use lazecode_ui::terminal::presentable_search_hit;
 use lazecode_ui::theme::Theme;
-
 
 fn branch(name: &str, remote: bool) -> BranchInfo {
     BranchInfo {
@@ -111,7 +108,11 @@ fn log_date_filters_use_local_midnight_and_day_buckets() {
     };
 
     let today = log_date_since_at(&query(DatePreset::Today), now, gmtoff).unwrap();
-    assert_eq!(today, day + 86_400 - gmtoff, "Today must start at local midnight");
+    assert_eq!(
+        today,
+        day + 86_400 - gmtoff,
+        "Today must start at local midnight"
+    );
     assert_eq!(
         log_date_since_at(&query(DatePreset::Today), now + 3_600, gmtoff),
         Some(today),
@@ -122,7 +123,10 @@ fn log_date_filters_use_local_midnight_and_day_buckets() {
     let month = log_date_since_at(&query(DatePreset::Month), now + 3_600, gmtoff);
     assert_eq!(week, Some(today - 7 * 86_400));
     assert_eq!(month, Some(today - 30 * 86_400));
-    assert_eq!(week, log_date_since_at(&query(DatePreset::Week), now, gmtoff));
+    assert_eq!(
+        week,
+        log_date_since_at(&query(DatePreset::Week), now, gmtoff)
+    );
 
     let mut explicit = query(DatePreset::All);
     explicit.since = 1234;
@@ -156,8 +160,12 @@ fn derived_panel_cache_keys_ignore_hashset_iteration_order() {
     let tags = vec!["v1".to_string(), "v2".to_string()];
     let favorites_a: HashSet<String> = ["main".to_string(), "v1".to_string()].into_iter().collect();
     let favorites_b: HashSet<String> = ["v1".to_string(), "main".to_string()].into_iter().collect();
-    let expanded_a: HashSet<String> = ["src".to_string(), "tests".to_string()].into_iter().collect();
-    let expanded_b: HashSet<String> = ["tests".to_string(), "src".to_string()].into_iter().collect();
+    let expanded_a: HashSet<String> = ["src".to_string(), "tests".to_string()]
+        .into_iter()
+        .collect();
+    let expanded_b: HashSet<String> = ["tests".to_string(), "src".to_string()]
+        .into_iter()
+        .collect();
 
     let key = ref_list_cache_key(
         &branches,
@@ -227,7 +235,10 @@ fn author_pick_is_consumed_only_after_project_validation() {
 
 #[test]
 fn shift_range_starts_at_the_active_commit() {
-    let visible: Vec<CommitInfo> = ["a", "b", "c", "d", "e"].iter().map(|id| commit(id)).collect();
+    let visible: Vec<CommitInfo> = ["a", "b", "c", "d", "e"]
+        .iter()
+        .map(|id| commit(id))
+        .collect();
     let stale_selection = vec!["a".to_string(), "e".to_string()];
     assert_eq!(
         log_shift_range(&visible, Some("e"), &stale_selection, "c"),
@@ -251,7 +262,10 @@ fn alt_screen_search_hits_are_not_highlighted_or_scrolled_to() {
         history_size: 100,
         ..Snapshot::default()
     };
-    assert_eq!(presentable_search_hit(Some(hit), &snapshot).map(|hit| hit.line), Some(-5));
+    assert_eq!(
+        presentable_search_hit(Some(hit), &snapshot).map(|hit| hit.line),
+        Some(-5)
+    );
 
     snapshot.modes.alt_screen = true;
     assert!(
@@ -263,9 +277,7 @@ fn alt_screen_search_hits_are_not_highlighted_or_scrolled_to() {
     snapshot.rows = 2;
     let off_screen = TerminalMatch { line: 3, ..hit };
     assert!(presentable_search_hit(Some(off_screen), &snapshot).is_none());
-    assert!(
-        presentable_search_hit(Some(TerminalMatch { line: -101, ..hit }), &snapshot).is_none()
-    );
+    assert!(presentable_search_hit(Some(TerminalMatch { line: -101, ..hit }), &snapshot).is_none());
 }
 
 fn draw_terminal(
@@ -392,7 +404,12 @@ fn branch_copy_yields_to_a_focused_text_edit() {
         let response = ui.text_edit_singleline(&mut text);
         response.request_focus();
         assert!(ctx.text_edit_focused());
-        assert!(!copy_selected_refs(ui, &["feature/a".to_string()], None, None));
+        assert!(!copy_selected_refs(
+            ui,
+            &["feature/a".to_string()],
+            None,
+            None
+        ));
     });
     focused.textures_delta.clear();
     assert!(
@@ -407,7 +424,12 @@ fn branch_copy_yields_to_a_focused_text_edit() {
     let idle_ctx = egui::Context::default();
     lazecode_ui::install_fonts(&idle_ctx, &settings);
     let mut idle = idle_ctx.run_ui(input(rect, 1.0), |ui| {
-        assert!(copy_selected_refs(ui, &["feature/a".to_string()], None, None));
+        assert!(copy_selected_refs(
+            ui,
+            &["feature/a".to_string()],
+            None,
+            None
+        ));
     });
     idle.textures_delta.clear();
     assert!(idle.platform_output.commands.iter().any(

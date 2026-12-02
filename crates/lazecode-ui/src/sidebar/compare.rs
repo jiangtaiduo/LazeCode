@@ -271,6 +271,7 @@ pub fn compare_drawer(
                 .as_deref()
                 .and_then(|sel| files.iter().position(|path| *path == sel));
             if let Some(next) = crate::list_nav::stepped(current, files.len(), mv) {
+                rt.focus_list_region(model, crate::runtime::ActiveListRegion::CompareDrawer);
                 let path = files[next].to_string();
                 if let Some(session) = model.projects[index].compare_session.as_mut() {
                     session.selected = Some(path);
@@ -279,266 +280,301 @@ pub fn compare_drawer(
         }
     }
 
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(body)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
+    let mut next_revealed = session.selected.clone();
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let region_focused = rt.list_region_focused(
+        crate::runtime::ActiveListRegion::CompareDrawer,
+        window_focused,
     );
-    egui::ScrollArea::vertical()
-        .id_salt("compare-drawer-tree")
-        .auto_shrink([false, false])
-        .show(&mut child, |ui| {
-            let pointer = ui.input(|i| i.pointer.latest_pos().unwrap_or_default());
-            for row in &rows {
-                let h = if row.is_root { CMP_ROOT_H } else { CMP_ROW_H };
-                let (row_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(body.width(), h), Sense::click());
-                let indent = if row.is_root {
-                    10.0
-                } else {
-                    10.0 + row.depth as f32 * 14.0 + if row.dir.is_none() { 16.0 } else { 0.0 }
-                };
-                let hover = row_rect.contains(pointer) && !row.is_root;
-                let should_reveal = row.dir.is_none()
-                    && row.selected
-                    && session.selected.as_ref() != rt.last_revealed_cmp_file.as_ref();
-                if row.dir.is_none() && row.selected {
-                    ui.painter().rect_filled(
-                        row_rect.shrink2(Vec2::new(4.0, 1.0)),
-                        egui::CornerRadius::same(4),
-                        p.jb_accent,
-                    );
-                    if should_reveal {
-                        ui.scroll_to_rect(row_rect, Some(egui::Align::Center));
-                    }
-                } else if hover {
-                    ui.painter().rect_filled(
-                        row_rect.shrink2(Vec2::new(4.0, 1.0)),
-                        egui::CornerRadius::same(4),
-                        p.hover,
-                    );
-                }
-                if let Some((name, _path, open)) = &row.dir {
-                    let chev = Pos2::new(row_rect.left() + indent, row_rect.center().y);
-                    paint_chevron(ui.painter(), chev, *open, p.text3, 11.0);
-                    let folder = Rect::from_center_size(
-                        Pos2::new(row_rect.left() + indent + 14.0, row_rect.center().y),
-                        Vec2::new(16.0, 16.0),
-                    );
-                    paint_icon(
-                        ui.painter(),
-                        folder,
-                        Icon::Folder,
-                        p.text3,
-                    );
-                    if row.is_root {
-                        let name_x = row_rect.left() + indent + 26.0;
-                        ui.painter().text(
-                            Pos2::new(name_x, row_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            &root_name,
-                            FontId::proportional(12.0),
-                            p.text,
-                        );
-                        let count = if session.files.len() == 1 {
-                            "1 file".to_string()
-                        } else {
-                            format!("{} files", session.files.len())
-                        };
-                        let count_x = name_x + root_name.chars().count() as f32 * 6.9 + 8.0;
-                        ui.painter().text(
-                            Pos2::new(count_x, row_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            count,
-                            FontId::proportional(11.0),
-                            p.text3,
-                        );
+    crate::app_ui::region(ui, body, "compare-drawer-scroll", |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("compare-drawer-tree")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let pointer = ui.input(|i| i.pointer.latest_pos().unwrap_or_default());
+                for row in &rows {
+                    let h = if row.is_root { CMP_ROOT_H } else { CMP_ROW_H };
+                    let (row_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(body.width(), h), Sense::click());
+                    let indent = if row.is_root {
+                        10.0
                     } else {
-                        ui.painter().text(
-                            Pos2::new(row_rect.left() + indent + 26.0, row_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            name,
-                            FontId::proportional(12.0),
-                            p.text,
-                        );
-                    }
-                    if response_clicked(ui, row_rect, ("cmp-dir", row.path.clone())) {
-                        if row.is_root {
-                            if let Some(session) = model.projects[index].compare_session.as_mut() {
-                                session.root_expanded = !session.root_expanded;
-                            }
-                        } else if let Some(session) = model.projects[index].compare_session.as_mut()
-                        {
-                            if session.collapsed.contains(&row.path) {
-                                session.collapsed.remove(&row.path);
-                            } else {
-                                session.collapsed.insert(row.path.clone());
-                            }
-                        }
-                    }
-                } else {
-                    // 文件行。
-                    let icon_rect = Rect::from_center_size(
-                        Pos2::new(row_rect.left() + indent, row_rect.center().y),
-                        Vec2::new(14.0, 14.0),
-                    );
-                    paint_icon(
-                        ui.painter(),
-                        icon_rect,
-                        Icon::File,
-                        if row.selected {
-                            p.accent_on_fill.gamma_multiply(0.90)
-                        } else {
-                            p.text3
-                        },
-                    );
-                    let base = row.path.rsplit('/').next().unwrap_or(&row.path);
-                    let parent = row
-                        .path
-                        .rsplit_once('/')
-                        .map(|(parent, _)| parent)
-                        .unwrap_or("");
-                    let name_font = FontId::proportional(12.0);
-                    let path_font = FontId::proportional(10.5);
-                    let num_font = FontId::monospace(10.5);
-                    let add_label = (row.additions > 0 || row.deletions == 0)
-                        .then(|| format!("+{}", row.additions));
-                    let del_label = (row.deletions > 0).then(|| format!("-{}", row.deletions));
-                    let add_w = add_label
-                        .as_deref()
-                        .map(|label| text_width(ui.painter(), label, num_font.clone()))
-                        .unwrap_or(0.0);
-                    let del_w = del_label
-                        .as_deref()
-                        .map(|label| text_width(ui.painter(), label, num_font.clone()))
-                        .unwrap_or(0.0);
-                    let num_w = add_w + del_w + if add_w > 0.0 && del_w > 0.0 { 6.0 } else { 0.0 };
-                    let num_right = row_rect.right() - 10.0;
-                    let num_left = num_right - num_w;
-                    let text_left = row_rect.left() + indent + 12.0;
-                    let text_right = num_left - if num_w > 0.0 { 8.0 } else { 2.0 };
-                    let name_color = if row.selected {
-                        p.accent_on_fill
-                    } else if row.status == 'A' || row.status == '?' || row.status == 'R' {
-                        p.green
-                    } else if row.status == 'D' {
-                        p.rose
-                    } else {
-                        p.blue
+                        10.0 + row.depth as f32 * 14.0 + if row.dir.is_none() { 16.0 } else { 0.0 }
                     };
-                    if text_right > text_left {
-                        let name_w = text_width(ui.painter(), base, name_font.clone());
-                        if text_left + name_w > text_right {
-                            text_clipped(
-                                ui.painter(),
-                                Rect::from_min_max(
-                                    Pos2::new(text_left, row_rect.top()),
-                                    Pos2::new(text_right, row_rect.bottom()),
-                                ),
-                                base,
-                                name_font,
-                                name_color,
+                    let hover = row_rect.contains(pointer) && !row.is_root;
+                    let should_reveal = row.dir.is_none()
+                        && row.selected
+                        && session.selected.as_ref() != rt.last_revealed_cmp_file.as_ref();
+                    if row.dir.is_none() && row.selected {
+                        let bg = if region_focused {
+                            p.jb_accent
+                        } else {
+                            p.active.gamma_multiply(0.55)
+                        };
+                        ui.painter().rect_filled(
+                            row_rect.shrink2(Vec2::new(4.0, 1.0)),
+                            egui::CornerRadius::same(4),
+                            bg,
+                        );
+                        if should_reveal {
+                            // Scroll minimally into view (keyboard / diff navigation)
+                            // rather than centering, so selection never jumps to middle.
+                            ui.scroll_to_rect(row_rect, None);
+                        }
+                    } else if hover {
+                        ui.painter().rect_filled(
+                            row_rect.shrink2(Vec2::new(4.0, 1.0)),
+                            egui::CornerRadius::same(4),
+                            p.hover,
+                        );
+                    }
+                    if let Some((name, _path, open)) = &row.dir {
+                        let chev = Pos2::new(row_rect.left() + indent, row_rect.center().y);
+                        paint_chevron(ui.painter(), chev, *open, p.text3, 11.0);
+                        let folder = Rect::from_center_size(
+                            Pos2::new(row_rect.left() + indent + 14.0, row_rect.center().y),
+                            Vec2::new(16.0, 16.0),
+                        );
+                        paint_icon(ui.painter(), folder, Icon::Folder, p.text3);
+                        if row.is_root {
+                            let name_x = row_rect.left() + indent + 26.0;
+                            ui.painter().text(
+                                Pos2::new(name_x, row_rect.center().y),
                                 Align2::LEFT_CENTER,
+                                &root_name,
+                                FontId::proportional(12.0),
+                                p.text,
+                            );
+                            let count = if session.files.len() == 1 {
+                                "1 file".to_string()
+                            } else {
+                                format!("{} files", session.files.len())
+                            };
+                            let count_x = name_x + root_name.chars().count() as f32 * 6.9 + 8.0;
+                            ui.painter().text(
+                                Pos2::new(count_x, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                count,
+                                FontId::proportional(11.0),
+                                p.text3,
                             );
                         } else {
                             ui.painter().text(
-                                Pos2::new(text_left, row_rect.center().y),
+                                Pos2::new(row_rect.left() + indent + 26.0, row_rect.center().y),
                                 Align2::LEFT_CENTER,
-                                base,
-                                name_font,
-                                name_color,
+                                name,
+                                FontId::proportional(12.0),
+                                p.text,
                             );
-                            if !parent.is_empty() {
-                                let path_left = text_left + name_w + 8.0;
-                                if path_left + 4.0 < text_right {
-                                    text_clipped(
-                                        ui.painter(),
-                                        Rect::from_min_max(
-                                            Pos2::new(path_left, row_rect.top()),
-                                            Pos2::new(text_right, row_rect.bottom()),
-                                        ),
-                                        parent,
-                                        path_font,
-                                        if row.selected {
-                                            p.accent_on_fill.gamma_multiply(0.75)
-                                        } else {
-                                            p.text3
-                                        },
-                                        Align2::LEFT_CENTER,
-                                    );
+                        }
+                        if response_clicked(ui, row_rect, ("cmp-dir", row.path.clone())) {
+                            rt.focus_list_region(
+                                model,
+                                crate::runtime::ActiveListRegion::CompareDrawer,
+                            );
+                            if row.is_root {
+                                if let Some(session) =
+                                    model.projects[index].compare_session.as_mut()
+                                {
+                                    session.root_expanded = !session.root_expanded;
+                                }
+                            } else if let Some(session) =
+                                model.projects[index].compare_session.as_mut()
+                            {
+                                if session.collapsed.contains(&row.path) {
+                                    session.collapsed.remove(&row.path);
+                                } else {
+                                    session.collapsed.insert(row.path.clone());
                                 }
                             }
                         }
-                    }
-                    // Numstat is painted last so it always sits above the
-                    // filename/path that was clipped to its left.
-                    if let Some(label) = add_label {
-                        ui.painter().text(
-                            Pos2::new(num_left, row_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            label,
-                            num_font.clone(),
+                    } else {
+                        // 文件行。
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(row_rect.left() + indent, row_rect.center().y),
+                            Vec2::new(14.0, 14.0),
+                        );
+                        paint_icon(
+                            ui.painter(),
+                            icon_rect,
+                            Icon::File,
                             if row.selected {
-                                p.accent_on_fill.gamma_multiply(0.88)
+                                p.accent_on_fill.gamma_multiply(0.90)
                             } else {
-                                p.green
+                                p.text3
                             },
                         );
-                    }
-                    if let Some(label) = del_label {
-                        ui.painter().text(
-                            Pos2::new(
-                                num_left + add_w + if add_w > 0.0 { 6.0 } else { 0.0 },
-                                row_rect.center().y,
-                            ),
-                            Align2::LEFT_CENTER,
-                            label,
-                            num_font,
-                            if row.selected {
-                                p.accent_on_fill.gamma_multiply(0.88)
-                            } else {
-                                p.rose
-                            },
-                        );
-                    }
-                    let response = ui
-                        .interact(
-                            row_rect,
-                            ui.scope_id().with(("cmp-file", row.path.as_str())),
-                            Sense::click(),
-                        )
-                        .on_hover_text(format!(
-                            "{} (+{} −{})",
-                            row.path, row.additions, row.deletions
-                        ));
-                    if response.clicked() {
-                        if let Some(session) = model.projects[index].compare_session.as_mut() {
-                            session.selected = Some(row.path.clone());
-                        }
-                    }
-                    if response.double_clicked() {
-                        let target = row.path.clone();
-                        model.ui.reveal_editor_area();
-                        if session.local {
-                            model.queue(Command::OpenCompareWithLocalDiff {
-                                commit: session.from.clone(),
-                                path: target.clone(),
-                            });
+                        let base = row.path.rsplit('/').next().unwrap_or(&row.path);
+                        let parent = row
+                            .path
+                            .rsplit_once('/')
+                            .map(|(parent, _)| parent)
+                            .unwrap_or("");
+                        let name_font = FontId::proportional(12.0);
+                        let path_font = FontId::proportional(10.5);
+                        let num_font = FontId::monospace(10.5);
+                        let add_label = (row.additions > 0 || row.deletions == 0)
+                            .then(|| format!("+{}", row.additions));
+                        let del_label = (row.deletions > 0).then(|| format!("-{}", row.deletions));
+                        let add_w = add_label
+                            .as_deref()
+                            .map(|label| text_width(ui.painter(), label, num_font.clone()))
+                            .unwrap_or(0.0);
+                        let del_w = del_label
+                            .as_deref()
+                            .map(|label| text_width(ui.painter(), label, num_font.clone()))
+                            .unwrap_or(0.0);
+                        let num_w =
+                            add_w + del_w + if add_w > 0.0 && del_w > 0.0 { 6.0 } else { 0.0 };
+                        let num_right = row_rect.right() - 10.0;
+                        let num_left = num_right - num_w;
+                        let text_left = row_rect.left() + indent + 12.0;
+                        let text_right = num_left - if num_w > 0.0 { 8.0 } else { 2.0 };
+                        let name_color = if row.selected {
+                            p.accent_on_fill
+                        } else if row.status == 'A' || row.status == '?' || row.status == 'R' {
+                            p.green
+                        } else if row.status == 'D' {
+                            p.rose
                         } else {
-                            model.queue(Command::OpenCompareCommitsDiff {
-                                from: session.from.clone(),
-                                to: session.to.clone(),
-                                path: target.clone(),
-                            });
+                            p.blue
+                        };
+                        if text_right > text_left {
+                            let name_w = text_width(ui.painter(), base, name_font.clone());
+                            if text_left + name_w > text_right {
+                                text_clipped(
+                                    ui.painter(),
+                                    Rect::from_min_max(
+                                        Pos2::new(text_left, row_rect.top()),
+                                        Pos2::new(text_right, row_rect.bottom()),
+                                    ),
+                                    base,
+                                    name_font,
+                                    name_color,
+                                    Align2::LEFT_CENTER,
+                                );
+                            } else {
+                                ui.painter().text(
+                                    Pos2::new(text_left, row_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    base,
+                                    name_font,
+                                    name_color,
+                                );
+                                if !parent.is_empty() {
+                                    let path_left = text_left + name_w + 8.0;
+                                    if path_left + 4.0 < text_right {
+                                        text_clipped(
+                                            ui.painter(),
+                                            Rect::from_min_max(
+                                                Pos2::new(path_left, row_rect.top()),
+                                                Pos2::new(text_right, row_rect.bottom()),
+                                            ),
+                                            parent,
+                                            path_font,
+                                            if row.selected {
+                                                p.accent_on_fill.gamma_multiply(0.75)
+                                            } else {
+                                                p.text3
+                                            },
+                                            Align2::LEFT_CENTER,
+                                        );
+                                    }
+                                }
+                            }
                         }
-                        if let Some(session) = model.projects[index].compare_session.as_mut() {
-                            session.selected = Some(target);
+                        // Numstat is painted last so it always sits above the
+                        // filename/path that was clipped to its left.
+                        if let Some(label) = add_label {
+                            ui.painter().text(
+                                Pos2::new(num_left, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                num_font.clone(),
+                                if row.selected {
+                                    p.accent_on_fill.gamma_multiply(0.88)
+                                } else {
+                                    p.green
+                                },
+                            );
+                        }
+                        if let Some(label) = del_label {
+                            ui.painter().text(
+                                Pos2::new(
+                                    num_left + add_w + if add_w > 0.0 { 6.0 } else { 0.0 },
+                                    row_rect.center().y,
+                                ),
+                                Align2::LEFT_CENTER,
+                                label,
+                                num_font,
+                                if row.selected {
+                                    p.accent_on_fill.gamma_multiply(0.88)
+                                } else {
+                                    p.rose
+                                },
+                            );
+                        }
+                        let response = ui
+                            .interact(
+                                row_rect,
+                                ui.scope_id().with(("cmp-file", row.path.as_str())),
+                                Sense::click(),
+                            )
+                            .on_hover_text(format!(
+                                "{} (+{} −{})",
+                                row.path, row.additions, row.deletions
+                            ));
+                        if response.double_clicked() {
+                            rt.focus_list_region(
+                                model,
+                                crate::runtime::ActiveListRegion::CompareDrawer,
+                            );
+                            let target = row.path.clone();
+                            model.ui.reveal_editor_area();
+                            if session.local {
+                                model.queue(Command::OpenCompareWithLocalDiff {
+                                    commit: session.from.clone(),
+                                    path: target.clone(),
+                                });
+                            } else {
+                                model.queue(Command::OpenCompareCommitsDiff {
+                                    from: session.from.clone(),
+                                    to: session.to.clone(),
+                                    path: target.clone(),
+                                });
+                            }
+                            if let Some(session) = model.projects[index].compare_session.as_mut() {
+                                session.selected = Some(target.clone());
+                            }
+                            next_revealed = Some(target);
+                        } else if response.clicked() {
+                            rt.focus_list_region(
+                                model,
+                                crate::runtime::ActiveListRegion::CompareDrawer,
+                            );
+                            let target = row.path.clone();
+                            if let Some(session) = model.projects[index].compare_session.as_mut() {
+                                session.selected = Some(target.clone());
+                            }
+                            next_revealed = Some(target);
                         }
                     }
                 }
-            }
-        });
-    rt.last_revealed_cmp_file = session.selected.clone();
+            });
+    });
+    rt.last_revealed_cmp_file = next_revealed;
+}
+
+/// Returns `path` relative to directory `prefix` only when separated at a `/`
+/// boundary (prevents e.g. `dialogs.rs` from matching directory `dialogs`).
+fn strip_dir_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        Some(path.trim_start_matches('/'))
+    } else {
+        path.strip_prefix(prefix)?
+            .strip_prefix('/')
+            .map(|rest| rest.trim_start_matches('/'))
+    }
 }
 
 /// 递归压平目录行 + 文件行（目录在前、文件在后，同层字典序）。
@@ -552,12 +588,11 @@ pub(super) fn push_cmp_dirs(
 ) {
     let mut dirs: Vec<String> = Vec::new();
     for file in files {
-        let Some(rest) = file.path.strip_prefix(prefix) else {
-            // 不属于该前缀的文件（理论上不会发生）——跳过，绝不回退到全路径，
+        let Some(rest) = strip_dir_prefix(&file.path, prefix) else {
+            // 不属于该前缀的文件——跳过，绝不回退到全路径，
             // 否则 dir key 会每层重复拼接造成无限递归。
             continue;
         };
-        let rest = rest.strip_prefix('/').unwrap_or(rest);
         if let Some(head) = rest.split('/').next() {
             if rest.contains('/') && !head.is_empty() {
                 let dir_key = if prefix.is_empty() {
@@ -592,13 +627,12 @@ pub(super) fn push_cmp_dirs(
     let mut level_files: Vec<&lazecode_git::CompareFile> = files
         .iter()
         .filter(|file| {
-            // 只收本层直接文件：不属于 prefix 的文件（尤其是根级
-            // CHANGELOG/latest.json）不能在每一层重复出现，否则同一
-            // 路径会生成重复的 egui ID。
-            let Some(rest) = file.path.strip_prefix(prefix) else {
+            // 只收本层直接文件：必须按 `/` 目录边界匹配 prefix，避免
+            // 同前缀模块文件（如 `overlays/dialogs.rs` 与 `overlays/dialogs/`）
+            // 被放进同名子目录而重复生成相同 egui ID。
+            let Some(rest) = strip_dir_prefix(&file.path, prefix) else {
                 return false;
             };
-            let rest = rest.strip_prefix('/').unwrap_or(rest);
             !rest.contains('/')
         })
         .collect();
@@ -767,6 +801,59 @@ mod compare_tree_tests {
                 .filter(|row| row.path == "src/a.rs")
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn compare_tree_keeps_module_files_out_of_sibling_directories() {
+        let files = vec![
+            file("crates/lazecode-ui/src/overlays.rs"),
+            file("crates/lazecode-ui/src/overlays/dialogs.rs"),
+            file("crates/lazecode-ui/src/overlays/dialogs/branch.rs"),
+            file("crates/lazecode-ui/src/overlays/menus.rs"),
+            file("crates/lazecode-ui/src/overlays/menus/log.rs"),
+            file("crates/lazecode-ui/src/overlays_extra/other.rs"),
+        ];
+        let mut rows = Vec::new();
+        push_cmp_dirs(&files, &HashSet::new(), "", 1, &mut rows, None);
+
+        let file_rows: Vec<&CmpRow> = rows.iter().filter(|row| row.dir.is_none()).collect();
+        assert_eq!(file_rows.len(), files.len());
+        for f in &files {
+            assert_eq!(
+                file_rows.iter().filter(|row| row.path == f.path).count(),
+                1,
+                "file {} should appear once in tree",
+                f.path
+            );
+        }
+
+        let dir_paths: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.dir.is_some())
+            .map(|row| row.path.as_str())
+            .collect();
+        assert_eq!(
+            dir_paths,
+            vec![
+                "crates",
+                "crates/lazecode-ui",
+                "crates/lazecode-ui/src",
+                "crates/lazecode-ui/src/overlays",
+                "crates/lazecode-ui/src/overlays/dialogs",
+                "crates/lazecode-ui/src/overlays/menus",
+                "crates/lazecode-ui/src/overlays_extra",
+            ]
+        );
+
+        let row_depth = |path: &str| rows.iter().find(|row| row.path == path).unwrap().depth;
+        assert_eq!(row_depth("crates/lazecode-ui/src/overlays.rs"), 4);
+        assert_eq!(row_depth("crates/lazecode-ui/src/overlays"), 4);
+        assert_eq!(row_depth("crates/lazecode-ui/src/overlays/dialogs.rs"), 5);
+        assert_eq!(row_depth("crates/lazecode-ui/src/overlays/dialogs"), 5);
+        assert_eq!(
+            row_depth("crates/lazecode-ui/src/overlays/dialogs/branch.rs"),
+            6
         );
     }
 }

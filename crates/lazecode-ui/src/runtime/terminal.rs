@@ -27,6 +27,37 @@ pub struct TerminalBusyState {
     pub last_output_ms: Option<u64>,
 }
 
+/// Unread outcome recorded when a background project's foreground command finishes
+/// while the user is focused on a different project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectAttention {
+    Completed,
+    Failed,
+}
+
+/// Live foreground terminal entry belonging to a project, used by the project
+/// rail badge action, tooltip and context menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveConsoleEntry {
+    pub worktree_index: usize,
+    pub worktree_name: String,
+    pub pane_id: u64,
+    pub label: String,
+    pub commands: Vec<String>,
+    pub outputting: bool,
+    pub elapsed_secs: u64,
+}
+
+/// Aggregated terminal activity and background attention for one project tile.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectActivity {
+    pub busy_count: usize,
+    pub outputting_count: usize,
+    pub commands: Vec<String>,
+    pub attention: Option<ProjectAttention>,
+    pub active_entries: Vec<ActiveConsoleEntry>,
+}
+
 /// In-flight one-off probe for a terminal-close confirmation.
 pub(super) struct PendingCloseProbe {
     pub(super) action: TerminalCloseAction,

@@ -49,9 +49,13 @@ pub(super) fn draw_tabbar(
         })
         .collect();
     let active = project.active_tab;
+    let reveal_changed = active != rt.last_revealed_tab;
     let mut pending: Option<Command> = None;
     let mut close: Option<u64> = None;
+    let mut tab_rects: Vec<(u64, Rect)> = Vec::with_capacity(tabs.len());
+    let mut drag_reorder: Option<(u64, usize)> = None;
     crate::app_ui::region(ui, rect, "editor-tabbar-scroll-region", |ui| {
+        ui.style_mut().always_scroll_the_only_direction = true;
         egui::ScrollArea::horizontal()
             .id_salt(("editor-tabs-scroll", index))
             .auto_shrink([false, false])
@@ -68,7 +72,7 @@ pub(super) fn draw_tabbar(
                 let (canvas_rect, _) =
                     ui.allocate_exact_size(Vec2::new(bar_width, rect.height()), Sense::hover());
                 let mut x = canvas_rect.left();
-                for (id, title, path, dirty, badge) in tabs {
+                for (id, title, path, dirty, badge) in &tabs {
                     let extra = if badge.is_some() { 36.0 } else { 0.0 };
                     let width =
                         (title.chars().count() as f32 * 6.8 + 62.0 + extra).clamp(96.0, 240.0);
@@ -76,15 +80,16 @@ pub(super) fn draw_tabbar(
                         Pos2::new(x, canvas_rect.top()),
                         Vec2::new(width, canvas_rect.height()),
                     );
-                    // Only reveal an active tab that is actually clipped.
-                    // Calling scroll_to_rect every frame keeps a scroll target
-                    // alive forever (especially when the last tab cannot be
-                    // centered), which used to repaint the whole window at the
-                    // compositor rate.
-                    if active == Some(id) && !ui.clip_rect().contains_rect(tab_rect) {
-                        ui.scroll_to_rect(tab_rect, Some(egui::Align::Center));
+                    tab_rects.push((*id, tab_rect));
+                    // Only reveal the newly switched/opened active tab once so
+                    // manual horizontal wheel scrolling is not snapped back.
+                    if active == Some(*id)
+                        && reveal_changed
+                        && !ui.clip_rect().contains_rect(tab_rect)
+                    {
+                        ui.scroll_to_rect(tab_rect, None);
                     }
-                    let is_active = active == Some(id);
+                    let is_active = active == Some(*id);
                     let body = Rect::from_min_max(
                         tab_rect.min,
                         Pos2::new(tab_rect.right() - 24.0, tab_rect.bottom()),
@@ -93,13 +98,28 @@ pub(super) fn draw_tabbar(
                         Pos2::new(tab_rect.right() - 24.0, tab_rect.top()),
                         tab_rect.max,
                     );
-                    let response =
-                        ui.interact(body, ui.scope_id().with(("tab", id)), Sense::click());
+                    let response = ui.interact(
+                        body,
+                        ui.scope_id().with(("tab", *id)),
+                        Sense::click_and_drag(),
+                    );
                     let close_response = ui.interact(
                         close_rect,
-                        ui.scope_id().with(("tab-close", id)),
+                        ui.scope_id().with(("tab-close", *id)),
                         Sense::click(),
                     );
+                    if response.drag_started_by(egui::PointerButton::Primary)
+                        && !close_response.hovered()
+                        && rt.editor_tab_drag.is_none()
+                    {
+                        rt.editor_tab_drag = Some(crate::runtime::TabDragState {
+                            tab_id: *id,
+                            start_pos: response
+                                .interact_pointer_pos()
+                                .unwrap_or_else(|| body.center()),
+                            active: false,
+                        });
+                    }
                     if theme.style.pill_tabs {
                         let pill = tab_rect.shrink2(Vec2::new(2.0, 4.0));
                         let cr = egui::CornerRadius::same(theme.style.control_radius);
@@ -165,7 +185,7 @@ pub(super) fn draw_tabbar(
                     }
                     let text_right = if badge.is_some() {
                         close_rect.left() - 38.0
-                    } else if dirty {
+                    } else if *dirty {
                         close_rect.left() - 18.0
                     } else {
                         close_rect.left() - 4.0
@@ -177,7 +197,7 @@ pub(super) fn draw_tabbar(
                     text_clipped(
                         ui.painter(),
                         text_rect,
-                        &title,
+                        title,
                         FontId::proportional(13.0),
                         if is_active { p.text } else { p.text2 },
                         Align2::LEFT_CENTER,
@@ -199,7 +219,7 @@ pub(super) fn draw_tabbar(
                             FontId::monospace(10.0),
                             p.accent,
                         );
-                    } else if dirty {
+                    } else if *dirty {
                         ui.painter().circle_filled(
                             Pos2::new(close_rect.left() - 10.0, tab_rect.center().y),
                             2.6,
@@ -218,19 +238,22 @@ pub(super) fn draw_tabbar(
                             },
                         );
                     }
+                    let dragging_now = rt.editor_tab_drag.is_some_and(|d| d.active);
                     if close_response.clicked() || response.middle_clicked() {
-                        close = Some(id);
-                    } else if response.clicked() {
-                        model.projects[index].activate_tab(id);
-                        rt.set_editor_focus(id);
+                        close = Some(*id);
+                    } else if response.clicked() && !dragging_now {
+                        rt.focus_list_region(model, crate::runtime::ActiveListRegion::Editor);
+                        model.projects[index].activate_tab(*id);
+                        rt.set_editor_focus(*id);
                         if model.ui.auto_locate {
                             model.locate_active_file(true);
                         }
                     } else if response.secondary_clicked() {
+                        rt.focus_list_region(model, crate::runtime::ActiveListRegion::Editor);
                         rt.open_menu(
                             crate::runtime::MenuKind::EditorTabContext {
                                 project: index,
-                                tab_id: id,
+                                tab_id: *id,
                             },
                             tab_rect,
                             path.clone(),
@@ -238,9 +261,17 @@ pub(super) fn draw_tabbar(
                     }
                     x = tab_rect.right() + 1.0;
                 }
+                let (completed, is_dragging) = crate::widgets::finish_or_paint_tab_drag(
+                    ui,
+                    &mut rt.editor_tab_drag,
+                    &tab_rects,
+                    canvas_rect.top()..=canvas_rect.bottom(),
+                    p.accent,
+                );
+                drag_reorder = completed;
                 // Keep the rest of the bar draggable / empty.
                 let rest = Rect::from_min_max(Pos2::new(x, canvas_rect.top()), canvas_rect.max);
-                if rest.width() > 4.0 {
+                if rest.width() > 4.0 && !is_dragging {
                     let drag = ui.interact(
                         rest,
                         ui.scope_id().with("tabbar-drag"),
@@ -252,6 +283,12 @@ pub(super) fn draw_tabbar(
                 }
             });
     });
+    if !tabs.is_empty() {
+        rt.last_revealed_tab = active;
+    }
+    if let Some((tab_id, target_slot)) = drag_reorder {
+        model.projects[index].move_active_worktree_tab(tab_id, target_slot);
+    }
     if let Some(id) = close {
         if let Some(tab) = model.projects[index].tab_by_id(id) {
             if tab.is_dirty() {
@@ -261,6 +298,9 @@ pub(super) fn draw_tabbar(
                 };
             } else {
                 let was_compare = matches!(tab.kind, lazecode_core::TabKind::Compare(_));
+                if Some(id) == active {
+                    rt.last_revealed_tab = None;
+                }
                 model.close_tab(index, id);
                 if was_compare {
                     // 关闭比较页即结束会话（稳定版关闭标签页同理）。
@@ -332,18 +372,18 @@ pub(super) fn draw_crumbs(
         if x + width > rect.right() - 120.0 {
             break;
         }
-        let seg_rect = Rect::from_min_size(Pos2::new(x, rect.top() + 3.0), Vec2::new(width, rect.height() - 6.0));
+        let seg_rect = Rect::from_min_size(
+            Pos2::new(x, rect.top() + 3.0),
+            Vec2::new(width, rect.height() - 6.0),
+        );
         let seg_resp = ui.interact(
             seg_rect,
             ui.scope_id().with(("crumb", tab_id, part_index)),
             Sense::click(),
         );
         if seg_resp.hovered() {
-            ui.painter().rect_filled(
-                seg_rect,
-                egui::CornerRadius::same(4),
-                p.hover,
-            );
+            ui.painter()
+                .rect_filled(seg_rect, egui::CornerRadius::same(4), p.hover);
         }
         ui.painter().text(
             seg_rect.center(),
@@ -395,7 +435,11 @@ pub(super) fn draw_crumbs(
         Pos2::new(btn_x, rect.center().y - 10.0),
         Vec2::new(72.0, 20.0),
     );
-    let b_icon = if is_annotated { Icon::Check } else { Icon::Blame };
+    let b_icon = if is_annotated {
+        Icon::Check
+    } else {
+        Icon::Blame
+    };
     let mut toggle_blame = false;
     if secondary_button(ui, blame_rect, "Blame", Some(b_icon), theme).clicked() {
         toggle_blame = true;

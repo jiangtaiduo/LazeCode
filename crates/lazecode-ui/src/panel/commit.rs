@@ -475,6 +475,7 @@ pub(super) fn draw_commit_detail(
                     p.text3,
                 );
                 if root_resp.clicked() {
+                    rt.focus_list_region(model, crate::runtime::ActiveListRegion::GitCommitDetails);
                     model.projects[index].commit_files_root_collapsed = !root_collapsed;
                 }
 
@@ -538,6 +539,10 @@ pub(super) fn draw_commit_detail(
                                 p.text3,
                             );
                             if response.clicked() {
+                                rt.focus_list_region(
+                                    model,
+                                    crate::runtime::ActiveListRegion::GitCommitDetails,
+                                );
                                 if is_expanded {
                                     model.projects[index]
                                         .commit_file_dirs_collapsed
@@ -612,6 +617,10 @@ pub(super) fn draw_commit_detail(
                                 );
                             }
                             if response.double_clicked() {
+                                rt.focus_list_region(
+                                    model,
+                                    crate::runtime::ActiveListRegion::GitCommitDetails,
+                                );
                                 if let Some(range) = range {
                                     model.queue(Command::OpenCompareCommitsDiff {
                                         from: range.from.clone(),
@@ -627,6 +636,10 @@ pub(super) fn draw_commit_detail(
                             }
 
                             if response.secondary_clicked() {
+                                rt.focus_list_region(
+                                    model,
+                                    crate::runtime::ActiveListRegion::GitCommitDetails,
+                                );
                                 rt.open_menu(
                                     crate::runtime::MenuKind::CommitDetailsFileContext {
                                         project: index,

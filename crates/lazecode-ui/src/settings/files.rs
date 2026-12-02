@@ -113,11 +113,8 @@ pub(super) fn files(
                 for (idx, pat) in model.settings.ignored_patterns.iter().enumerate() {
                     let (row, _) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
-                    ui.painter().rect_filled(
-                        row,
-                        egui::CornerRadius::same(row_r),
-                        p.surface_card,
-                    );
+                    ui.painter()
+                        .rect_filled(row, egui::CornerRadius::same(row_r), p.surface_card);
                     ui.painter().rect_stroke(
                         row,
                         egui::CornerRadius::same(row_r),

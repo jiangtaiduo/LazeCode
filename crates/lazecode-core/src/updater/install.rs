@@ -459,9 +459,9 @@ fn extract_app_bundle_from<R: Read>(
                     "bundle archive contains more than one `.app` root".into(),
                 ));
             }
-            unpacked = unpacked
-                .checked_add(entry.size())
-                .ok_or_else(|| UpdateError::Install("bundle archive exceeds the unpacked size limit".into()))?;
+            unpacked = unpacked.checked_add(entry.size()).ok_or_else(|| {
+                UpdateError::Install("bundle archive exceeds the unpacked size limit".into())
+            })?;
             if unpacked > BUNDLE_MAX_UNPACKED_BYTES {
                 return Err(UpdateError::Install(
                     "bundle archive exceeds the unpacked size limit".into(),

@@ -451,6 +451,40 @@ struct Proxy {
     writer: Sender<Vec<u8>>,
 }
 
+/// Convert a decoded kitty pixel buffer into packed RGBA8 bytes, returning
+/// `None` for zero-sized or truncated payloads.
+fn graphic_to_rgba(
+    width: usize,
+    height: usize,
+    color_type: rio_graphics::ColorType,
+    pixels: Vec<u8>,
+) -> Option<Arc<[u8]>> {
+    let rgba_bytes = width.checked_mul(height)?.checked_mul(4)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let rgba: Vec<u8> = match color_type {
+        rio_graphics::ColorType::Rgba => {
+            if pixels.len() < rgba_bytes {
+                return None;
+            }
+            pixels
+        }
+        rio_graphics::ColorType::Rgb => {
+            let rgb_bytes = width.checked_mul(height)?.checked_mul(3)?;
+            if pixels.len() < rgb_bytes {
+                return None;
+            }
+            let mut out = Vec::with_capacity(rgba_bytes);
+            for &[r, g, b] in pixels.as_chunks::<3>().0 {
+                out.extend_from_slice(&[r, g, b, 0xff]);
+            }
+            out
+        }
+    };
+    Some(Arc::from(rgba.into_boxed_slice()))
+}
+
 impl Proxy {
     /// Convert rio's queued kitty images into texture payloads for the UI.
     fn queue_graphics(&self, queues: UpdateQueues) {
@@ -462,24 +496,9 @@ impl Proxy {
         for (id, data) in queues.pending_images {
             let width = data.width;
             let height = data.height;
-            let rgba: Vec<u8> = match data.color_type {
-                rio_graphics::ColorType::Rgba => data.pixels,
-                rio_graphics::ColorType::Rgb => {
-                    let mut rgba = Vec::with_capacity(data.pixels.len() / 3 * 4);
-                    for rgb in data.pixels.chunks(3) {
-                        if let [r, g, b] = rgb {
-                            rgba.extend_from_slice(&[*r, *g, *b, 0xff]);
-                        }
-                    }
-                    rgba
-                }
-            };
-            if width == 0
-                || height == 0
-                || rgba.len() < width.saturating_mul(height).saturating_mul(4)
-            {
+            let Some(rgba) = graphic_to_rgba(width, height, data.color_type, data.pixels) else {
                 continue;
-            }
+            };
             queue.generation += 1;
             let generation = queue.generation;
             let bytes = rgba.len();
@@ -487,7 +506,7 @@ impl Proxy {
                 id,
                 width,
                 height,
-                rgba: Arc::from(rgba.into_boxed_slice()),
+                rgba,
                 generation,
             });
             queue.bytes += bytes;
@@ -1138,7 +1157,12 @@ impl Session {
             }
             let mut spool = self.spool.lock();
             if term.history_size() > spool.hot_cap {
-                spool_scrollback(&mut term, &mut spool, &self.shared.view_offset, total_before);
+                spool_scrollback(
+                    &mut term,
+                    &mut spool,
+                    &self.shared.view_offset,
+                    total_before,
+                );
             }
             // Re-render everything once the grid is reflowed.
             *self.dirty_rows.lock() = Vec::new();
@@ -1165,6 +1189,22 @@ impl Session {
     /// Fill `snap` from the grid, spool and viewport so history is continuous.
     pub fn snapshot_into(&self, snap: &mut Snapshot) {
         let mut term = self.term.lock();
+        self.populate_snapshot(&mut term, snap);
+    }
+
+    /// Capture a coherent snapshot and drain all decoded kitty images committed
+    /// to the terminal prior to this snapshot under one lock acquisition.
+    ///
+    /// Keeps `snap.graphics_images` synchronized with the drained uploads so a
+    /// concurrent decode or held frame cannot cause valid images to be pruned
+    /// against an older snapshot.
+    pub fn snapshot_with_graphics(&self, snap: &mut Snapshot) -> Vec<KittyImage> {
+        let mut term = self.term.lock();
+        self.populate_snapshot(&mut term, snap);
+        self.take_graphics_updates()
+    }
+
+    fn populate_snapshot(&self, term: &mut Crosswords<Proxy>, snap: &mut Snapshot) {
         trim_graphics_to_soft(&mut term.graphics, self.shared.graphics_soft_limit);
         let grid = &term.grid;
         let cols = grid.columns();
@@ -1198,8 +1238,8 @@ impl Session {
         snap.display_offset = offset;
         snap.bell = self.shared.bell.load(Ordering::Relaxed);
         snap.title = self.shared.title.lock().clone();
-        snap.modes = modes_from(&term);
-        graphics_placements_into(&term, &mut snap.graphics);
+        snap.modes = modes_from(term);
+        graphics_placements_into(term, &mut snap.graphics);
         snap.graphics_images.clear();
         snap.graphics_images
             .extend(term.graphics.kitty_images.keys().copied());
@@ -1471,6 +1511,63 @@ impl Session {
             term.graphics.queue_kitty_upload(id);
         }
         term.send_graphics_updates();
+    }
+
+    /// Read pixel buffers directly for specific missing image IDs without
+    /// draining unrelated pending updates for held frames.
+    pub fn read_kitty_images(&self, ids: &[u32]) -> Vec<KittyImage> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut requested = ids.to_vec();
+        requested.sort_unstable();
+        requested.dedup();
+
+        let mut term = self.term.lock();
+        if term.graphics.kitty_images.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(requested.len());
+        let mut queue = self.shared.graphics.lock();
+        for id in &requested {
+            let (width, height, transmitted, rgba) = {
+                let Some(stored) = term.graphics.kitty_images.get(id) else {
+                    continue;
+                };
+                let Some(rgba) = graphic_to_rgba(
+                    stored.data.width,
+                    stored.data.height,
+                    stored.data.color_type,
+                    stored.data.pixels.clone(),
+                ) else {
+                    continue;
+                };
+                (
+                    stored.data.width,
+                    stored.data.height,
+                    stored.transmission_time,
+                    rgba,
+                )
+            };
+            term.graphics
+                .kitty_texture_contents
+                .insert(*id, transmitted);
+            queue.generation += 1;
+            out.push(KittyImage {
+                id: *id,
+                width,
+                height,
+                rgba,
+                generation: queue.generation,
+            });
+        }
+        if !out.is_empty() {
+            queue
+                .images
+                .retain(|queued| !out.iter().any(|image| image.id == queued.id));
+            queue.bytes = queue.images.iter().map(|image| image.rgba.len()).sum();
+        }
+        out
     }
     fn terminate(&self) {
         let was_running = self.shared.running.swap(false, Ordering::SeqCst);

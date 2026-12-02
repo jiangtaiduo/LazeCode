@@ -6,6 +6,26 @@ All notable changes to LazeCode are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.16] - 2026-12-02
+
+### Added
+
+- Four selectable UI visual schemes (`Ink Sanctuary` as initial default, `Precision Cockpit`, `Cupertino Craft`, and `Floating Bento`) with an Appearance scheme selector, light-mode surface/contrast polish, distinct Terminal/Consoles SVG icons, and unified menu, dialog, and search bar styling.
+- Full PyCharm-style Compare Branches context menus for both commit lists (`Copy revision numbers`, `Compare versions`, `Squash commits...`, `Cherry-pick selected`, `Revert selected`, `Drop selected`, and single-commit `Show in Git Log`) and changed-file trees (`Get from Revision`, `Compare`, `Jump to Source`, etc.).
+- Project rail terminal diagnostics: multi-console count badge with direct click-to-focus, active console entries listed at the top of the project right-click menu, detailed hover tooltips, background project completion/failure attention dots (`Completed`/`Failed`), and an early busy probe triggered on terminal commands.
+
+### Changed
+
+- Softer selected project tile fill and contrast on the left rail, removed full-border clutter during steady runs, and aligned streaming indicators (`strip`, `consoles`, and group headers) on one palette-aware `output_stream_color` that avoids colliding with emerald running states.
+- Editor and terminal tab bars now scroll horizontally with plain mouse wheel (without Shift), allow drag-to-reorder tabs, and no longer snap back after scrolling.
+- List and tree focus transitions (`ActiveListRegion`) clear stale pure selections when clicking outside a region or leaving the window, while dimming context-driving commit selections.
+
+### Fixed
+
+- Kitty terminal inline image previews now survive synchronized update (DEC 2026) frame holds and project switches without flickering blank or losing cached textures.
+- Compare Changes drawers disambiguate root files from nested module directories of the same name (eliminating duplicate egui widget ID warnings) and double-clicking changed files no longer scrolls the drawer row to vertical center.
+- Terminal and editor cursor blink cadences stay steady at 0.53s with accurate event-loop wakeup deadlines and immediate window-focus redraws.
+
 ## [0.4.15] - 2026-11-30
 
 ### Fixed

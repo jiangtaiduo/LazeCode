@@ -302,6 +302,12 @@ pub struct UiRuntime {
     pub(crate) new_ignore_pattern: String,
     pub(crate) tree_submenu: Option<(String, egui::Rect)>,
     pub(crate) branch_submenu: Option<BranchSubmenuState>,
+    pub(crate) branch_menu_selected: Option<String>,
+    pub(crate) branch_menu_last_pointer: Option<egui::Pos2>,
+    pub(crate) branch_menu_focus_input: bool,
+    pub(crate) branch_tree_cursor: Option<String>,
+    pub(crate) commit_file_selected: Option<String>,
+    pub(crate) commit_files_flat_view: bool,
     pub(crate) branch_sections_collapsed: std::collections::HashSet<String>,
     /// 控制台侧栏两级分组的折叠键（`p:<项目根>` / `w:<worktree 路径>`；
     /// 默认为空，即全部展开）。
@@ -412,6 +418,12 @@ impl Default for UiRuntime {
             stash_file_sel: None,
             tree_submenu: None,
             branch_submenu: None,
+            branch_menu_selected: None,
+            branch_menu_last_pointer: None,
+            branch_menu_focus_input: false,
+            branch_tree_cursor: None,
+            commit_file_selected: None,
+            commit_files_flat_view: false,
             branch_sections_collapsed: std::collections::HashSet::new(),
             consoles_collapsed: std::collections::HashSet::new(),
             keybind_capture: None,
@@ -616,6 +628,9 @@ impl UiRuntime {
             self.menu = None;
             self.tree_submenu = None;
             self.branch_submenu = None;
+            self.branch_menu_selected = None;
+            self.branch_menu_last_pointer = None;
+            self.branch_menu_focus_input = false;
         } else if self.agent_menu.is_some() {
             self.agent_menu = None;
         } else if self.settings_open {
@@ -632,6 +647,9 @@ impl UiRuntime {
     pub fn open_menu(&mut self, kind: MenuKind, anchor: egui::Rect, payload: Option<String>) {
         self.tree_submenu = None;
         self.branch_submenu = None;
+        self.branch_menu_selected = None;
+        self.branch_menu_last_pointer = None;
+        self.branch_menu_focus_input = matches!(kind, MenuKind::Branch);
         self.menu = Some(MenuState {
             kind,
             anchor,
@@ -644,6 +662,9 @@ impl UiRuntime {
         self.menu = None;
         self.tree_submenu = None;
         self.branch_submenu = None;
+        self.branch_menu_selected = None;
+        self.branch_menu_last_pointer = None;
+        self.branch_menu_focus_input = false;
     }
     pub fn toggle_menu(&mut self, kind: MenuKind, anchor: egui::Rect, payload: Option<String>) {
         if matches!(&self.menu, Some(m) if m.kind == kind) {

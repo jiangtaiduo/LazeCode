@@ -16,6 +16,12 @@ pub fn ref_dir_key(path: &str) -> String {
     format!("dir:{path}")
 }
 
+/// Namespace tag favorites in `AppModel::favorite_branches` so a tag sharing a
+/// branch name never collides with that branch's favorite state.
+pub fn tag_favorite_key(tag: &str) -> String {
+    format!("tag:{tag}")
+}
+
 /// Folded node of the ref tree; `path` is the full prefix for keys.
 #[derive(Clone, Debug, Default)]
 pub struct RefTreeNode {

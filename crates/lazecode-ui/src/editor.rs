@@ -16,6 +16,7 @@ use pages::*;
 use prelude::*;
 use welcome::*;
 
+pub(crate) use chrome::toggle_tab_blame;
 pub(crate) use input::word_at;
 pub(crate) use pages::{format_json_tab, open_compare_page};
 

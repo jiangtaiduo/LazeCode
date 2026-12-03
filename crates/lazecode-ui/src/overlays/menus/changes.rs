@@ -198,12 +198,19 @@ fn change_menu_items(
         display_name: first.rsplit('/').next().unwrap_or(&first).to_string(),
         all_lists: all_lists.clone(),
     };
+    let ignored: std::collections::HashSet<String> = project
+        .ignored_files()
+        .iter()
+        .cloned()
+        .collect();
     let conflicted = project
         .conflicts
         .iter()
         .any(|entry| paths.iter().any(|path| path == &entry.path));
-    // 稳定版 allUntracked 规则：所选文件全部是未跟踪才走未跟踪菜单。
-    let all_untracked = paths.iter().all(|path| untracked.contains(path));
+    // 稳定版 allUntracked 规则：所选文件全部是未跟踪或全部是被忽略才走未跟踪菜单。
+    let all_untracked = paths
+        .iter()
+        .all(|path| untracked.contains(path) || ignored.contains(path));
 
     let mut items: Vec<ChangeMenuItem> = Vec::new();
     let zh = model.settings.language.is_zh();

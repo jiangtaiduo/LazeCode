@@ -600,6 +600,7 @@ fn main() -> anyhow::Result<()> {
             runtime.dialog = lazecode_ui::runtime::DialogState::NewTag {
                 commit: "0123456".to_string(),
                 value: "v0.4.13".to_string(),
+                message: String::new(),
                 error: None,
             };
         }

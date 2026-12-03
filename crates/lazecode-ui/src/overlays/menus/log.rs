@@ -363,91 +363,137 @@ pub(super) fn draw_commit_menu(
     let selected_commits = model.projects[index].selected_commits.clone();
     let is_multi = selected_commits.len() > 1;
     let is_head = model.projects[index]
-        .log
-        .first()
-        .map(|c| c.id == commit.id)
+        .active_git()
+        .and_then(|git| git.head.as_ref())
+        .map(|head| head.id == commit.id)
         .unwrap_or(false);
-    let items: Vec<(&str, u8)> = if is_multi {
-        let mut list = vec![
-            (
-                crate::tr!(model, "Copy revision numbers", "复制选中的提交哈希"),
-                0,
-            ),
-            (crate::tr!(model, "Squash commits…", "压缩选中的提交…"), 20),
-            (
-                crate::tr!(model, "Cherry-pick selected", "Cherry-pick 选中项"),
-                21,
-            ),
-            (crate::tr!(model, "Revert selected", "Revert 选中项"), 22),
-            (crate::tr!(model, "Drop selected", "Drop 选中项"), 23),
-        ];
+    #[derive(Clone, Copy)]
+    enum CommitMenuEntry {
+        Row(&'static str, u8),
+        Sep,
+    }
+    let items: Vec<CommitMenuEntry> = if is_multi {
+        let mut list = vec![CommitMenuEntry::Row(
+            crate::tr!(model, "Copy revision numbers", "复制选中的提交哈希"),
+            0,
+        )];
         if selected_commits.len() == 2 {
-            list.insert(
-                1,
-                (
-                    crate::tr!(model, "Compare versions", "比较所选两个版本"),
-                    24,
-                ),
-            );
+            list.push(CommitMenuEntry::Row(
+                crate::tr!(model, "Compare versions", "比较所选两个版本"),
+                24,
+            ));
         }
+        list.push(CommitMenuEntry::Sep);
+        list.push(CommitMenuEntry::Row(
+            crate::tr!(model, "Squash commits…", "压缩选中的提交…"),
+            20,
+        ));
+        list.push(CommitMenuEntry::Row(
+            crate::tr!(model, "Cherry-pick selected", "Cherry-pick 选中项"),
+            21,
+        ));
+        list.push(CommitMenuEntry::Row(
+            crate::tr!(model, "Revert selected", "Revert 选中项"),
+            22,
+        ));
+        list.push(CommitMenuEntry::Sep);
+        list.push(CommitMenuEntry::Row(
+            crate::tr!(model, "Drop selected", "Drop 选中项"),
+            23,
+        ));
         list
     } else {
         let mut list = vec![
-            (crate::tr!(model, "Copy revision number", "复制提交哈希"), 0),
-            (crate::tr!(model, "Compare with local", "与本地比较"), 1),
-            (
+            CommitMenuEntry::Row(crate::tr!(model, "Copy revision number", "复制提交哈希"), 0),
+            CommitMenuEntry::Row(crate::tr!(model, "Compare with local", "与本地比较"), 1),
+            CommitMenuEntry::Sep,
+            CommitMenuEntry::Row(
                 crate::tr!(model, "Interactive rebase from here…", "从此提交开始变基…"),
                 10,
             ),
-            (crate::tr!(model, "Checkout revision", "检出该版本"), 11),
-            (
+            CommitMenuEntry::Row(crate::tr!(model, "Checkout revision", "检出该版本"), 11),
+            CommitMenuEntry::Row(
                 crate::tr!(model, "New branch from here…", "从这里新建分支…"),
                 12,
             ),
-            (crate::tr!(model, "Go to parent commit", "跳转到父提交"), 2),
-            (crate::tr!(model, "Go to child commit", "跳转到子提交"), 3),
-            (
-                crate::tr!(model, "Cherry-pick commit", "Cherry-pick 该提交"),
-                4,
-            ),
-            (crate::tr!(model, "Revert commit", "Revert 该提交"), 5),
-            (crate::tr!(model, "Drop commit", "Drop 该提交"), 6),
-            (
-                crate::tr!(model, "Reset current branch to here…", "重置分支到此处…"),
-                7,
-            ),
-            (
+            CommitMenuEntry::Row(
                 crate::tr!(model, "New tag at this commit…", "在此提交上打标签…"),
                 8,
             ),
-            (crate::tr!(model, "Copy commit patch", "复制提交补丁"), 15),
+            CommitMenuEntry::Sep,
+            CommitMenuEntry::Row(
+                crate::tr!(model, "Go to parent commit", "跳转到父提交"),
+                2,
+            ),
+            CommitMenuEntry::Row(
+                crate::tr!(model, "Go to child commit", "跳转到子提交"),
+                3,
+            ),
+            CommitMenuEntry::Sep,
+            CommitMenuEntry::Row(
+                crate::tr!(model, "Cherry-pick commit", "Cherry-pick 该提交"),
+                4,
+            ),
+            CommitMenuEntry::Row(crate::tr!(model, "Revert commit", "Revert 该提交"), 5),
+            CommitMenuEntry::Row(
+                crate::tr!(model, "Reset current branch to here…", "重置分支到此处…"),
+                7,
+            ),
+            CommitMenuEntry::Row(crate::tr!(model, "Drop commit", "Drop 该提交"), 6),
+            CommitMenuEntry::Sep,
+            CommitMenuEntry::Row(crate::tr!(model, "Copy commit patch", "复制提交补丁"), 15),
         ];
         if is_head {
-            list.push((crate::tr!(model, "Undo HEAD commit", "撤销 HEAD 提交"), 14));
+            list.push(CommitMenuEntry::Row(
+                crate::tr!(model, "Undo HEAD commit", "撤销 HEAD 提交"),
+                14,
+            ));
         }
         list
     };
-    let height = items.len() as f32 * MENU_ROW_H + 8.0;
+    let p = theme.palette;
+    let height: f32 = items
+        .iter()
+        .map(|item| match item {
+            CommitMenuEntry::Row(..) => MENU_ROW_H,
+            CommitMenuEntry::Sep => 7.0,
+        })
+        .sum::<f32>()
+        + 8.0;
     let rect = popover_rect(rt, screen, menu.anchor, 260.0, height);
     menu_frame(ui, rect, theme);
     // 稳定版提交右键菜单（CommitContextMenu）没有标题行。
     let mut action: Option<u8> = None;
-    for (i, (label, code)) in items.iter().enumerate() {
-        let row = Rect::from_min_size(
-            Pos2::new(rect.left() + 4.0, rect.top() + 4.0 + i as f32 * MENU_ROW_H),
-            Vec2::new(rect.width() - 8.0, MENU_ROW_H),
-        );
-        let danger = matches!(*code, 6 | 23 | 14);
-        if menu_row(
-            ui,
-            theme,
-            row,
-            ui.scope_id().with(("commitmenu", i)),
-            label,
-            danger,
-            true,
-        ) {
-            action = Some(*code);
+    let mut y = rect.top() + 4.0;
+    for (i, entry) in items.iter().enumerate() {
+        match entry {
+            CommitMenuEntry::Sep => {
+                ui.painter().hline(
+                    (rect.left() + 8.0)..=(rect.right() - 8.0),
+                    y + 3.0,
+                    Stroke::new(1.0, p.border_soft),
+                );
+                y += 7.0;
+            }
+            CommitMenuEntry::Row(label, code) => {
+                let row = Rect::from_min_size(
+                    Pos2::new(rect.left() + 4.0, y),
+                    Vec2::new(rect.width() - 8.0, MENU_ROW_H),
+                );
+                let danger = matches!(*code, 6 | 23 | 14);
+                if menu_row(
+                    ui,
+                    theme,
+                    row,
+                    ui.scope_id().with(("commitmenu", i)),
+                    label,
+                    danger,
+                    true,
+                ) {
+                    action = Some(*code);
+                }
+                y += MENU_ROW_H;
+            }
         }
     }
     let mut close = false;
@@ -506,8 +552,9 @@ pub(super) fn draw_commit_menu(
             }
             8 => {
                 rt.dialog = DialogState::NewTag {
-                    commit: commit.short.clone(),
+                    commit: commit.id.clone(),
                     value: String::new(),
+                    message: String::new(),
                     error: None,
                 };
             }
@@ -566,7 +613,7 @@ pub(super) fn draw_commit_menu(
                 };
             }
             21 => {
-                for c in selected_commits {
+                for c in selected_commits.iter().rev().cloned() {
                     model.queue(Command::CherryPick { hash: c });
                 }
             }
@@ -621,7 +668,7 @@ fn copy_to_clipboard(ui: &mut Ui, text: &str) {
 }
 
 /// Context menu for a tag row: checkout, working-tree diff, merge, push,
-/// delete.
+/// delete, favorite.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_tag_context_menu(
     ui: &mut Ui,
@@ -634,60 +681,123 @@ pub(super) fn draw_tag_context_menu(
     payload: Option<&str>,
 ) {
     let Some(tag) = payload else { return };
+    let p = theme.palette;
     let current = model.projects[index].branch();
+    let favorite_root = model.projects[index].root.clone();
+    let fav_key = lazecode_core::gitref::tag_favorite_key(tag);
+    let is_fav = model.is_favorite_branch(&favorite_root, &fav_key);
+    let has_remotes = !model.projects[index].remotes.is_empty();
     let remote = model.projects[index]
         .remotes
-        .first()
+        .iter()
+        .find(|r| r.name == "origin")
+        .or_else(|| model.projects[index].remotes.first())
         .map(|remote| remote.name.clone())
         .unwrap_or_else(|| "origin".to_string());
+
+    enum TagCtxItem {
+        Row(String, u8, bool, bool),
+        Sep,
+    }
     let items = [
-        (
-            crate::tr!(model, "Checkout tag", "检出标签").to_string(),
-            0u8,
+        TagCtxItem::Row(
+            crate::tr!(model, "Checkout", "检出").to_string(),
+            0,
+            false,
+            true,
         ),
-        (
+        TagCtxItem::Sep,
+        TagCtxItem::Row(
             crate::tr!(model, "Show Diff with Working Tree", "与工作区比较差异").to_string(),
             1,
+            false,
+            true,
         ),
-        (
+        TagCtxItem::Sep,
+        TagCtxItem::Row(
             format!(
                 "{} '{tag}' {} '{current}'",
                 crate::tr!(model, "Merge", "合并"),
                 crate::tr!(model, "into", "到")
             ),
             2,
+            false,
+            true,
         ),
-        (
-            format!(
-                "{} '{}' {} '{}'",
-                crate::tr!(model, "Push tag", "推送标签"),
-                tag,
-                crate::tr!(model, "to", "到"),
-                remote
-            ),
+        TagCtxItem::Sep,
+        TagCtxItem::Row(
+            format!("{} {remote}", crate::tr!(model, "Push to", "推送到")),
             3,
+            false,
+            has_remotes,
         ),
-        (crate::tr!(model, "Delete tag", "删除标签").to_string(), 4),
+        TagCtxItem::Sep,
+        TagCtxItem::Row(
+            if is_fav {
+                crate::tr!(model, "Remove favorite", "取消收藏").to_string()
+            } else {
+                crate::tr!(model, "Mark favorite", "标记收藏").to_string()
+            },
+            5,
+            false,
+            true,
+        ),
+        TagCtxItem::Sep,
+        TagCtxItem::Row(
+            crate::tr!(model, "Delete", "删除").to_string(),
+            4,
+            true,
+            true,
+        ),
     ];
-    let height = items.len() as f32 * MENU_ROW_H + 8.0;
-    let rect = popover_rect(rt, screen, menu.anchor, 300.0, height);
+    let height = items
+        .iter()
+        .map(|it| match it {
+            TagCtxItem::Row(..) => MENU_ROW_H,
+            TagCtxItem::Sep => 7.0,
+        })
+        .sum::<f32>()
+        + 8.0;
+    let width = menu_width(
+        ui,
+        items.iter().filter_map(|it| match it {
+            TagCtxItem::Row(label, ..) => Some(label.as_str()),
+            TagCtxItem::Sep => None,
+        }),
+        240.0,
+    );
+    let rect = popover_rect(rt, screen, menu.anchor, width, height);
     menu_frame(ui, rect, theme);
     let mut action = None;
-    for (i, (label, code)) in items.iter().enumerate() {
-        let row = Rect::from_min_size(
-            Pos2::new(rect.left() + 4.0, rect.top() + 4.0 + i as f32 * MENU_ROW_H),
-            Vec2::new(rect.width() - 8.0, MENU_ROW_H),
-        );
-        if menu_row(
-            ui,
-            theme,
-            row,
-            ui.scope_id().with(("tagctx", i)),
-            label,
-            *code == 4,
-            true,
-        ) {
-            action = Some(*code);
+    let mut y = rect.top() + 4.0;
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            TagCtxItem::Sep => {
+                ui.painter().hline(
+                    (rect.left() + 8.0)..=(rect.right() - 8.0),
+                    y + 3.0,
+                    Stroke::new(1.0, p.border_soft),
+                );
+                y += 7.0;
+            }
+            TagCtxItem::Row(label, code, danger, enabled) => {
+                let row = Rect::from_min_size(
+                    Pos2::new(rect.left() + 4.0, y),
+                    Vec2::new(rect.width() - 8.0, MENU_ROW_H),
+                );
+                if menu_row(
+                    ui,
+                    theme,
+                    row,
+                    ui.scope_id().with(("tagctx", i)),
+                    label,
+                    *danger,
+                    *enabled,
+                ) {
+                    action = Some(*code);
+                }
+                y += MENU_ROW_H;
+            }
         }
     }
     let mut close = false;
@@ -705,6 +815,10 @@ pub(super) fn draw_tag_context_menu(
                 tag: tag.to_string(),
             }),
             4 => model.queue(Command::DeleteTag(tag.to_string())),
+            5 => {
+                model.toggle_favorite_branch(&favorite_root, &fav_key);
+                model.save_workspace();
+            }
             _ => {}
         }
         close = true;
@@ -1013,8 +1127,6 @@ pub(super) fn draw_log_sort_options_menu(
     if should_dismiss(ui, rect, menu.opened_frame, rt.frame_count)
         || resp1.clicked()
         || resp2.clicked()
-        || resp3.clicked()
-        || resp4.clicked()
     {
         rt.menu = None;
     } else {
@@ -1248,20 +1360,7 @@ pub(super) fn draw_commit_details_file_menu(
                             .and_then(|name| name.to_str())
                             .unwrap_or("file");
                         let default_name = format!("{short}-{name}.patch");
-                        let target = dirs::desktop_dir()
-                            .unwrap_or_else(|| root.clone())
-                            .join(&default_name);
-                        match std::fs::write(&target, patch) {
-                            Ok(()) => model.toast(
-                                if zh {
-                                    format!("补丁已保存至 {}", target.display())
-                                } else {
-                                    format!("Patch saved to {}", target.display())
-                                },
-                                ToastKind::Success,
-                            ),
-                            Err(err) => model.toast(err.to_string(), ToastKind::Error),
-                        }
+                        super::compare::save_patch_with_dialog(model, &default_name, &patch);
                     }
                     Err(err) => model.toast(err.to_string(), ToastKind::Error),
                 }

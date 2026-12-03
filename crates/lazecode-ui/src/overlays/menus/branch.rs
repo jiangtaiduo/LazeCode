@@ -1,5 +1,14 @@
 //! Branch tree context menu and the branch/global picker.
 
+use std::collections::HashSet;
+
+use lazecode_core::gitref::{
+    build_ref_tree, flatten_ref_tree, ref_dir_key, sort_local_branches, tag_favorite_key,
+    RefTreeEntry, RefTreeNode,
+};
+
+use crate::runtime::{BranchSubmenuState, BranchSubmenuTarget};
+
 use super::prelude::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -20,7 +29,8 @@ pub(super) fn draw_branch_context_menu(
         return;
     };
     let remote = remote_flag == "remote";
-    let _p = theme.palette;
+    let current = model.projects[index].branch();
+    let is_current = !remote && name == current;
     let selected_refs: Vec<String> = model.projects[index].ref_selection.clone();
     let is_multi = selected_refs.len() > 1;
     let items: Vec<(&str, u8)> = if is_multi {
@@ -38,6 +48,19 @@ pub(super) fn draw_branch_context_menu(
             71,
         ));
         list
+    } else if is_current {
+        vec![
+            (
+                crate::tr!(model, "New branch from here", "从这里新建分支"),
+                1,
+            ),
+            (
+                crate::tr!(model, "Show Diff with Working Tree", "与工作区比较差异"),
+                4,
+            ),
+            (crate::tr!(model, "Rename branch", "重命名"), 2),
+            (crate::tr!(model, "Set log filter", "设为日志过滤"), 6),
+        ]
     } else if remote {
         vec![
             (crate::tr!(model, "Checkout branch", "检出分支"), 0),
@@ -46,6 +69,10 @@ pub(super) fn draw_branch_context_menu(
                 1,
             ),
             (crate::tr!(model, "Compare branches…", "比较分支…"), 7),
+            (
+                crate::tr!(model, "Show Diff with Working Tree", "与工作区比较差异"),
+                4,
+            ),
             (crate::tr!(model, "Merge into current", "合并到当前分支"), 8),
             (
                 crate::tr!(model, "Rebase current onto", "变基当前分支到此处"),
@@ -64,6 +91,10 @@ pub(super) fn draw_branch_context_menu(
             (crate::tr!(model, "Rename branch", "重命名"), 2),
             (crate::tr!(model, "Delete branch", "删除分支"), 3),
             (crate::tr!(model, "Compare branches…", "比较分支…"), 7),
+            (
+                crate::tr!(model, "Show Diff with Working Tree", "与工作区比较差异"),
+                4,
+            ),
             (crate::tr!(model, "Merge into current", "合并到当前分支"), 8),
             (
                 crate::tr!(model, "Rebase current onto", "变基当前分支到此处"),
@@ -138,7 +169,7 @@ pub(super) fn draw_branch_context_menu(
             0 => model.queue(Command::CheckoutBranch(name.clone())),
             1 => {
                 rt.dialog = DialogState::NewBranch {
-                    value: name.clone(),
+                    value: String::new(),
                     start_point: Some(name.clone()),
                     checkout: true,
                     error: None,
@@ -160,7 +191,9 @@ pub(super) fn draw_branch_context_menu(
                 };
             }
             4 => {
-                model.queue(Command::OpenDiff(name.clone()));
+                model.queue(Command::OpenCompareWithLocal {
+                    commit: name.clone(),
+                });
             }
             6 => {
                 if let Some(project) = model.projects.get_mut(index) {
@@ -233,6 +266,445 @@ pub(super) fn draw_branch_context_menu(
     }
 }
 
+#[derive(Clone, Copy)]
+struct BranchMenuAction {
+    id: u8,
+    label: &'static str,
+    label_zh: &'static str,
+    icon: Icon,
+    icon_accent: bool,
+    shortcut: &'static str,
+    keybind: Option<crate::keybindings::Action>,
+    show_unfiltered: bool,
+}
+
+const BRANCH_TOP_ACTIONS: &[BranchMenuAction] = &[
+    BranchMenuAction {
+        id: 1,
+        label: "Update Project...",
+        label_zh: "更新项目...",
+        icon: Icon::ArrowDown,
+        icon_accent: true,
+        shortcut: "",
+        keybind: None,
+        show_unfiltered: true,
+    },
+    BranchMenuAction {
+        id: 2,
+        label: "Commit...",
+        label_zh: "提交...",
+        icon: Icon::Commit,
+        icon_accent: false,
+        shortcut: "⌘K",
+        keybind: Some(crate::keybindings::Action::OpenCommit),
+        show_unfiltered: true,
+    },
+    BranchMenuAction {
+        id: 3,
+        label: "Push...",
+        label_zh: "推送...",
+        icon: Icon::ArrowUp,
+        icon_accent: false,
+        shortcut: "",
+        keybind: None,
+        show_unfiltered: true,
+    },
+    BranchMenuAction {
+        id: 4,
+        label: "New Branch...",
+        label_zh: "新建分支...",
+        icon: Icon::Plus,
+        icon_accent: false,
+        shortcut: "",
+        keybind: None,
+        show_unfiltered: true,
+    },
+    BranchMenuAction {
+        id: 5,
+        label: "Checkout Tag or Revision...",
+        label_zh: "检出标签或修订...",
+        icon: Icon::Tag,
+        icon_accent: false,
+        shortcut: "",
+        keybind: None,
+        show_unfiltered: false,
+    },
+];
+
+fn sort_ref_tree(
+    node: &mut RefTreeNode,
+    current_branch: &str,
+    is_local: bool,
+    favorites: &HashSet<String>,
+) {
+    fn entry_priority(
+        entry: &RefTreeEntry,
+        current_branch: &str,
+        is_local: bool,
+        favorites: &HashSet<String>,
+    ) -> u8 {
+        match entry {
+            RefTreeEntry::Ref(branch) => {
+                if is_local && !branch.remote && branch.name == current_branch {
+                    0
+                } else if favorites.contains(&branch.name) {
+                    1
+                } else {
+                    3
+                }
+            }
+            RefTreeEntry::Dir(_) => 2,
+            RefTreeEntry::Tag { .. } => 3,
+        }
+    }
+    fn entry_name(entry: &RefTreeEntry) -> &str {
+        match entry {
+            RefTreeEntry::Dir(dir) => &dir.name,
+            RefTreeEntry::Ref(branch) => &branch.name,
+            RefTreeEntry::Tag { name, .. } => name,
+        }
+    }
+    node.entries.sort_by(|a, b| {
+        entry_priority(a, current_branch, is_local, favorites)
+            .cmp(&entry_priority(b, current_branch, is_local, favorites))
+            .then_with(|| entry_name(a).cmp(entry_name(b)))
+    });
+    for entry in &mut node.entries {
+        if let RefTreeEntry::Dir(dir) = entry {
+            sort_ref_tree(dir, current_branch, is_local, favorites);
+        }
+    }
+}
+
+fn action_shortcut_label(model: &AppModel, action: &BranchMenuAction) -> String {
+    match action.keybind {
+        Some(kb) => crate::keybindings::resolved(model, kb)
+            .map(|binding| crate::keybindings::binding_display(Some(binding)))
+            .unwrap_or_default(),
+        None => action.shortcut.to_string(),
+    }
+}
+
+fn execute_top_action(
+    model: &mut AppModel,
+    rt: &mut UiRuntime,
+    action_id: u8,
+    current_branch: &str,
+    default_remote: &str,
+) {
+    match action_id {
+        1 => {
+            rt.dialog = DialogState::Pull {
+                mode: lazecode_git::PullMode::Merge,
+                status: None,
+            };
+        }
+        2 => {
+            model.ui.sidebar_view = lazecode_core::SidebarView::Git;
+            model.ui.sidebar_visible = true;
+            rt.commit_tab = crate::runtime::CommitTab::Commit;
+        }
+        3 => {
+            if let Some(project) = model.active_project() {
+                rt.dialog = push_dialog_state(
+                    project,
+                    default_remote.to_string(),
+                    current_branch.to_string(),
+                );
+            }
+        }
+        4 => {
+            rt.dialog = DialogState::NewBranch {
+                value: String::new(),
+                start_point: None,
+                checkout: true,
+                error: None,
+            };
+        }
+        5 => {
+            rt.dialog = DialogState::CheckoutRevision {
+                value: String::new(),
+                error: None,
+            };
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone)]
+enum BranchNavEntry {
+    Action(u8),
+    Dir {
+        key: String,
+        dir_key: String,
+        expanded: bool,
+    },
+    Ref {
+        key: String,
+        name: String,
+        target: BranchSubmenuTarget,
+        is_current: bool,
+        tracking: Option<String>,
+        source_section: &'static str,
+        anchor: Rect,
+    },
+}
+
+impl BranchNavEntry {
+    fn key(&self) -> String {
+        match self {
+            Self::Action(id) => format!("act:{id}"),
+            Self::Dir { key, .. } | Self::Ref { key, .. } => key.clone(),
+        }
+    }
+}
+
+enum SubItem {
+    Row(&'static str, &'static str, u8, bool, &'static str, bool),
+    Sep,
+}
+
+fn build_submenu_items(
+    sub: &BranchSubmenuState,
+    default_remote: &str,
+    has_remotes: bool,
+) -> Vec<SubItem> {
+    if sub.is_tag() {
+        vec![
+            SubItem::Row("Checkout", "检出", 30, false, "", true),
+            SubItem::Sep,
+            SubItem::Row(
+                "Show Diff with Working Tree",
+                "与工作区比较差异",
+                2,
+                false,
+                "",
+                true,
+            ),
+            SubItem::Sep,
+            SubItem::Row("Merge into current", "合并到当前分支", 14, false, "", true),
+            SubItem::Sep,
+            SubItem::Row("Push to", "推送到", 31, false, "", has_remotes),
+            SubItem::Sep,
+            SubItem::Row("Delete", "删除", 32, true, "", true),
+        ]
+    } else if sub.is_current {
+        vec![
+            SubItem::Row("New Branch from", "基于此新建分支", 1, false, "", true),
+            SubItem::Row(
+                "Show Diff with Working Tree",
+                "与工作区比较差异",
+                2,
+                false,
+                "",
+                true,
+            ),
+            SubItem::Sep,
+            SubItem::Row("Update", "更新", 3, false, "", true),
+            SubItem::Row("Push...", "推送...", 4, false, "", has_remotes || !default_remote.is_empty()),
+            SubItem::Sep,
+            SubItem::Row("Rename...", "重命名...", 5, false, "F2", true),
+        ]
+    } else if sub.is_remote() {
+        vec![
+            SubItem::Row("Checkout", "检出", 10, false, "", true),
+            SubItem::Row("New Branch from", "基于此新建分支", 1, false, "", true),
+            SubItem::Row(
+                "Checkout and Rebase onto",
+                "检出并变基到",
+                11,
+                false,
+                "",
+                true,
+            ),
+            SubItem::Sep,
+            SubItem::Row("Compare with Current", "与当前分支比较", 12, false, "", true),
+            SubItem::Row(
+                "Show Diff with Working Tree",
+                "与工作区比较差异",
+                2,
+                false,
+                "",
+                true,
+            ),
+            SubItem::Sep,
+            SubItem::Row("Rebase onto", "变基到当前分支", 13, false, "", true),
+            SubItem::Row("Merge into current", "合并到当前分支", 14, false, "", true),
+            SubItem::Sep,
+            SubItem::Row(
+                "Pull into current Using Rebase",
+                "使用变基拉取到当前分支",
+                15,
+                false,
+                "",
+                true,
+            ),
+            SubItem::Row(
+                "Pull into current Using Merge",
+                "使用合并拉取到当前分支",
+                16,
+                false,
+                "",
+                true,
+            ),
+            SubItem::Sep,
+            SubItem::Row("Delete", "删除", 20, true, "", true),
+        ]
+    } else {
+        vec![
+            SubItem::Row("Checkout", "检出", 10, false, "", true),
+            SubItem::Row("New Branch from", "基于此新建分支", 1, false, "", true),
+            SubItem::Row(
+                "Checkout and Rebase onto",
+                "检出并变基到",
+                11,
+                false,
+                "",
+                true,
+            ),
+            SubItem::Sep,
+            SubItem::Row("Compare with Current", "与当前分支比较", 12, false, "", true),
+            SubItem::Row(
+                "Show Diff with Working Tree",
+                "与工作区比较差异",
+                2,
+                false,
+                "",
+                true,
+            ),
+            SubItem::Sep,
+            SubItem::Row("Rebase onto", "变基到当前分支", 13, false, "", true),
+            SubItem::Row("Merge into current", "合并到当前分支", 14, false, "", true),
+            SubItem::Sep,
+            SubItem::Row("Update", "更新", 3, false, "", true),
+            SubItem::Row("Push...", "推送...", 4, false, "", true),
+            SubItem::Sep,
+            SubItem::Row("Rename...", "重命名...", 5, false, "F2", true),
+            SubItem::Row("Delete", "删除", 20, true, "", true),
+        ]
+    }
+}
+
+fn submenu_rect_for(sub: &BranchSubmenuState, main_rect: Rect, screen: Rect, items: &[SubItem]) -> Rect {
+    let sub_w = if sub.is_tag() { 268.0f32 } else { 340.0f32 }
+        .min((screen.width() - 16.0).max(220.0));
+    let sub_h = items
+        .iter()
+        .map(|it| match it {
+            SubItem::Row(..) => 24.0,
+            SubItem::Sep => 9.0,
+        })
+        .sum::<f32>()
+        + 12.0;
+
+    let sub_x = if main_rect.right() + 4.0 + sub_w <= screen.right() - 4.0 {
+        main_rect.right() + 4.0
+    } else {
+        (main_rect.left() - sub_w - 4.0).max(screen.left() + 4.0)
+    };
+    let sub_y = sub.anchor.top().clamp(
+        screen.top() + 8.0,
+        (screen.bottom() - sub_h - 8.0).max(screen.top() + 8.0),
+    );
+    Rect::from_min_size(Pos2::new(sub_x, sub_y), Vec2::new(sub_w, sub_h))
+}
+
+fn remote_for_branch(tracking: Option<&str>, default_remote: &str) -> String {
+    tracking
+        .and_then(|tr| tr.split('/').next())
+        .filter(|r| !r.is_empty())
+        .unwrap_or(default_remote)
+        .to_string()
+}
+
+fn execute_submenu_action(
+    model: &mut AppModel,
+    rt: &mut UiRuntime,
+    sub: &BranchSubmenuState,
+    code: u8,
+    current_branch: &str,
+    default_remote: &str,
+) {
+    let bname = &sub.branch_name;
+    match code {
+        1 => {
+            rt.dialog = DialogState::NewBranch {
+                value: String::new(),
+                start_point: Some(bname.clone()),
+                checkout: true,
+                error: None,
+            };
+        }
+        2 => {
+            model.queue(Command::OpenCompareWithLocal {
+                commit: bname.clone(),
+            });
+        }
+        3 => {
+            if sub.is_current {
+                rt.dialog = DialogState::Pull {
+                    mode: lazecode_git::PullMode::Merge,
+                    status: None,
+                };
+            } else {
+                model.queue(Command::FetchAll);
+            }
+        }
+        4 => {
+            if let Some(project) = model.active_project() {
+                let remote = remote_for_branch(sub.tracking.as_deref(), default_remote);
+                rt.dialog = push_dialog_state(project, remote, bname.clone());
+            }
+        }
+        5 => {
+            rt.dialog = DialogState::RenameBranch {
+                from: bname.clone(),
+                value: bname.clone(),
+                error: None,
+            };
+        }
+        10 => model.queue(Command::CheckoutBranch(bname.clone())),
+        11 => model.queue(Command::CheckoutAndRebase {
+            branch: bname.clone(),
+            onto: current_branch.to_string(),
+        }),
+        12 => crate::editor::open_compare_page(model, current_branch.to_string(), bname.clone()),
+        13 => model.queue(Command::Rebase {
+            onto: bname.clone(),
+        }),
+        14 => model.queue(Command::Merge {
+            ref_name: bname.clone(),
+        }),
+        15 => {
+            rt.dialog = DialogState::Pull {
+                mode: lazecode_git::PullMode::Rebase,
+                status: None,
+            };
+        }
+        16 => {
+            rt.dialog = DialogState::Pull {
+                mode: lazecode_git::PullMode::Merge,
+                status: None,
+            };
+        }
+        20 => {
+            rt.dialog = DialogState::DeleteBranch {
+                name: bname.clone(),
+                force: false,
+                remote: sub.is_remote(),
+                error: None,
+            };
+        }
+        30 => model.queue(Command::CheckoutRevision(bname.clone())),
+        31 => model.queue(Command::PushTag {
+            remote: default_remote.to_string(),
+            tag: bname.clone(),
+        }),
+        32 => model.queue(Command::DeleteTag(bname.clone())),
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_branch_menu(
     ui: &mut Ui,
@@ -247,38 +719,72 @@ pub(super) fn draw_branch_menu(
         return;
     };
     let current_branch = model.projects[index].branch();
+    let favorite_root = model.projects[index].root.clone();
     let mut query = model.projects[index].branch_query.clone();
     let query_lower = query.trim().to_lowercase();
     let has_filter = !query_lower.is_empty();
+    let has_remotes = !model.projects[index].remotes.is_empty();
+    let default_remote = model.projects[index]
+        .remotes
+        .iter()
+        .find(|r| r.name == "origin")
+        .or_else(|| model.projects[index].remotes.first())
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| "origin".to_string());
+
+    let favorites_for_root: HashSet<String> = {
+        let prefix = format!("{}\u{1}", favorite_root.to_string_lossy());
+        model
+            .favorite_branches
+            .iter()
+            .filter_map(|entry| entry.strip_prefix(&prefix).map(str::to_string))
+            .collect()
+    };
 
     let all_branches = model.projects[index].branches.clone();
     let all_tags = model.projects[index].tags.clone();
+    let expanded_dirs = model.projects[index].ref_dirs_expanded.clone();
 
-    let local_branches: Vec<lazecode_git::BranchInfo> = all_branches
+    let mut local_branches: Vec<lazecode_git::BranchInfo> = all_branches
         .iter()
         .filter(|b| {
             !b.remote && (query_lower.is_empty() || b.name.to_lowercase().contains(&query_lower))
         })
         .cloned()
         .collect();
+    sort_local_branches(&mut local_branches, &current_branch, &favorites_for_root);
 
-    let remote_branches: Vec<lazecode_git::BranchInfo> = all_branches
+    let mut remote_branches: Vec<lazecode_git::BranchInfo> = all_branches
         .iter()
         .filter(|b| {
             b.remote && (query_lower.is_empty() || b.name.to_lowercase().contains(&query_lower))
         })
         .cloned()
         .collect();
+    remote_branches.sort_by(|a, b| {
+        favorites_for_root
+            .contains(&b.name)
+            .cmp(&favorites_for_root.contains(&a.name))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
-    let filtered_tags: Vec<String> = all_tags
+    let mut filtered_tags: Vec<String> = all_tags
         .iter()
         .filter(|t| query_lower.is_empty() || t.to_lowercase().contains(&query_lower))
         .cloned()
         .collect();
+    filtered_tags.sort_by(|a, b| {
+        favorites_for_root
+            .contains(&tag_favorite_key(b))
+            .cmp(&favorites_for_root.contains(&tag_favorite_key(a)))
+    });
 
     let recent_branches: Vec<lazecode_git::BranchInfo> = {
         let mut list = Vec::new();
-        if let Some(cur) = local_branches.iter().find(|b| b.name == current_branch) {
+        if let Some(cur) = local_branches
+            .iter()
+            .find(|b| !b.remote && b.name == current_branch)
+        {
             list.push(cur.clone());
         }
         for b in &local_branches {
@@ -289,25 +795,65 @@ pub(super) fn draw_branch_menu(
         list
     };
 
+    let local_flat = if has_filter {
+        Vec::new()
+    } else {
+        let mut tree = build_ref_tree(&local_branches);
+        sort_ref_tree(&mut tree, &current_branch, true, &favorites_for_root);
+        flatten_ref_tree(&tree, &expanded_dirs)
+    };
+    let remote_flat = if has_filter {
+        Vec::new()
+    } else {
+        let mut tree = build_ref_tree(&remote_branches);
+        sort_ref_tree(&mut tree, &current_branch, false, &favorites_for_root);
+        flatten_ref_tree(&tree, &expanded_dirs)
+    };
+
+    let filtered_actions: Vec<&BranchMenuAction> = if has_filter {
+        BRANCH_TOP_ACTIONS
+            .iter()
+            .filter(|act| {
+                act.label.to_lowercase().contains(&query_lower)
+                    || act.label_zh.to_lowercase().contains(&query_lower)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     // 下拉菜单最大高度为app窗口高度的80%，内容未超限时用内容撑起高度
     let top_h = if has_filter { 42.0 } else { 148.0 };
     let mut sections_h = 0.0f32;
+    if !filtered_actions.is_empty() {
+        sections_h += filtered_actions.len() as f32 * 24.0 + 8.0;
+    }
     if !has_filter && !recent_branches.is_empty() {
         sections_h += 22.0;
         if !rt.branch_sections_collapsed.contains("recent") {
             sections_h += recent_branches.len() as f32 * 26.0 + 4.0;
         }
     }
-    if !local_branches.is_empty() {
+    let local_row_count = if has_filter {
+        local_branches.len()
+    } else {
+        local_flat.len()
+    };
+    if local_row_count > 0 {
         sections_h += 22.0;
         if has_filter || !rt.branch_sections_collapsed.contains("local") {
-            sections_h += local_branches.len() as f32 * 26.0 + 4.0;
+            sections_h += local_row_count as f32 * 26.0 + 4.0;
         }
     }
-    if !remote_branches.is_empty() {
+    let remote_row_count = if has_filter {
+        remote_branches.len()
+    } else {
+        remote_flat.len()
+    };
+    if remote_row_count > 0 {
         sections_h += 22.0;
         if has_filter || !rt.branch_sections_collapsed.contains("remote") {
-            sections_h += remote_branches.len() as f32 * 26.0 + 4.0;
+            sections_h += remote_row_count as f32 * 26.0 + 4.0;
         }
     }
     if !filtered_tags.is_empty() {
@@ -321,6 +867,8 @@ pub(super) fn draw_branch_menu(
     let height = needed_height.clamp(140.0, max_height);
     let rect = popover_rect(rt, screen, menu.anchor, 330.0, height);
     menu_frame(ui, rect, theme);
+
+    let current_pointer = ui.input(|i| i.pointer.hover_pos());
 
     let mut close = false;
 
@@ -386,6 +934,10 @@ pub(super) fn draw_branch_menu(
             ))
             .font(FontId::proportional(12.0)),
     );
+    if rt.branch_menu_focus_input {
+        query_resp.request_focus();
+        rt.branch_menu_focus_input = false;
+    }
     ui.painter().rect_stroke(
         input_rect,
         egui::CornerRadius::same(input_r),
@@ -402,55 +954,13 @@ pub(super) fn draw_branch_menu(
     if query_resp.changed() {
         model.projects[index].branch_query = query.clone();
         rt.branch_submenu = None;
+        rt.branch_menu_selected = None;
     }
     let mut cur_y = input_rect.bottom() + 6.0;
 
     // 2. Top Action Rows (when filter is empty)
     if !has_filter {
-        struct TopAction {
-            label: &'static str,
-            label_zh: &'static str,
-            icon: Icon,
-            icon_accent: bool,
-            shortcut: &'static str,
-            id: u8,
-        }
-        let actions = [
-            TopAction {
-                label: "Update Project...",
-                label_zh: "更新项目...",
-                icon: Icon::ArrowDown,
-                icon_accent: true,
-                shortcut: "⌘T",
-                id: 1,
-            },
-            TopAction {
-                label: "Commit...",
-                label_zh: "提交...",
-                icon: Icon::Commit,
-                icon_accent: false,
-                shortcut: "⌘K",
-                id: 2,
-            },
-            TopAction {
-                label: "Push...",
-                label_zh: "推送...",
-                icon: Icon::ArrowUp,
-                icon_accent: false,
-                shortcut: "⇧⌘K",
-                id: 3,
-            },
-            TopAction {
-                label: "New Branch...",
-                label_zh: "新建分支...",
-                icon: Icon::Plus,
-                icon_accent: false,
-                shortcut: "⌥N",
-                id: 4,
-            },
-        ];
-
-        for act in &actions {
+        for act in BRANCH_TOP_ACTIONS.iter().filter(|a| a.show_unfiltered) {
             let row = Rect::from_min_size(
                 Pos2::new(rect.left() + 6.0, cur_y),
                 Vec2::new(rect.width() - 12.0, 24.0),
@@ -479,47 +989,19 @@ pub(super) fn draw_branch_menu(
                 FontId::proportional(12.5),
                 p.text,
             );
-            if !act.shortcut.is_empty() {
+            let shortcut = action_shortcut_label(model, act);
+            if !shortcut.is_empty() {
                 ui.painter().text(
                     Pos2::new(row.right() - 8.0, row.center().y),
                     Align2::RIGHT_CENTER,
-                    act.shortcut,
+                    shortcut,
                     FontId::proportional(11.0),
                     p.text3,
                 );
             }
             if resp.clicked() {
-                match act.id {
-                    1 => {
-                        rt.dialog = DialogState::Pull {
-                            mode: lazecode_git::PullMode::Merge,
-                            status: None,
-                        };
-                        close = true;
-                    }
-                    2 => {
-                        model.ui.sidebar_view = lazecode_core::SidebarView::Git;
-                        rt.commit_tab = crate::runtime::CommitTab::Commit;
-                        close = true;
-                    }
-                    3 => {
-                        if let Some(project) = model.active_project() {
-                            rt.dialog =
-                                push_dialog_state(project, "origin".into(), current_branch.clone());
-                        }
-                        close = true;
-                    }
-                    4 => {
-                        rt.dialog = DialogState::NewBranch {
-                            value: String::new(),
-                            start_point: None,
-                            checkout: true,
-                            error: None,
-                        };
-                        close = true;
-                    }
-                    _ => {}
-                }
+                execute_top_action(model, rt, act.id, &current_branch, &default_remote);
+                close = true;
             }
             cur_y += 24.0;
         }
@@ -534,682 +1016,960 @@ pub(super) fn draw_branch_menu(
         cur_y += 8.0;
     }
 
-    // 3. Scrollable Sections (Recent, Local, Remote, Tags)
+    // 3. Scrollable Sections (Filtered Actions, Recent, Local, Remote, Tags)
     let scroll_rect = Rect::from_min_max(
         Pos2::new(rect.left() + 6.0, cur_y),
         Pos2::new(rect.right() - 6.0, rect.bottom() - 6.0),
     );
 
-    let mut hovered_branch_row: Option<(lazecode_git::BranchInfo, Rect)> = None;
-    let mut delete_tag: Option<String> = None;
-    let mut checkout_tag: Option<String> = None;
+    struct BranchScrollState<'a> {
+        theme: &'a Theme,
+        has_filter: bool,
+        favorites: &'a HashSet<String>,
+        expanded_dirs: &'a HashSet<String>,
+        collapsed_sections: &'a HashSet<String>,
+        active_sub: Option<&'a BranchSubmenuState>,
+        active_selected: Option<&'a str>,
+        next_submenu: Option<BranchSubmenuState>,
+        clear_submenu: bool,
+        next_selected: Option<String>,
+        toggle_section: Option<&'static str>,
+        toggle_fav: Option<String>,
+        toggle_dir: Option<String>,
+        clicked_top_action: Option<u8>,
+        nav_entries: Vec<BranchNavEntry>,
+    }
+
+    fn draw_scroll_header(
+        ui: &mut Ui,
+        state: &mut BranchScrollState<'_>,
+        title: &str,
+        sec_key: &'static str,
+    ) -> bool {
+        let p = state.theme.palette;
+        let is_collapsed = !state.has_filter && state.collapsed_sections.contains(sec_key);
+        let (hdr_rect, hdr_resp) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::click());
+        if hdr_resp.hovered() {
+            ui.painter()
+                .rect_filled(hdr_rect, egui::CornerRadius::same(3), p.hover);
+        }
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(hdr_rect.left() + 6.0, hdr_rect.center().y),
+                Vec2::splat(9.0),
+            ),
+            if is_collapsed {
+                Icon::ChevronRight
+            } else {
+                Icon::ChevronDown
+            },
+            p.text3,
+        );
+        ui.painter().text(
+            Pos2::new(hdr_rect.left() + 16.0, hdr_rect.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(11.0),
+            p.text3,
+        );
+        if hdr_resp.clicked() {
+            state.toggle_section = Some(sec_key);
+            state.clear_submenu = true;
+        }
+        is_collapsed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_scroll_ref_row(
+        ui: &mut Ui,
+        state: &mut BranchScrollState<'_>,
+        sec_key: &'static str,
+        row_key: String,
+        display_label: &str,
+        full_name: &str,
+        fav_key: String,
+        depth: usize,
+        target: BranchSubmenuTarget,
+        is_current: bool,
+        tracking: Option<&str>,
+        ahead: usize,
+        behind: usize,
+    ) {
+        let p = state.theme.palette;
+        let is_tag = target == BranchSubmenuTarget::Tag;
+        let is_remote = target == BranchSubmenuTarget::RemoteBranch;
+        let (row_rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+        let row_screen = Rect::from_min_size(row_rect.min, row_rect.size());
+        let submenu_matches = state.active_sub.is_some_and(|s| {
+            s.branch_name == full_name && s.target == target && s.source_section == sec_key
+        });
+        let is_selected = submenu_matches || state.active_selected == Some(row_key.as_str());
+
+        let indent = depth as f32 * 14.0;
+        let star_rect = Rect::from_center_size(
+            Pos2::new(row_rect.left() + 10.0 + indent, row_rect.center().y),
+            Vec2::splat(18.0),
+        );
+        let star_hit_rect = Rect::from_min_max(
+            Pos2::new(row_rect.left() + indent, row_rect.top()),
+            Pos2::new((row_rect.left() + 21.0 + indent).min(row_rect.right()), row_rect.bottom()),
+        );
+        let body_hit_rect = Rect::from_min_max(
+            Pos2::new(star_hit_rect.right(), row_rect.top()),
+            row_rect.max,
+        );
+        let star_resp = ui.interact(
+            star_hit_rect,
+            ui.scope_id().with(("bmenu-star", &row_key)),
+            Sense::click(),
+        );
+        let resp = ui.interact(
+            body_hit_rect,
+            ui.scope_id().with(("bmenu-row", &row_key)),
+            Sense::click(),
+        );
+        let row_hovered = resp.hovered() || star_resp.hovered();
+
+        if is_selected {
+            ui.painter()
+                .rect_filled(row_rect, egui::CornerRadius::same(4), p.jb_accent);
+        } else if row_hovered {
+            ui.painter()
+                .rect_filled(row_rect, egui::CornerRadius::same(4), p.hover);
+        }
+
+        let is_fav = state.favorites.contains(&fav_key);
+        let (icon, icon_color) = if is_fav {
+            (Icon::Star, p.amber)
+        } else if is_selected || row_hovered {
+            (Icon::StarOutline, p.amber)
+        } else if is_tag {
+            (Icon::Tag, p.text3)
+        } else if is_current {
+            (Icon::Tag, p.amber)
+        } else {
+            (Icon::Branch, if is_remote { p.text3 } else { p.text2 })
+        };
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(star_rect.center(), Vec2::splat(12.0)),
+            icon,
+            icon_color,
+        );
+
+        let name_x = row_rect.left() + 22.0 + indent;
+        let mut end_x = row_rect.right() - 18.0;
+
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(row_rect.right() - 8.0, row_rect.center().y),
+                Vec2::splat(10.0),
+            ),
+            Icon::ChevronRight,
+            if is_selected {
+                p.accent_on_fill.gamma_multiply(0.9)
+            } else {
+                p.text3
+            },
+        );
+
+        if let Some(tr) = tracking {
+            let tr_color = if is_selected {
+                p.accent_on_fill.gamma_multiply(0.85)
+            } else {
+                p.text3
+            };
+            let tr_font = FontId::proportional(11.0);
+            let tr_w = ui
+                .painter()
+                .layout_no_wrap(tr.to_string(), tr_font.clone(), tr_color)
+                .size()
+                .x;
+            end_x -= tr_w + 6.0;
+            ui.painter().text(
+                Pos2::new(end_x, row_rect.center().y),
+                Align2::LEFT_CENTER,
+                tr,
+                tr_font,
+                tr_color,
+            );
+        }
+
+        if behind > 0 {
+            let badge_text = format!("↙{behind}");
+            let badge_color = if is_selected {
+                p.accent_on_fill
+            } else {
+                p.orange
+            };
+            let badge_font = FontId::proportional(11.0);
+            let badge_w = ui
+                .painter()
+                .layout_no_wrap(badge_text.clone(), badge_font.clone(), badge_color)
+                .size()
+                .x;
+            end_x -= badge_w + 5.0;
+            ui.painter().text(
+                Pos2::new(end_x, row_rect.center().y),
+                Align2::LEFT_CENTER,
+                badge_text,
+                badge_font,
+                badge_color,
+            );
+        }
+
+        if ahead > 0 {
+            let badge_text = format!("↗{ahead}");
+            let badge_color = if is_selected {
+                p.accent_on_fill
+            } else {
+                p.green
+            };
+            let badge_font = FontId::proportional(11.0);
+            let badge_w = ui
+                .painter()
+                .layout_no_wrap(badge_text.clone(), badge_font.clone(), badge_color)
+                .size()
+                .x;
+            end_x -= badge_w + 5.0;
+            ui.painter().text(
+                Pos2::new(end_x, row_rect.center().y),
+                Align2::LEFT_CENTER,
+                badge_text,
+                badge_font,
+                badge_color,
+            );
+        }
+
+        text_clipped(
+            ui.painter(),
+            Rect::from_min_max(
+                Pos2::new(name_x, row_rect.top()),
+                Pos2::new(end_x.max(name_x + 10.0), row_rect.bottom()),
+            ),
+            display_label,
+            FontId::proportional(12.5),
+            if is_selected {
+                p.accent_on_fill
+            } else if is_remote {
+                p.text2
+            } else {
+                p.text
+            },
+            Align2::LEFT_CENTER,
+        );
+
+        if star_resp.clicked() {
+            state.toggle_fav = Some(fav_key);
+        } else if resp.clicked() && submenu_matches {
+            state.next_selected = Some(row_key.clone());
+            state.clear_submenu = true;
+        } else if resp.clicked() || resp.secondary_clicked() {
+            state.next_selected = Some(row_key.clone());
+            state.next_submenu = Some(BranchSubmenuState {
+                branch_name: full_name.to_string(),
+                target,
+                is_current,
+                tracking: tracking.map(str::to_string),
+                source_section: sec_key,
+                anchor: row_screen,
+                selected_row: 0,
+            });
+        }
+
+        state.nav_entries.push(BranchNavEntry::Ref {
+            key: row_key,
+            name: full_name.to_string(),
+            target,
+            is_current,
+            tracking: tracking.map(str::to_string),
+            source_section: sec_key,
+            anchor: row_screen,
+        });
+    }
+
+    fn draw_scroll_dir(
+        ui: &mut Ui,
+        state: &mut BranchScrollState<'_>,
+        sec_key: &'static str,
+        label: &str,
+        path: &str,
+        depth: usize,
+    ) {
+        let p = state.theme.palette;
+        let dir_key = ref_dir_key(path);
+        let row_key = format!("dir:{sec_key}:{path}");
+        let expanded = state.expanded_dirs.contains(&dir_key);
+        let (row_rect, resp) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
+        let is_selected = state.active_selected == Some(row_key.as_str());
+        if is_selected {
+            ui.painter()
+                .rect_filled(row_rect, egui::CornerRadius::same(4), p.jb_accent);
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(row_rect, egui::CornerRadius::same(4), p.hover);
+        }
+        let indent = depth as f32 * 14.0;
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(row_rect.left() + 8.0 + indent, row_rect.center().y),
+                Vec2::splat(10.0),
+            ),
+            if expanded {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            if is_selected { p.accent_on_fill } else { p.text3 },
+        );
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(row_rect.left() + 21.0 + indent, row_rect.center().y),
+                Vec2::splat(12.5),
+            ),
+            Icon::Folder,
+            if is_selected { p.accent_on_fill } else { p.text3 },
+        );
+        text_clipped(
+            ui.painter(),
+            Rect::from_min_max(
+                Pos2::new(row_rect.left() + 32.0 + indent, row_rect.top()),
+                Pos2::new(row_rect.right() - 8.0, row_rect.bottom()),
+            ),
+            label,
+            FontId::proportional(12.5),
+            if is_selected { p.accent_on_fill } else { p.text2 },
+            Align2::LEFT_CENTER,
+        );
+        if resp.clicked() {
+            state.next_selected = Some(row_key.clone());
+            state.toggle_dir = Some(dir_key.clone());
+        }
+        state.nav_entries.push(BranchNavEntry::Dir {
+            key: row_key,
+            dir_key,
+            expanded,
+        });
+    }
+
+    let mut scroll_state = BranchScrollState {
+        theme,
+        has_filter,
+        favorites: &favorites_for_root,
+        expanded_dirs: &expanded_dirs,
+        collapsed_sections: &rt.branch_sections_collapsed,
+        active_sub: rt.branch_submenu.as_ref(),
+        active_selected: rt.branch_menu_selected.as_deref(),
+        next_submenu: None,
+        clear_submenu: false,
+        next_selected: None,
+        toggle_section: None,
+        toggle_fav: None,
+        toggle_dir: None,
+        clicked_top_action: None,
+        nav_entries: Vec::new(),
+    };
 
     crate::app_ui::region(ui, scroll_rect, "branch-menu-sections", |ui| {
         egui::ScrollArea::vertical()
             .id_salt("branch-menu-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let mut draw_section =
-                    |title: &str, branches: &[lazecode_git::BranchInfo], sec_key: &'static str| {
-                        if branches.is_empty() {
-                            return;
-                        }
-                        let is_collapsed =
-                            !has_filter && rt.branch_sections_collapsed.contains(sec_key);
-                        let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 20.0),
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if !filtered_actions.is_empty() {
+                    for act in &filtered_actions {
+                        let nav_key = format!("act:{}", act.id);
+                        let (row, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 24.0),
                             Sense::click(),
                         );
-                        if hdr_resp.hovered() {
-                            ui.painter().rect_filled(
-                                hdr_rect,
-                                egui::CornerRadius::same(3),
-                                p.hover,
-                            );
+                        let is_sel = scroll_state.active_selected == Some(nav_key.as_str());
+                        if is_sel {
+                            ui.painter()
+                                .rect_filled(row, egui::CornerRadius::same(4), p.jb_accent);
+                        } else if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(row, egui::CornerRadius::same(4), p.hover);
                         }
                         paint_icon(
                             ui.painter(),
                             Rect::from_center_size(
-                                Pos2::new(hdr_rect.left() + 6.0, hdr_rect.center().y),
-                                Vec2::splat(9.0),
+                                Pos2::new(row.left() + 12.0, row.center().y),
+                                Vec2::splat(12.5),
                             ),
-                            if is_collapsed {
-                                Icon::ChevronRight
+                            act.icon,
+                            if is_sel {
+                                p.accent_on_fill
+                            } else if act.icon_accent {
+                                p.accent
                             } else {
-                                Icon::ChevronDown
+                                p.text2
                             },
-                            p.text3,
                         );
                         ui.painter().text(
-                            Pos2::new(hdr_rect.left() + 16.0, hdr_rect.center().y),
+                            Pos2::new(row.left() + 26.0, row.center().y),
                             Align2::LEFT_CENTER,
-                            title,
-                            FontId::proportional(11.0),
-                            p.text3,
+                            crate::tr!(model, act.label, act.label_zh),
+                            FontId::proportional(12.5),
+                            if is_sel { p.accent_on_fill } else { p.text },
                         );
-                        if hdr_resp.clicked() {
-                            if rt.branch_sections_collapsed.contains(sec_key) {
-                                rt.branch_sections_collapsed.remove(sec_key);
-                            } else {
-                                rt.branch_sections_collapsed.insert(sec_key.to_string());
-                            }
-                        }
-
-                        if is_collapsed {
-                            ui.add_space(2.0);
-                            return;
-                        }
-
-                        for b in branches {
-                            let (row_rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 26.0),
-                                Sense::click(),
-                            );
-                            let is_current = b.name == current_branch;
-                            let row_screen = Rect::from_min_size(row_rect.min, row_rect.size());
-                            let active_submenu = rt
-                                .branch_submenu
-                                .as_ref()
-                                .map(|s| s.anchor == row_screen)
-                                .unwrap_or(false);
-
-                            if is_current {
-                                ui.painter().rect_filled(
-                                    row_rect,
-                                    egui::CornerRadius::same(4),
-                                    p.accent,
-                                );
-                            } else if resp.hovered() || active_submenu {
-                                ui.painter().rect_filled(
-                                    row_rect,
-                                    egui::CornerRadius::same(4),
-                                    p.hover,
-                                );
-                            }
-
-                            if is_current {
-                                paint_icon(
-                                    ui.painter(),
-                                    Rect::from_center_size(
-                                        Pos2::new(row_rect.left() + 10.0, row_rect.center().y),
-                                        Vec2::splat(12.0),
-                                    ),
-                                    Icon::Tag,
-                                    p.accent_on_fill,
-                                );
-                            } else {
-                                paint_icon(
-                                    ui.painter(),
-                                    Rect::from_center_size(
-                                        Pos2::new(row_rect.left() + 10.0, row_rect.center().y),
-                                        Vec2::splat(12.0),
-                                    ),
-                                    Icon::Branch,
-                                    if b.remote { p.text3 } else { p.text2 },
-                                );
-                            }
-
-                            let name_x = row_rect.left() + 22.0;
-                            let mut end_x = row_rect.right() - 18.0;
-
-                            paint_icon(
-                                ui.painter(),
-                                Rect::from_center_size(
-                                    Pos2::new(row_rect.right() - 8.0, row_rect.center().y),
-                                    Vec2::splat(10.0),
-                                ),
-                                Icon::ChevronRight,
-                                if is_current {
+                        let shortcut = action_shortcut_label(model, act);
+                        if !shortcut.is_empty() {
+                            ui.painter().text(
+                                Pos2::new(row.right() - 8.0, row.center().y),
+                                Align2::RIGHT_CENTER,
+                                shortcut,
+                                FontId::proportional(11.0),
+                                if is_sel {
                                     p.accent_on_fill.gamma_multiply(0.85)
                                 } else {
                                     p.text3
                                 },
                             );
-
-                            if let Some(ref tr) = b.tracking {
-                                let tr_color = if is_current {
-                                    p.accent_on_fill.gamma_multiply(0.82)
-                                } else {
-                                    p.text3
-                                };
-                                let tr_font = FontId::proportional(11.0);
-                                let tr_w = ui
-                                    .painter()
-                                    .layout_no_wrap(tr.clone(), tr_font.clone(), tr_color)
-                                    .size()
-                                    .x;
-                                end_x -= tr_w + 6.0;
-                                ui.painter().text(
-                                    Pos2::new(end_x, row_rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    tr,
-                                    tr_font,
-                                    tr_color,
-                                );
-                            }
-
-                            if b.ahead > 0 {
-                                let badge_text = format!("↗{}", b.ahead);
-                                let badge_color = if is_current {
-                                    p.accent_on_fill
-                                } else {
-                                    p.green
-                                };
-                                let badge_font = FontId::proportional(11.0);
-                                let badge_w = ui
-                                    .painter()
-                                    .layout_no_wrap(
-                                        badge_text.clone(),
-                                        badge_font.clone(),
-                                        badge_color,
-                                    )
-                                    .size()
-                                    .x;
-                                end_x -= badge_w + 6.0;
-                                ui.painter().text(
-                                    Pos2::new(end_x, row_rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    badge_text,
-                                    badge_font,
-                                    badge_color,
-                                );
-                            }
-
-                            text_clipped(
-                                ui.painter(),
-                                Rect::from_min_max(
-                                    Pos2::new(name_x, row_rect.top()),
-                                    Pos2::new(end_x.max(name_x + 10.0), row_rect.bottom()),
-                                ),
-                                &b.name,
-                                FontId::proportional(12.5),
-                                if is_current {
-                                    p.accent_on_fill
-                                } else if b.remote {
-                                    p.text2
-                                } else {
-                                    p.text
-                                },
-                                Align2::LEFT_CENTER,
-                            );
-
-                            let row_screen = Rect::from_min_size(row_rect.min, row_rect.size());
-                            if resp.clicked() {
-                                let _ = sec_key;
-                                hovered_branch_row = Some((b.clone(), row_screen));
-                            }
                         }
-                        ui.add_space(4.0);
-                    };
-
-                if !has_filter && !recent_branches.is_empty() {
-                    draw_section(
-                        crate::tr!(model, "Recent", "最近"),
-                        &recent_branches,
-                        "recent",
+                        if resp.clicked() {
+                            scroll_state.clicked_top_action = Some(act.id);
+                        }
+                        scroll_state.nav_entries.push(BranchNavEntry::Action(act.id));
+                    }
+                    ui.add_space(4.0);
+                    let (sep_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 4.0),
+                        Sense::hover(),
+                    );
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(sep_rect.left(), sep_rect.center().y),
+                            Pos2::new(sep_rect.right(), sep_rect.center().y),
+                        ],
+                        Stroke::new(1.0, p.border_soft),
                     );
                 }
 
-                draw_section(crate::tr!(model, "Local", "本地"), &local_branches, "local");
-
-                draw_section(
-                    crate::tr!(model, "Remote", "远程"),
-                    &remote_branches,
-                    "remote",
-                );
-
-                if !filtered_tags.is_empty() {
-                    let is_collapsed = !has_filter && rt.branch_sections_collapsed.contains("tags");
-                    let (hdr_rect, hdr_resp) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::click());
-                    if hdr_resp.hovered() {
-                        ui.painter()
-                            .rect_filled(hdr_rect, egui::CornerRadius::same(3), p.hover);
-                    }
-                    paint_icon(
-                        ui.painter(),
-                        Rect::from_center_size(
-                            Pos2::new(hdr_rect.left() + 6.0, hdr_rect.center().y),
-                            Vec2::splat(9.0),
-                        ),
-                        if is_collapsed {
-                            Icon::ChevronRight
+                if !has_filter
+                    && !recent_branches.is_empty()
+                    && !draw_scroll_header(
+                        ui,
+                        &mut scroll_state,
+                        crate::tr!(model, "Recent", "最近"),
+                        "recent",
+                    )
+                {
+                    for b in &recent_branches {
+                        let is_curr = !b.remote && b.name == current_branch;
+                        let target = if b.remote {
+                            BranchSubmenuTarget::RemoteBranch
                         } else {
-                            Icon::ChevronDown
-                        },
-                        p.text3,
-                    );
-                    ui.painter().text(
-                        Pos2::new(hdr_rect.left() + 16.0, hdr_rect.center().y),
-                        Align2::LEFT_CENTER,
+                            BranchSubmenuTarget::LocalBranch
+                        };
+                        draw_scroll_ref_row(
+                            ui,
+                            &mut scroll_state,
+                            "recent",
+                            format!("branch:recent:{}", b.name),
+                            &b.name,
+                            &b.name,
+                            b.name.clone(),
+                            0,
+                            target,
+                            is_curr,
+                            b.tracking.as_deref(),
+                            b.ahead,
+                            b.behind,
+                        );
+                    }
+                    ui.add_space(4.0);
+                }
+
+                if local_row_count > 0
+                    && !draw_scroll_header(
+                        ui,
+                        &mut scroll_state,
+                        crate::tr!(model, "Local", "本地"),
+                        "local",
+                    )
+                {
+                    if has_filter {
+                        for b in &local_branches {
+                            let is_curr = !b.remote && b.name == current_branch;
+                            draw_scroll_ref_row(
+                                ui,
+                                &mut scroll_state,
+                                "local",
+                                format!("branch:local:{}", b.name),
+                                &b.name,
+                                &b.name,
+                                b.name.clone(),
+                                0,
+                                BranchSubmenuTarget::LocalBranch,
+                                is_curr,
+                                b.tracking.as_deref(),
+                                b.ahead,
+                                b.behind,
+                            );
+                        }
+                    } else {
+                        for row_ref in &local_flat {
+                            if row_ref.dir {
+                                draw_scroll_dir(
+                                    ui,
+                                    &mut scroll_state,
+                                    "local",
+                                    &row_ref.label,
+                                    &row_ref.path,
+                                    row_ref.depth,
+                                );
+                            } else if let Some(b) = row_ref.branch.as_ref() {
+                                let is_curr = !b.remote && b.name == current_branch;
+                                draw_scroll_ref_row(
+                                    ui,
+                                    &mut scroll_state,
+                                    "local",
+                                    format!("branch:local:{}", b.name),
+                                    &row_ref.label,
+                                    &b.name,
+                                    b.name.clone(),
+                                    row_ref.depth,
+                                    BranchSubmenuTarget::LocalBranch,
+                                    is_curr,
+                                    b.tracking.as_deref(),
+                                    b.ahead,
+                                    b.behind,
+                                );
+                            }
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+
+                if remote_row_count > 0
+                    && !draw_scroll_header(
+                        ui,
+                        &mut scroll_state,
+                        crate::tr!(model, "Remote", "远程"),
+                        "remote",
+                    )
+                {
+                    if has_filter {
+                        for b in &remote_branches {
+                            draw_scroll_ref_row(
+                                ui,
+                                &mut scroll_state,
+                                "remote",
+                                format!("branch:remote:{}", b.name),
+                                &b.name,
+                                &b.name,
+                                b.name.clone(),
+                                0,
+                                BranchSubmenuTarget::RemoteBranch,
+                                false,
+                                b.tracking.as_deref(),
+                                b.ahead,
+                                b.behind,
+                            );
+                        }
+                    } else {
+                        for row_ref in &remote_flat {
+                            if row_ref.dir {
+                                draw_scroll_dir(
+                                    ui,
+                                    &mut scroll_state,
+                                    "remote",
+                                    &row_ref.label,
+                                    &row_ref.path,
+                                    row_ref.depth,
+                                );
+                            } else if let Some(b) = row_ref.branch.as_ref() {
+                                draw_scroll_ref_row(
+                                    ui,
+                                    &mut scroll_state,
+                                    "remote",
+                                    format!("branch:remote:{}", b.name),
+                                    &row_ref.label,
+                                    &b.name,
+                                    b.name.clone(),
+                                    row_ref.depth,
+                                    BranchSubmenuTarget::RemoteBranch,
+                                    false,
+                                    b.tracking.as_deref(),
+                                    b.ahead,
+                                    b.behind,
+                                );
+                            }
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+
+                if !filtered_tags.is_empty()
+                    && !draw_scroll_header(
+                        ui,
+                        &mut scroll_state,
                         crate::tr!(model, "Tags", "标签"),
-                        FontId::proportional(11.0),
-                        p.text3,
-                    );
-                    if hdr_resp.clicked() {
-                        if rt.branch_sections_collapsed.contains("tags") {
-                            rt.branch_sections_collapsed.remove("tags");
-                        } else {
-                            rt.branch_sections_collapsed.insert("tags".to_string());
-                        }
-                    }
-
-                    if !is_collapsed {
-                        for tag in &filtered_tags {
-                            let (row_rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 26.0),
-                                Sense::click(),
-                            );
-                            if resp.hovered() {
-                                ui.painter().rect_filled(
-                                    row_rect,
-                                    egui::CornerRadius::same(3),
-                                    p.hover,
-                                );
-                            }
-
-                            paint_icon(
-                                ui.painter(),
-                                Rect::from_center_size(
-                                    Pos2::new(row_rect.left() + 10.0, row_rect.center().y),
-                                    Vec2::splat(12.0),
-                                ),
-                                Icon::Tag,
-                                p.amber,
-                            );
-
-                            text_clipped(
-                                ui.painter(),
-                                Rect::from_min_max(
-                                    Pos2::new(row_rect.left() + 22.0, row_rect.top()),
-                                    Pos2::new(row_rect.right() - 26.0, row_rect.bottom()),
-                                ),
-                                tag,
-                                FontId::proportional(12.5),
-                                p.text,
-                                Align2::LEFT_CENTER,
-                            );
-
-                            let trash_rect = Rect::from_center_size(
-                                Pos2::new(row_rect.right() - 10.0, row_rect.center().y),
-                                Vec2::splat(16.0),
-                            );
-                            let trash_resp = ui.interact(
-                                trash_rect,
-                                ui.scope_id().with(("del-tag", tag)),
-                                Sense::click(),
-                            );
-                            let trash_color = if trash_resp.hovered() {
-                                ui.painter().rect_filled(
-                                    trash_rect,
-                                    egui::CornerRadius::same(3),
-                                    p.hover,
-                                );
-                                p.rose
-                            } else {
-                                p.text3
-                            };
-                            paint_icon(
-                                ui.painter(),
-                                trash_rect.shrink(3.0),
-                                Icon::Trash,
-                                trash_color,
-                            );
-                            if trash_resp.clicked() {
-                                delete_tag = Some(tag.clone());
-                            } else if resp.secondary_clicked() {
-                                rt.open_menu(
-                                    MenuKind::TagContext { project: index },
-                                    row_rect,
-                                    Some(tag.clone()),
-                                );
-                                close = true;
-                            } else if resp.clicked() {
-                                checkout_tag = Some(tag.clone());
-                            }
-                        }
+                        "tags",
+                    )
+                {
+                    for tag in &filtered_tags {
+                        draw_scroll_ref_row(
+                            ui,
+                            &mut scroll_state,
+                            "tags",
+                            format!("tag:{tag}"),
+                            tag,
+                            tag,
+                            tag_favorite_key(tag),
+                            0,
+                            BranchSubmenuTarget::Tag,
+                            false,
+                            None,
+                            0,
+                            0,
+                        );
                     }
                     ui.add_space(4.0);
                 }
             });
     });
 
-    if let Some((b, row_rect)) = hovered_branch_row {
-        rt.branch_submenu = Some(crate::runtime::BranchSubmenuState {
-            branch_name: b.name.clone(),
-            is_current: b.name == current_branch,
-            is_remote: b.remote,
-            anchor: row_rect,
-        });
+    let BranchScrollState {
+        next_submenu,
+        clear_submenu,
+        next_selected,
+        toggle_section,
+        toggle_fav,
+        toggle_dir,
+        clicked_top_action,
+        nav_entries,
+        ..
+    } = scroll_state;
+
+    if clear_submenu {
+        rt.branch_submenu = None;
+    }
+    if let Some(sel) = next_selected {
+        rt.branch_menu_selected = Some(sel);
+    }
+    if let Some(sec) = toggle_section {
+        if rt.branch_sections_collapsed.contains(sec) {
+            rt.branch_sections_collapsed.remove(sec);
+        } else {
+            rt.branch_sections_collapsed.insert(sec.to_string());
+        }
+    }
+    if let Some(fav_key) = toggle_fav {
+        model.toggle_favorite_branch(&favorite_root, &fav_key);
+        model.save_workspace();
+    }
+    if let Some(dir_key) = toggle_dir {
+        let expanded = &mut model.projects[index].ref_dirs_expanded;
+        if expanded.contains(&dir_key) {
+            expanded.remove(&dir_key);
+        } else {
+            expanded.insert(dir_key);
+        }
+        rt.branch_submenu = None;
+    }
+    if let Some(action_id) = clicked_top_action {
+        execute_top_action(model, rt, action_id, &current_branch, &default_remote);
+        close = true;
+    }
+    if let Some(sub) = next_submenu {
+        rt.branch_submenu = Some(sub);
     }
 
-    if let Some(tag) = delete_tag {
-        model.queue(Command::DeleteTag(tag));
-        close = true;
-    }
-    if let Some(tag) = checkout_tag {
-        model.queue(Command::CheckoutRevision(tag));
-        close = true;
+    // Keyboard navigation across popup rows and open cascade submenu.
+    let mut esc_consumed_for_sub = false;
+    let key_up = ui.input(|i| i.key_pressed(Key::ArrowUp));
+    let key_down = ui.input(|i| i.key_pressed(Key::ArrowDown));
+    let key_right = ui.input(|i| i.key_pressed(Key::ArrowRight));
+    let key_left = ui.input(|i| i.key_pressed(Key::ArrowLeft));
+    let key_enter = ui.input(|i| i.key_pressed(Key::Enter));
+    let key_esc = ui.input(|i| i.key_pressed(Key::Escape));
+    let key_f2 = ui.input(|i| i.key_pressed(Key::F2));
+
+    if let Some(mut sub) = rt.branch_submenu.take() {
+        let items = build_submenu_items(&sub, &default_remote, has_remotes);
+        let actionable_codes: Vec<u8> = items
+            .iter()
+            .filter_map(|it| match it {
+                SubItem::Row(_, _, code, _, _, enabled) if *enabled => Some(*code),
+                _ => None,
+            })
+            .collect();
+        if !actionable_codes.is_empty() && sub.selected_row >= actionable_codes.len() {
+            sub.selected_row = 0;
+        }
+        if key_esc {
+            esc_consumed_for_sub = true;
+            rt.escape_handled_frame = rt.frame_count;
+        } else if key_left && !query_resp.has_focus() {
+            // Left arrow closes submenu when query caret isn't consuming it.
+        } else if key_left && query.is_empty() {
+            // Also close submenu on Left arrow if filter box is empty.
+        } else {
+            if key_down && !actionable_codes.is_empty() {
+                sub.selected_row = (sub.selected_row + 1) % actionable_codes.len();
+            } else if key_up && !actionable_codes.is_empty() {
+                sub.selected_row = if sub.selected_row == 0 {
+                    actionable_codes.len() - 1
+                } else {
+                    sub.selected_row - 1
+                };
+            }
+            if key_enter {
+                if let Some(&code) = actionable_codes.get(sub.selected_row) {
+                    execute_submenu_action(model, rt, &sub, code, &current_branch, &default_remote);
+                    close = true;
+                }
+            } else if key_f2 && sub.target == BranchSubmenuTarget::LocalBranch {
+                execute_submenu_action(model, rt, &sub, 5, &current_branch, &default_remote);
+                close = true;
+            } else {
+                rt.branch_submenu = Some(sub);
+            }
+        }
+    } else if !nav_entries.is_empty() {
+        let cur_idx = rt
+            .branch_menu_selected
+            .as_deref()
+            .and_then(|sel| nav_entries.iter().position(|e| e.key() == sel));
+        if key_down {
+            let next = cur_idx.map(|i| (i + 1) % nav_entries.len()).unwrap_or(0);
+            rt.branch_menu_selected = Some(nav_entries[next].key());
+        } else if key_up {
+            let next = cur_idx
+                .map(|i| if i == 0 { nav_entries.len() - 1 } else { i - 1 })
+                .unwrap_or(nav_entries.len() - 1);
+            rt.branch_menu_selected = Some(nav_entries[next].key());
+        } else if let Some(idx) = cur_idx {
+            match &nav_entries[idx] {
+                BranchNavEntry::Action(id) if key_enter => {
+                    execute_top_action(model, rt, *id, &current_branch, &default_remote);
+                    close = true;
+                }
+                BranchNavEntry::Dir {
+                    dir_key, expanded, ..
+                } if key_enter || (key_right && !expanded) || (key_left && *expanded) => {
+                    let dirs = &mut model.projects[index].ref_dirs_expanded;
+                    if dirs.contains(dir_key) {
+                        dirs.remove(dir_key);
+                    } else {
+                        dirs.insert(dir_key.clone());
+                    }
+                }
+                BranchNavEntry::Ref {
+                    name,
+                    target,
+                    is_current,
+                    tracking,
+                    source_section,
+                    anchor,
+                    ..
+                } => {
+                    if key_right || key_enter {
+                        rt.branch_submenu = Some(BranchSubmenuState {
+                            branch_name: name.clone(),
+                            target: *target,
+                            is_current: *is_current,
+                            tracking: tracking.clone(),
+                            source_section,
+                            anchor: *anchor,
+                            selected_row: 0,
+                        });
+                    } else if key_f2 && *target == BranchSubmenuTarget::LocalBranch {
+                        rt.dialog = DialogState::RenameBranch {
+                            from: name.clone(),
+                            value: name.clone(),
+                            error: None,
+                        };
+                        close = true;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     // 4. Cascade Submenu Rendering
     let mut sub_rect_opt: Option<Rect> = None;
-    if let Some(ref sub) = rt.branch_submenu.clone() {
-        let bname = sub.branch_name.clone();
-        let is_curr = sub.is_current;
-        let is_rem = sub.is_remote;
+    if !close {
+        if let Some(mut sub) = rt.branch_submenu.take() {
+            let bname = sub.branch_name.clone();
+            let items = build_submenu_items(&sub, &default_remote, has_remotes);
+            let sub_rect = submenu_rect_for(&sub, rect, screen, &items);
+            sub_rect_opt = Some(sub_rect);
+            rt.menu_hit_rects.push(sub_rect);
 
-        enum SubItem {
-            Row(&'static str, &'static str, u8, bool, &'static str),
-            Sep,
-        }
+            menu_frame(ui, sub_rect, theme);
 
-        let items: Vec<SubItem> = if is_curr {
-            vec![
-                SubItem::Row("New Branch from", "基于此新建分支", 1, false, ""),
-                SubItem::Row(
-                    "Show Diff with Working Tree",
-                    "与工作区比较差异",
-                    2,
-                    false,
-                    "",
-                ),
-                SubItem::Sep,
-                SubItem::Row("Update", "更新", 3, false, ""),
-                SubItem::Row("Push...", "推送...", 4, false, ""),
-                SubItem::Sep,
-                SubItem::Row("Rename...", "重命名...", 5, false, "F2"),
-            ]
-        } else if is_rem {
-            vec![
-                SubItem::Row("Checkout", "检出", 10, false, ""),
-                SubItem::Row("New Branch from", "基于此新建分支", 1, false, ""),
-                SubItem::Row("Checkout and Rebase onto", "检出并变基到", 11, false, ""),
-                SubItem::Sep,
-                SubItem::Row("Compare with Current", "与当前分支比较", 12, false, ""),
-                SubItem::Row(
-                    "Show Diff with Working Tree",
-                    "与工作区比较差异",
-                    2,
-                    false,
-                    "",
-                ),
-                SubItem::Sep,
-                SubItem::Row("Rebase onto", "变基到当前分支", 13, false, ""),
-                SubItem::Row("Merge into current", "合并到当前分支", 14, false, ""),
-                SubItem::Sep,
-                SubItem::Row(
-                    "Pull into current Using Rebase",
-                    "使用变基拉取到当前分支",
-                    15,
-                    false,
-                    "",
-                ),
-                SubItem::Row(
-                    "Pull into current Using Merge",
-                    "使用合并拉取到当前分支",
-                    16,
-                    false,
-                    "",
-                ),
-                SubItem::Sep,
-                SubItem::Row("Delete", "删除", 20, true, ""),
-            ]
-        } else {
-            vec![
-                SubItem::Row("Checkout", "检出", 10, false, ""),
-                SubItem::Row("New Branch from", "基于此新建分支", 1, false, ""),
-                SubItem::Row("Checkout and Rebase onto", "检出并变基到", 11, false, ""),
-                SubItem::Sep,
-                SubItem::Row("Compare with Current", "与当前分支比较", 12, false, ""),
-                SubItem::Row(
-                    "Show Diff with Working Tree",
-                    "与工作区比较差异",
-                    2,
-                    false,
-                    "",
-                ),
-                SubItem::Sep,
-                SubItem::Row("Rebase onto", "变基到当前分支", 13, false, ""),
-                SubItem::Row("Merge into current", "合并到当前分支", 14, false, ""),
-                SubItem::Sep,
-                SubItem::Row("Update", "更新", 3, false, ""),
-                SubItem::Row("Push...", "推送...", 4, false, ""),
-                SubItem::Sep,
-                SubItem::Row("Rename...", "重命名...", 5, false, "F2"),
-                SubItem::Row("Delete", "删除", 20, true, ""),
-            ]
-        };
+            let mut action: Option<u8> = None;
+            let mut sy = sub_rect.top() + 6.0;
+            let mut action_idx = 0usize;
 
-        let sub_w = 340.0f32.min((screen.width() - 16.0).max(220.0));
-        let sub_h = items
-            .iter()
-            .map(|it| match it {
-                SubItem::Row(..) => 24.0,
-                SubItem::Sep => 9.0,
-            })
-            .sum::<f32>()
-            + 12.0;
-
-        let sub_x = if rect.right() + 4.0 + sub_w <= screen.right() - 4.0 {
-            rect.right() + 4.0
-        } else {
-            (rect.left() - sub_w - 4.0).max(screen.left() + 4.0)
-        };
-        let sub_y = sub.anchor.top().clamp(
-            screen.top() + 8.0,
-            (screen.bottom() - sub_h - 8.0).max(screen.top() + 8.0),
-        );
-        let sub_rect = Rect::from_min_size(Pos2::new(sub_x, sub_y), Vec2::new(sub_w, sub_h));
-        sub_rect_opt = Some(sub_rect);
-        // Register for the shell's wheel interception (next frame), matching
-        // the tree context submenu.
-        rt.menu_hit_rects.push(sub_rect);
-
-        menu_frame(ui, sub_rect, theme);
-
-        let mut action: Option<u8> = None;
-        let mut sy = sub_rect.top() + 6.0;
-
-        for (i, item) in items.iter().enumerate() {
-            match item {
-                SubItem::Sep => {
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(sub_rect.left() + 6.0, sy + 4.0),
-                            Pos2::new(sub_rect.right() - 6.0, sy + 4.0),
-                        ],
-                        Stroke::new(1.0, p.border_soft),
-                    );
-                    sy += 9.0;
-                }
-                SubItem::Row(label, label_zh, code, is_danger, shortcut) => {
-                    let row = Rect::from_min_size(
-                        Pos2::new(sub_rect.left() + 6.0, sy),
-                        Vec2::new(sub_rect.width() - 12.0, 24.0),
-                    );
-                    let resp =
-                        ui.interact(row, ui.scope_id().with(("bsub", i, *code)), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(
+            for (i, item) in items.iter().enumerate() {
+                match item {
+                    SubItem::Sep => {
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(sub_rect.left() + 6.0, sy + 4.0),
+                                Pos2::new(sub_rect.right() - 6.0, sy + 4.0),
+                            ],
+                            Stroke::new(1.0, p.border_soft),
+                        );
+                        sy += 9.0;
+                    }
+                    SubItem::Row(label, label_zh, code, is_danger, shortcut, enabled) => {
+                        let row = Rect::from_min_size(
+                            Pos2::new(sub_rect.left() + 6.0, sy),
+                            Vec2::new(sub_rect.width() - 12.0, 24.0),
+                        );
+                        let resp = ui.interact(
                             row,
-                            egui::CornerRadius::same(theme.style.control_radius.min(6)),
-                            p.hover,
+                            ui.scope_id().with(("bsub", i, *code)),
+                            if *enabled {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
                         );
-                    }
-
-                    let display_text = match *code {
-                        1 => format!(
-                            "{} '{bname}'...",
-                            crate::tr!(model, "New Branch from", "基于此新建分支")
-                        ),
-                        10 => format!("{} '{bname}'", crate::tr!(model, "Checkout", "检出")),
-                        11 => format!(
-                            "{} '{current_branch}'...",
-                            crate::tr!(model, "Checkout and Rebase onto", "检出并变基到")
-                        ),
-                        13 => format!(
-                            "{} '{current_branch}' onto '{bname}'...",
-                            crate::tr!(model, "Rebase", "变基")
-                        ),
-                        14 => format!(
-                            "{} '{bname}' into '{current_branch}'",
-                            crate::tr!(model, "Merge", "合并")
-                        ),
-                        15 => format!(
-                            "{} '{}' {}",
-                            crate::tr!(model, "Pull into", "拉取到"),
-                            current_branch,
-                            crate::tr!(model, "Using Rebase", "使用变基")
-                        ),
-                        16 => format!(
-                            "{} '{}' {}",
-                            crate::tr!(model, "Pull into", "拉取到"),
-                            current_branch,
-                            crate::tr!(model, "Using Merge", "使用合并")
-                        ),
-                        _ => crate::tr!(model, *label, *label_zh).to_string(),
-                    };
-
-                    let text_color = if *is_danger { p.rose } else { p.text };
-                    text_clipped(
-                        ui.painter(),
-                        Rect::from_min_max(
-                            Pos2::new(row.left() + 10.0, row.top()),
-                            Pos2::new(row.right() - 8.0, row.bottom()),
-                        ),
-                        &display_text,
-                        FontId::proportional(12.0),
-                        text_color,
-                        Align2::LEFT_CENTER,
-                    );
-
-                    if !shortcut.is_empty() {
-                        ui.painter().text(
-                            Pos2::new(row.right() - 8.0, row.center().y),
-                            Align2::RIGHT_CENTER,
-                            *shortcut,
-                            FontId::proportional(11.0),
-                            p.text3,
-                        );
-                    }
-
-                    if resp.clicked() {
-                        action = Some(*code);
-                    }
-                    sy += 24.0;
-                }
-            }
-        }
-
-        if let Some(code) = action {
-            match code {
-                1 => {
-                    rt.dialog = DialogState::NewBranch {
-                        value: String::new(),
-                        start_point: Some(bname.clone()),
-                        checkout: true,
-                        error: None,
-                    };
-                    close = true;
-                }
-                2 => {
-                    model.queue(Command::OpenCompareWithLocal {
-                        commit: bname.clone(),
-                    });
-                    close = true;
-                }
-                3 => {
-                    if is_curr {
-                        rt.dialog = DialogState::Pull {
-                            mode: lazecode_git::PullMode::Merge,
-                            status: None,
+                        let cur_action_idx = if *enabled {
+                            let idx = action_idx;
+                            action_idx += 1;
+                            Some(idx)
+                        } else {
+                            None
                         };
-                    } else {
-                        model.queue(Command::FetchAll);
+                        if resp.hovered() && *enabled {
+                            if let Some(idx) = cur_action_idx {
+                                sub.selected_row = idx;
+                            }
+                        }
+                        let is_highlighted =
+                            *enabled && cur_action_idx == Some(sub.selected_row);
+                        if is_highlighted {
+                            ui.painter().rect_filled(
+                                row,
+                                egui::CornerRadius::same(theme.style.control_radius.min(6)),
+                                p.jb_accent,
+                            );
+                        }
+
+                        let display_text = match *code {
+                            1 => format!(
+                                "{} '{bname}'...",
+                                crate::tr!(model, "New Branch from", "基于此新建分支")
+                            ),
+                            10 => format!("{} '{bname}'", crate::tr!(model, "Checkout", "检出")),
+                            11 => format!(
+                                "{} '{current_branch}'...",
+                                crate::tr!(
+                                    model,
+                                    "Checkout and Rebase onto",
+                                    "检出并变基到"
+                                )
+                            ),
+                            13 => format!(
+                                "{} '{current_branch}' onto '{bname}'...",
+                                crate::tr!(model, "Rebase", "变基")
+                            ),
+                            14 => format!(
+                                "{} '{bname}' into '{current_branch}'",
+                                crate::tr!(model, "Merge", "合并")
+                            ),
+                            15 => format!(
+                                "{} '{}' {}",
+                                crate::tr!(model, "Pull into", "拉取到"),
+                                current_branch,
+                                crate::tr!(model, "Using Rebase", "使用变基")
+                            ),
+                            16 => format!(
+                                "{} '{}' {}",
+                                crate::tr!(model, "Pull into", "拉取到"),
+                                current_branch,
+                                crate::tr!(model, "Using Merge", "使用合并")
+                            ),
+                            31 => format!(
+                                "{} {default_remote}",
+                                crate::tr!(model, "Push to", "推送到")
+                            ),
+                            _ => crate::tr!(model, *label, *label_zh).to_string(),
+                        };
+
+                        let text_color = if !*enabled {
+                            p.text3
+                        } else if is_highlighted {
+                            p.accent_on_fill
+                        } else if *is_danger {
+                            p.rose
+                        } else {
+                            p.text
+                        };
+                        text_clipped(
+                            ui.painter(),
+                            Rect::from_min_max(
+                                Pos2::new(row.left() + 10.0, row.top()),
+                                Pos2::new(row.right() - 8.0, row.bottom()),
+                            ),
+                            &display_text,
+                            FontId::proportional(12.0),
+                            text_color,
+                            Align2::LEFT_CENTER,
+                        );
+
+                        if !shortcut.is_empty() {
+                            ui.painter().text(
+                                Pos2::new(row.right() - 8.0, row.center().y),
+                                Align2::RIGHT_CENTER,
+                                *shortcut,
+                                FontId::proportional(11.0),
+                                if is_highlighted {
+                                    p.accent_on_fill.gamma_multiply(0.85)
+                                } else {
+                                    p.text3
+                                },
+                            );
+                        }
+
+                        if resp.clicked() && *enabled {
+                            action = Some(*code);
+                        }
+                        sy += 24.0;
                     }
-                    close = true;
                 }
-                4 => {
-                    if let Some(project) = model.active_project() {
-                        rt.dialog = push_dialog_state(project, "origin".into(), bname.clone());
-                    }
-                    close = true;
-                }
-                5 => {
-                    rt.dialog = DialogState::RenameBranch {
-                        from: bname.clone(),
-                        value: bname.clone(),
-                        error: None,
-                    };
-                    close = true;
-                }
-                10 => {
-                    model.queue(Command::CheckoutBranch(bname.clone()));
-                    close = true;
-                }
-                11 => {
-                    model.queue(Command::CheckoutAndRebase {
-                        branch: bname.clone(),
-                        onto: current_branch.clone(),
-                    });
-                    close = true;
-                }
-                12 => {
-                    crate::editor::open_compare_page(model, current_branch.clone(), bname.clone());
-                    close = true;
-                }
-                13 => {
-                    model.queue(Command::Rebase {
-                        onto: bname.clone(),
-                    });
-                    close = true;
-                }
-                14 => {
-                    model.queue(Command::Merge {
-                        ref_name: bname.clone(),
-                    });
-                    close = true;
-                }
-                15 => {
-                    rt.dialog = DialogState::Pull {
-                        mode: lazecode_git::PullMode::Rebase,
-                        status: None,
-                    };
-                    close = true;
-                }
-                16 => {
-                    rt.dialog = DialogState::Pull {
-                        mode: lazecode_git::PullMode::Merge,
-                        status: None,
-                    };
-                    close = true;
-                }
-                20 => {
-                    rt.dialog = DialogState::DeleteBranch {
-                        name: bname.clone(),
-                        force: false,
-                        remote: is_rem,
-                        error: None,
-                    };
-                    close = true;
-                }
-                _ => {}
             }
-            rt.branch_submenu = None;
+
+            if let Some(code) = action {
+                execute_submenu_action(model, rt, &sub, code, &current_branch, &default_remote);
+                close = true;
+            } else {
+                rt.branch_submenu = Some(sub);
+            }
         }
     }
 
-    let dismiss_main = should_dismiss(ui, rect, menu.opened_frame, rt.frame_count);
+    let dismiss_main =
+        !esc_consumed_for_sub && should_dismiss(ui, rect, menu.opened_frame, rt.frame_count);
     let in_sub = sub_rect_opt.is_some_and(|sr| {
         ui.input(|i| i.pointer.hover_pos())
             .is_some_and(|p| sr.contains(p))
     });
     if dismiss_main && !in_sub {
         close = true;
-        rt.branch_submenu = None;
     }
-    if !close {
+    rt.branch_menu_last_pointer = current_pointer;
+    if close {
+        rt.branch_submenu = None;
+        rt.branch_menu_selected = None;
+        rt.branch_menu_last_pointer = None;
+        rt.branch_menu_focus_input = false;
+    } else {
         rt.menu = Some(menu);
     }
 }

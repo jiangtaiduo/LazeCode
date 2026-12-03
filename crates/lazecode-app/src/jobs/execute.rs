@@ -849,7 +849,11 @@ impl JobQueue {
                     }
                 });
             }
-            Command::CreateTag { name, commit } => {
+            Command::CreateTag {
+                name,
+                commit,
+                message,
+            } => {
                 let Some(project) = model.active_project() else {
                     return;
                 };
@@ -858,7 +862,8 @@ impl JobQueue {
                 let key = format!("create-tag:{}:{name}:{commit}", root.display());
                 let job_root = root.clone();
                 self.spawn("create-tag", key, move || {
-                    let result = lazecode_git::create_tag(&job_root, &name, &commit, None);
+                    let result =
+                        lazecode_git::create_tag(&job_root, &name, &commit, message.as_deref());
                     match result {
                         Ok(()) => JobResult::OpDone {
                             root: job_root,

@@ -126,6 +126,14 @@ pub fn filter_commits(
                     return false;
                 }
             }
+            if view.selected_ref_filter.as_ref().is_some_and(|filter| {
+                !commit
+                    .refs
+                    .iter()
+                    .any(|reference| &reference.label == filter)
+            }) {
+                return false;
+            }
             match &matcher {
                 None => true,
                 Some(matcher) => commit_matches(commit, matcher),
@@ -513,8 +521,8 @@ pub fn draw_page(
             )
         });
         if cmd && cmd_a {
-            // 稳定版 ⌘A 只全选「焦点所在侧」；无焦点模型时与 ↑↓ 同规则：
-            // 有选中的一侧优先，否则左侧。
+            // 稳定版 ⌘A 只全选「焦点所在侧」（按当前可见筛选结果）；
+            // 无焦点模型时与 ↑↓ 同规则：有选中的一侧优先，否则左侧。
             let state = &mut model.ui.compare_branches;
             if let Some(sides) = &state.sides {
                 let use_right =
@@ -524,8 +532,12 @@ pub fn draw_page(
                 } else {
                     (&sides.left.commits, &mut state.left_view)
                 };
-                view.select_all = true;
-                view.selected = commits.iter().map(|c| c.id.clone()).collect();
+                let visible = filter_commits(commits, view, now);
+                view.select_all = visible.len() == commits.len();
+                view.selected = visible
+                    .into_iter()
+                    .map(|idx| commits[idx].id.clone())
+                    .collect();
                 view.detail = None;
                 view.selected_file = None;
             }
@@ -550,19 +562,20 @@ pub fn draw_page(
                 } else {
                     (&sides.left.commits, &mut state.left_view)
                 };
-                if !commits.is_empty() {
-                    let current = view
-                        .selected
-                        .first()
-                        .and_then(|id| commits.iter().position(|commit| &commit.id == id));
-                    let next = match current {
+                let visible = filter_commits(commits, view, now);
+                if !visible.is_empty() {
+                    let current = view.selected.first().and_then(|id| {
+                        visible.iter().position(|&idx| &commits[idx].id == id)
+                    });
+                    let next_pos = match current {
                         Some(index) => (index as i64 + if down { 1 } else { -1 })
-                            .clamp(0, commits.len() as i64 - 1)
+                            .clamp(0, visible.len() as i64 - 1)
                             as usize,
                         None => 0,
                     };
-                    view.selected = vec![commits[next].id.clone()];
-                    view.anchor = Some(commits[next].id.clone());
+                    let next_id = commits[visible[next_pos]].id.clone();
+                    view.selected = vec![next_id.clone()];
+                    view.anchor = Some(next_id);
                     view.select_all = false;
                     view.selected_file = None;
                     // 键盘移动同样要丢弃上一提交的详情，避免加载间隙显示旧文件。

@@ -3,7 +3,7 @@
 pub(super) use std::collections::{HashMap, HashSet};
 
 pub(super) use egui::{
-    Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 pub(super) use lazecode_core::{AppModel, Command, ProjectState, SidebarView, ToastKind};
 pub(super) use lazecode_fs::tree::{visible_rows, NodeKind, VisibleRow};

@@ -51,6 +51,7 @@ pub fn handle(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
     let mut open_commit = false;
     let mut search = false;
     let mut find = false;
+    let mut find_replace = false;
     let mut open_project = false;
     let mut close_tab = false;
     let mut close_overlay = false;
@@ -151,6 +152,14 @@ pub fn handle(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
         if !blocked && consumed(input, model, Action::Find) {
             find = true;
         }
+        if !blocked
+            && input.modifiers.command
+            && !input.modifiers.shift
+            && !input.modifiers.alt
+            && input.key_pressed(Key::R)
+        {
+            find_replace = true;
+        }
         if !blocked && consumed(input, model, Action::GotoLine) {
             goto_line = true;
         }
@@ -213,7 +222,13 @@ pub fn handle(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
                             name: tab.title(),
                         };
                     } else {
+                        let was_compare =
+                            matches!(tab.kind, lazecode_core::TabKind::Compare(_));
                         model.close_tab(index, id);
+                        if was_compare {
+                            model.ui.compare_branches =
+                                lazecode_core::CompareBranchesState::default();
+                        }
                         rt.editor_focus = None;
                         rt.last_revealed_tab = None;
                     }
@@ -272,8 +287,11 @@ pub fn handle(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
         rt.find.open = false;
         model.ui.command_palette_open = false;
     }
-    if find && rt.terminal_focus.is_none() && model.active_project().is_some() {
+    if (find || find_replace) && rt.terminal_focus.is_none() && model.active_project().is_some() {
         rt.find.open = true;
+        if find_replace {
+            rt.find.replace_expanded = true;
+        }
         rt.find.opened_frame = rt.frame_count;
         rt.find.focus_requested = true;
     }

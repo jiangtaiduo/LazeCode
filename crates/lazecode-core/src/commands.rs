@@ -55,6 +55,8 @@ pub enum Command {
         name: String,
         /// Commit to tag; empty means HEAD.
         commit: String,
+        /// Optional annotated tag message (`None` = lightweight tag).
+        message: Option<String>,
     },
     DeleteTag(String),
     CherryPick {

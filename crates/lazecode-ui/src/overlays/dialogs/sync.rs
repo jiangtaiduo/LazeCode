@@ -67,8 +67,19 @@ pub(super) fn draw_push(
                             if ui
                                 .selectable_label(remote == &candidate.name, &candidate.name)
                                 .clicked()
+                                && remote != &candidate.name
                             {
                                 *remote = candidate.name.clone();
+                                if let Some(project) = model.active_project() {
+                                    let tracking = format!("{}/{}", remote, branch.trim());
+                                    *pending = lazecode_git::pending_commits(
+                                        project.active_root(),
+                                        Some(&tracking),
+                                        branch.trim(),
+                                        200,
+                                    )
+                                    .unwrap_or_default();
+                                }
                             }
                         }
                     });
@@ -82,20 +93,35 @@ pub(super) fn draw_push(
         FontId::proportional(9.5),
         p.text3,
     );
-    ui.painter().text(
-        Pos2::new(rect.left() + 90.0, rect.top() + 124.0),
-        Align2::LEFT_CENTER,
-        branch,
-        FontId::monospace(11.0),
-        p.text,
+    let branch_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 90.0, rect.top() + 111.0),
+        Vec2::new(rect.width() - 112.0, 26.0),
+    );
+    crate::widgets::input_frame(ui.painter(), branch_rect, false, theme);
+    ui.put(
+        branch_rect.shrink2(Vec2::new(8.0, 3.0)),
+        TextEdit::singleline(branch)
+            .frame(egui::Frame::NONE)
+            .align(egui::Align2::LEFT_CENTER)
+            .font(FontId::monospace(11.0)),
     );
     let option_y = rect.top() + 158.0;
-    let mut option = |x: f32, value: &mut bool, label: &str| {
+    let mut option = |x: f32, w: f32, value: &mut bool, label: &str| {
         let check = Rect::from_center_size(
             Pos2::new(rect.left() + x + 8.0, option_y),
             Vec2::splat(16.0),
         );
-        if checkbox(ui, check, *value, theme).clicked() {
+        let cb_resp = checkbox(ui, check, *value, theme);
+        let lbl_rect = Rect::from_min_size(
+            Pos2::new(check.right() + 2.0, option_y - 11.0),
+            Vec2::new(w, 22.0),
+        );
+        let lbl_resp = ui.interact(
+            lbl_rect,
+            ui.scope_id().with(("push-opt", label)),
+            Sense::click(),
+        );
+        if cb_resp.clicked() || lbl_resp.clicked() {
             *value = !*value;
         }
         ui.painter().text(
@@ -108,15 +134,22 @@ pub(super) fn draw_push(
     };
     option(
         22.0,
+        140.0,
         set_upstream,
         crate::tr!(model, "Set upstream", "建立 upstream"),
     );
     option(
         190.0,
+        164.0,
         force,
         crate::tr!(model, "Force (with lease)", "强制（with lease）"),
     );
-    option(382.0, push_tags, crate::tr!(model, "Push tags", "推送标签"));
+    option(
+        382.0,
+        140.0,
+        push_tags,
+        crate::tr!(model, "Push tags", "推送标签"),
+    );
 
     ui.painter().text(
         Pos2::new(rect.left() + 22.0, rect.top() + 196.0),
@@ -210,7 +243,6 @@ pub(super) fn draw_pull(
     };
     let p = theme.palette;
     let close = false;
-    let confirm = false;
 
     let modes = [
         (
@@ -271,6 +303,7 @@ pub(super) fn draw_pull(
             p.rose,
         );
     }
+    let confirm = ui.input(|input| input.key_pressed(Key::Enter));
 
     (close, confirm)
 }
@@ -469,7 +502,6 @@ pub(super) fn draw_reset(
     };
     let p = theme.palette;
     let close = false;
-    let confirm = false;
 
     ui.painter().text(
         Pos2::new(rect.left() + 22.0, rect.top() + 92.0),
@@ -532,6 +564,7 @@ pub(super) fn draw_reset(
             p.text,
         );
     }
+    let confirm = ui.input(|input| input.key_pressed(Key::Enter));
 
     (close, confirm)
 }
@@ -539,6 +572,7 @@ pub(super) fn draw_reset(
 /// Draw the body of `DialogState::NewTag`. Returns `(close, confirm)`.
 pub(super) fn draw_new_tag(
     ui: &mut Ui,
+    model: &AppModel,
     theme: &Theme,
     rect: Rect,
     dialog: &mut DialogState,
@@ -546,6 +580,7 @@ pub(super) fn draw_new_tag(
     let DialogState::NewTag {
         commit: commit_hint,
         value,
+        message,
         error,
     } = dialog
     else {
@@ -563,7 +598,7 @@ pub(super) fn draw_new_tag(
         p.accent,
     );
     let input = Rect::from_min_size(
-        Pos2::new(rect.left() + 22.0, rect.top() + 118.0),
+        Pos2::new(rect.left() + 22.0, rect.top() + 114.0),
         Vec2::new(rect.width() - 44.0, 30.0),
     );
     crate::widgets::input_frame(ui.painter(), input, false, theme);
@@ -575,10 +610,36 @@ pub(super) fn draw_new_tag(
             .hint_text("v0.1.0")
             .font(FontId::monospace(11.0)),
     );
-    response.request_focus();
+    if ui.memory(|m| m.focused().is_none()) {
+        response.request_focus();
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 22.0, rect.top() + 160.0),
+        Align2::LEFT_CENTER,
+        crate::tr!(
+            model,
+            "Message (optional, creates annotated tag)",
+            "说明（可选，留空创建轻量标签）"
+        ),
+        FontId::proportional(10.0),
+        p.text3,
+    );
+    let msg_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 22.0, rect.top() + 174.0),
+        Vec2::new(rect.width() - 44.0, 30.0),
+    );
+    crate::widgets::input_frame(ui.painter(), msg_rect, false, theme);
+    ui.put(
+        msg_rect.shrink2(Vec2::new(8.0, 4.0)),
+        TextEdit::singleline(message)
+            .frame(egui::Frame::NONE)
+            .align(egui::Align2::LEFT_CENTER)
+            .hint_text(crate::tr!(model, "Tag annotation…", "标签注释…"))
+            .font(FontId::proportional(11.0)),
+    );
     if let Some(err) = error {
         ui.painter().text(
-            Pos2::new(input.left(), input.bottom() + 12.0),
+            Pos2::new(msg_rect.left(), msg_rect.bottom() + 12.0),
             Align2::LEFT_CENTER,
             err,
             FontId::proportional(9.5),

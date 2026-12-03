@@ -10,6 +10,7 @@ enum StatusAction {
     OpenChanges,
     OpenSymbols,
     GotoLine,
+    ToggleEol,
     OpenAppearance,
 }
 
@@ -398,8 +399,10 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         font: FontId::monospace(11.0),
         color: p.text3,
         icon: None,
-        action: None,
-        tooltip: None,
+        action: active_file_info.as_ref().map(|_| StatusAction::ToggleEol),
+        tooltip: active_file_info.as_ref().map(|_| {
+            crate::tr!(model, "Click to toggle LF / CRLF", "点击切换 LF / CRLF").to_string()
+        }),
     });
     items.push(StatusItem {
         label: language,
@@ -491,6 +494,36 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                     value: String::new(),
                     error: None,
                 };
+            }
+            StatusAction::ToggleEol => {
+                let zh = model.settings.language.is_zh();
+                let mut next_label = None;
+                if let Some(project) = model.active_project_mut() {
+                    if let Some(id) = project.active_tab {
+                        if let Some(tab) = project.tab_mut_by_id(id) {
+                            if let lazecode_core::TabKind::File(file) = &mut tab.kind {
+                                if !file.doc.read_only {
+                                    file.doc.eol = match file.doc.eol {
+                                        lazecode_fs::Eol::Lf => lazecode_fs::Eol::CrLf,
+                                        lazecode_fs::Eol::CrLf => lazecode_fs::Eol::Lf,
+                                    };
+                                    file.doc.dirty = true;
+                                    next_label = Some(file.doc.eol.as_str().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(label) = next_label {
+                    model.toast(
+                        if zh {
+                            format!("行尾换行符已切换为 {label}")
+                        } else {
+                            format!("Line separator set to {label}")
+                        },
+                        lazecode_core::ToastKind::Info,
+                    );
+                }
             }
             StatusAction::OpenAppearance => {
                 rt.settings_open = true;

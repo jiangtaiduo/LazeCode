@@ -99,7 +99,6 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         }
         return;
     }
-    let max_visible = ((panel.height() - 72.0) / ROW_H).floor() as usize;
     rt.palette.selected = rt.palette.selected.min(items.len().saturating_sub(1));
     if ui.input(|input| input.key_pressed(Key::ArrowDown)) {
         rt.palette.selected = (rt.palette.selected + 1) % items.len();
@@ -125,86 +124,92 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     let mut activate = false;
     let list_rect = Rect::from_min_size(
         Pos2::new(panel.left() + 6.0, input_rect.bottom() + 6.0),
-        Vec2::new(panel.width() - 12.0, panel.height() - 72.0),
+        Vec2::new(panel.width() - 12.0, (panel.height() - 72.0).max(ROW_H)),
     );
-    for (index, item) in items.iter().enumerate().take(max_visible) {
-        let row = Rect::from_min_size(
-            Pos2::new(list_rect.left(), list_rect.top() + index as f32 * ROW_H),
-            Vec2::new(list_rect.width(), ROW_H - 2.0),
-        );
-        let response = ui.interact(
-            row,
-            ui.scope_id().with(("palette-item", index)),
-            Sense::click(),
-        );
-        if response.hovered() && pointer_moved && !keyboard_navigation {
-            rt.palette.selected = index;
-        }
-        let selected = rt.palette.selected == index;
-        if selected {
-            ui.painter()
-                .rect_filled(row, egui::CornerRadius::same(5), p.active);
-        }
-        let icon_rect = Rect::from_center_size(
-            Pos2::new(row.left() + 18.0, row.center().y),
-            Vec2::splat(15.0),
-        );
-        if let PaletteAction::OpenFile(path) = &item.action {
-            crate::icons::paint_file(
-                ui.painter(),
-                icon_rect,
-                path.to_str().unwrap_or_default(),
-                theme,
-                false,
-            );
-        } else {
-            paint_icon(
-                ui.painter(),
-                icon_rect,
-                item.icon,
-                if selected { p.accent } else { p.text3 },
-            );
-        }
-        text_clipped(
-            ui.painter(),
-            Rect::from_min_max(
-                Pos2::new(row.left() + 34.0, row.top() + 4.0),
-                Pos2::new(row.right() - 90.0, row.top() + 21.0),
-            ),
-            &item.title,
-            FontId::proportional(13.0),
-            if selected { p.text } else { p.text2 },
-            Align2::LEFT_CENTER,
-        );
-        if !item.subtitle.is_empty() {
-            text_clipped(
-                ui.painter(),
-                Rect::from_min_max(
-                    Pos2::new(row.left() + 34.0, row.top() + 19.0),
-                    Pos2::new(row.right() - 90.0, row.bottom() - 1.0),
-                ),
-                &item.subtitle,
-                FontId::proportional(11.0),
-                p.text3,
-                Align2::LEFT_CENTER,
-            );
-        }
-        if let Some(shortcut) = &item.shortcut {
-            kbd(
-                ui.painter(),
-                Rect::from_center_size(
-                    Pos2::new(row.right() - 34.0, row.center().y),
-                    Vec2::new(46.0, 17.0),
-                ),
-                shortcut,
-                theme,
-            );
-        }
-        if response.clicked() {
-            rt.palette.selected = index;
-            activate = true;
-        }
-    }
+    ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("palette-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (index, item) in items.iter().enumerate() {
+                    let (row, response) = ui.allocate_exact_size(
+                        Vec2::new(list_rect.width(), ROW_H - 2.0),
+                        Sense::click(),
+                    );
+                    if response.hovered() && pointer_moved && !keyboard_navigation {
+                        rt.palette.selected = index;
+                    }
+                    let selected = rt.palette.selected == index;
+                    if selected {
+                        ui.painter()
+                            .rect_filled(row, egui::CornerRadius::same(5), p.active);
+                        if keyboard_navigation {
+                            response.scroll_to_me(Some(egui::Align::Center));
+                        }
+                    }
+                    let icon_rect = Rect::from_center_size(
+                        Pos2::new(row.left() + 18.0, row.center().y),
+                        Vec2::splat(15.0),
+                    );
+                    if let PaletteAction::OpenFile(path) = &item.action {
+                        crate::icons::paint_file(
+                            ui.painter(),
+                            icon_rect,
+                            path.to_str().unwrap_or_default(),
+                            theme,
+                            false,
+                        );
+                    } else {
+                        paint_icon(
+                            ui.painter(),
+                            icon_rect,
+                            item.icon,
+                            if selected { p.accent } else { p.text3 },
+                        );
+                    }
+                    text_clipped(
+                        ui.painter(),
+                        Rect::from_min_max(
+                            Pos2::new(row.left() + 34.0, row.top() + 4.0),
+                            Pos2::new(row.right() - 90.0, row.top() + 21.0),
+                        ),
+                        &item.title,
+                        FontId::proportional(13.0),
+                        if selected { p.text } else { p.text2 },
+                        Align2::LEFT_CENTER,
+                    );
+                    if !item.subtitle.is_empty() {
+                        text_clipped(
+                            ui.painter(),
+                            Rect::from_min_max(
+                                Pos2::new(row.left() + 34.0, row.top() + 19.0),
+                                Pos2::new(row.right() - 90.0, row.bottom() - 1.0),
+                            ),
+                            &item.subtitle,
+                            FontId::proportional(11.0),
+                            p.text3,
+                            Align2::LEFT_CENTER,
+                        );
+                    }
+                    if let Some(shortcut) = &item.shortcut {
+                        kbd(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                Pos2::new(row.right() - 34.0, row.center().y),
+                                Vec2::new(46.0, 17.0),
+                            ),
+                            shortcut,
+                            theme,
+                        );
+                    }
+                    if response.clicked() {
+                        rt.palette.selected = index;
+                        activate = true;
+                    }
+                }
+            });
+    });
     let enter = ui.input(|input| input.key_pressed(Key::Enter));
     if enter {
         activate = true;
@@ -298,10 +303,17 @@ fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
     );
     action(
         Icon::Panel,
-        crate::tr!(model, "Toggle console", "切换控制台"),
-        crate::tr!(model, "Show or hide the bottom panel", "显示或隐藏底部面板"),
+        crate::tr!(model, "Toggle consoles", "切换控制台"),
+        crate::tr!(model, "Show or hide consoles drawer", "显示或隐藏控制台侧栏"),
         shortcut_hint(model, keybindings::Action::Consoles).as_deref(),
         PaletteAction::ToggleConsole,
+    );
+    action(
+        Icon::Panel,
+        crate::tr!(model, "Toggle bottom panel", "切换底部面板"),
+        crate::tr!(model, "Show or hide the bottom panel", "显示或隐藏底部面板"),
+        shortcut_hint(model, keybindings::Action::TogglePanel).as_deref(),
+        PaletteAction::ToggleBottomPanel,
     );
     action(
         Icon::GitLog,
@@ -745,7 +757,10 @@ fn execute(action: PaletteAction, model: &mut AppModel, rt: &mut UiRuntime) {
             }
         }
         PaletteAction::ToggleSidebar => model.ui.sidebar_visible = !model.ui.sidebar_visible,
-        PaletteAction::ToggleConsole => model.ui.panel_visible = !model.ui.panel_visible,
+        PaletteAction::ToggleConsole => {
+            keybindings::run_tool(model, keybindings::Action::Consoles);
+        }
+        PaletteAction::ToggleBottomPanel => model.ui.panel_visible = !model.ui.panel_visible,
         PaletteAction::OpenSettings => {
             rt.settings_open = true;
             model.ui.settings_section = 0;

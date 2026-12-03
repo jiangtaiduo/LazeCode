@@ -143,7 +143,7 @@ pub(super) fn dialog_chrome(
             crate::tr!(model, "New tag", "新建标签"),
             crate::tr!(model, "Tags mark a revision for later comparison or releasing.", "标签用于标记一个提交，以供后续比较或发布。"),
             460.0,
-            240.0,
+            295.0,
         ),
         DialogState::CloseDirtyTab { .. } => (
             crate::tr!(model, "Discard changes?", "放弃更改？"),
@@ -239,6 +239,28 @@ pub(super) fn dialog_chrome(
             ),
             440.0,
             210.0,
+        ),
+        DialogState::ConfirmDropStash { stash } => (
+            if stash.is_some() {
+                crate::tr!(model, "Drop stash", "丢弃贮藏")
+            } else {
+                crate::tr!(model, "Clear all stashes", "清空全部贮藏")
+            },
+            if stash.is_some() {
+                crate::tr!(
+                    model,
+                    "Drop the selected stash entry? This cannot be undone.",
+                    "确定永久丢弃所选贮藏？此操作不可撤销。"
+                )
+            } else {
+                crate::tr!(
+                    model,
+                    "Remove every stash entry in this repository? This cannot be undone.",
+                    "清空当前仓库的全部贮藏记录？此操作不可撤销。"
+                )
+            },
+            440.0,
+            200.0,
         ),
         DialogState::NewShelf { .. } => (
             crate::tr!(model, "Shelve changes", "架藏更改"),

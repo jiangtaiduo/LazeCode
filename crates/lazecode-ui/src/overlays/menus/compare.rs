@@ -95,43 +95,80 @@ pub(super) fn draw_compare_user_menu(
     side: u8,
 ) {
     let p = theme.palette;
-    let commits = match model.ui.compare_branches.sides.as_ref() {
-        Some(sides) if side == 0 => sides.left.commits.clone(),
-        Some(sides) => sides.right.commits.clone(),
-        None => Vec::new(),
+    let (commits, active_author) = match model.ui.compare_branches.sides.as_ref() {
+        Some(sides) => {
+            let commits = if side == 0 {
+                sides.left.commits.clone()
+            } else {
+                sides.right.commits.clone()
+            };
+            let active = if side == 0 {
+                model.ui.compare_branches.left_view.author.clone()
+            } else {
+                model.ui.compare_branches.right_view.author.clone()
+            };
+            (commits, active)
+        }
+        None => (Vec::new(), None),
     };
     let mut authors: Vec<String> = crate::compare::unique_authors(&commits);
     authors.insert(0, crate::tr!(model, "All authors", "全部作者").to_string());
-    let height = (authors.len() as f32 * 24.0 + 20.0).min(320.0);
-    let rect = popover_rect(rt, screen, menu.anchor, 200.0, height);
+    let height = (authors.len() as f32 * 24.0 + 16.0).min(320.0);
+    let rect = popover_rect(rt, screen, menu.anchor, 220.0, height);
     menu_frame(ui, rect, theme);
     let mut picked: Option<Option<String>> = None;
-    for (i, author) in authors.iter().enumerate() {
-        let row = Rect::from_min_size(
-            Pos2::new(rect.left() + 8.0, rect.top() + 10.0 + i as f32 * 24.0),
-            Vec2::new(rect.width() - 16.0, 22.0),
-        );
-        let response = ui.interact(row, ui.scope_id().with(("cbuser", i)), Sense::click());
-        if response.hovered() {
-            ui.painter()
-                .rect_filled(row, egui::CornerRadius::same(3), p.hover);
-        }
-        text_clipped(
-            ui.painter(),
-            row,
-            author,
-            FontId::proportional(11.0),
-            p.text,
-            Align2::LEFT_CENTER,
-        );
-        if response.clicked() {
-            picked = Some(if i == 0 {
-                None
-            } else {
-                Some(author.to_string())
+    let inner = rect.shrink2(Vec2::new(6.0, 6.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(("cbuser-scroll", side))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (i, author) in authors.iter().enumerate() {
+                    let (row, response) = ui.allocate_exact_size(
+                        Vec2::new(inner.width(), 22.0),
+                        Sense::click(),
+                    );
+                    if response.hovered() {
+                        ui.painter()
+                            .rect_filled(row, egui::CornerRadius::same(3), p.hover);
+                    }
+                    let is_active = if i == 0 {
+                        active_author.is_none()
+                    } else {
+                        active_author.as_deref() == Some(author.as_str())
+                    };
+                    if is_active {
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                Pos2::new(row.left() + 10.0, row.center().y),
+                                Vec2::splat(11.0),
+                            ),
+                            Icon::Check,
+                            p.accent,
+                        );
+                    }
+                    text_clipped(
+                        ui.painter(),
+                        Rect::from_min_max(
+                            Pos2::new(row.left() + 22.0, row.top()),
+                            Pos2::new(row.right() - 4.0, row.bottom()),
+                        ),
+                        author,
+                        FontId::proportional(11.0),
+                        p.text,
+                        Align2::LEFT_CENTER,
+                    );
+                    if response.clicked() {
+                        picked = Some(if i == 0 {
+                            None
+                        } else {
+                            Some(author.to_string())
+                        });
+                    }
+                }
             });
-        }
-    }
+    });
     if let Some(pick) = picked {
         let view = if side == 0 {
             &mut model.ui.compare_branches.left_view
@@ -224,39 +261,80 @@ pub(super) fn draw_compare_ref_menu(
     side: u8,
 ) {
     let p = theme.palette;
-    let commits = match model.ui.compare_branches.sides.as_ref() {
-        Some(sides) if side == 0 => sides.left.commits.clone(),
-        Some(sides) => sides.right.commits.clone(),
-        None => Vec::new(),
+    let (commits, active_ref) = match model.ui.compare_branches.sides.as_ref() {
+        Some(sides) => {
+            let commits = if side == 0 {
+                sides.left.commits.clone()
+            } else {
+                sides.right.commits.clone()
+            };
+            let active = if side == 0 {
+                model.ui.compare_branches.left_view.selected_ref_filter.clone()
+            } else {
+                model.ui.compare_branches.right_view.selected_ref_filter.clone()
+            };
+            (commits, active)
+        }
+        None => (Vec::new(), None),
     };
     let mut refs = crate::compare::unique_refs(&commits);
     refs.insert(0, crate::tr!(model, "All Branches", "全部分支").to_string());
-    let height = (refs.len() as f32 * 24.0 + 20.0).min(320.0);
-    let rect = popover_rect(rt, screen, menu.anchor, 220.0, height);
+    let height = (refs.len() as f32 * 24.0 + 16.0).min(320.0);
+    let rect = popover_rect(rt, screen, menu.anchor, 240.0, height);
     menu_frame(ui, rect, theme);
     let mut picked: Option<Option<String>> = None;
-    for (i, name) in refs.iter().enumerate() {
-        let row = Rect::from_min_size(
-            Pos2::new(rect.left() + 8.0, rect.top() + 10.0 + i as f32 * 24.0),
-            Vec2::new(rect.width() - 16.0, 22.0),
-        );
-        let response = ui.interact(row, ui.scope_id().with(("cbref", i)), Sense::click());
-        if response.hovered() {
-            ui.painter()
-                .rect_filled(row, egui::CornerRadius::same(3), p.hover);
-        }
-        text_clipped(
-            ui.painter(),
-            row,
-            name,
-            FontId::monospace(10.0),
-            p.text,
-            Align2::LEFT_CENTER,
-        );
-        if response.clicked() {
-            picked = Some(if i == 0 { None } else { Some(name.to_string()) });
-        }
-    }
+    let inner = rect.shrink2(Vec2::new(6.0, 6.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(("cbref-scroll", side))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (i, name) in refs.iter().enumerate() {
+                    let (row, response) = ui.allocate_exact_size(
+                        Vec2::new(inner.width(), 22.0),
+                        Sense::click(),
+                    );
+                    if response.hovered() {
+                        ui.painter()
+                            .rect_filled(row, egui::CornerRadius::same(3), p.hover);
+                    }
+                    let is_active = if i == 0 {
+                        active_ref.is_none()
+                    } else {
+                        active_ref.as_deref() == Some(name.as_str())
+                    };
+                    if is_active {
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                Pos2::new(row.left() + 10.0, row.center().y),
+                                Vec2::splat(11.0),
+                            ),
+                            Icon::Check,
+                            p.accent,
+                        );
+                    }
+                    text_clipped(
+                        ui.painter(),
+                        Rect::from_min_max(
+                            Pos2::new(row.left() + 22.0, row.top()),
+                            Pos2::new(row.right() - 4.0, row.bottom()),
+                        ),
+                        name,
+                        FontId::monospace(10.0),
+                        p.text,
+                        Align2::LEFT_CENTER,
+                    );
+                    if response.clicked() {
+                        picked = Some(if i == 0 {
+                            None
+                        } else {
+                            Some(name.to_string())
+                        });
+                    }
+                }
+            });
+    });
     if let Some(pick) = picked {
         let view = if side == 0 {
             &mut model.ui.compare_branches.left_view
@@ -399,7 +477,7 @@ fn all_dir_keys(files: &[lazecode_git::CompareFile]) -> Vec<String> {
         .collect()
 }
 
-fn save_patch_with_dialog(model: &mut AppModel, default_name: &str, patch: &str) {
+pub(super) fn save_patch_with_dialog(model: &mut AppModel, default_name: &str, patch: &str) {
     let zh = model.settings.language.is_zh();
     let Some(dest) = rfd::FileDialog::new()
         .set_file_name(default_name)
@@ -615,8 +693,9 @@ pub(super) fn draw_compare_branch_commit_menu(
             }
             5 => {
                 rt.dialog = DialogState::NewTag {
-                    commit: commit.short.clone(),
+                    commit: commit.id.clone(),
                     value: String::new(),
+                    message: String::new(),
                     error: None,
                 };
             }

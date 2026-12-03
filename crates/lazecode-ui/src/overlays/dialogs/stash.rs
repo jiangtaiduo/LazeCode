@@ -44,16 +44,24 @@ pub(super) fn draw_stash_create(
             ))
             .font(FontId::monospace(11.0)),
     );
-    response.request_focus();
+    let _ = response;
+    let check_row = Rect::from_min_size(
+        Pos2::new(rect.left() + 22.0, input.bottom() + 12.0),
+        Vec2::new(rect.width() - 44.0, 20.0),
+    );
     let check_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + 30.0, input.bottom() + 22.0),
+        Pos2::new(check_row.left() + 8.0, check_row.center().y),
         Vec2::splat(16.0),
     );
-    if checkbox(ui, check_rect, *include_untracked, theme).clicked() {
+    let chk_clicked = checkbox(ui, check_rect, *include_untracked, theme).clicked();
+    let row_clicked = ui
+        .interact(check_row, ui.scope_id().with("stash-untracked-row"), Sense::click())
+        .clicked();
+    if chk_clicked || row_clicked {
         *include_untracked = !*include_untracked;
     }
     ui.painter().text(
-        Pos2::new(rect.left() + 42.0, input.bottom() + 22.0),
+        Pos2::new(check_row.left() + 20.0, check_row.center().y),
         Align2::LEFT_CENTER,
         crate::tr!(
             model,
@@ -141,29 +149,49 @@ pub(super) fn draw_unstash(
             ))
             .font(FontId::monospace(11.0)),
     );
+    let pop_row = Rect::from_min_size(
+        Pos2::new(rect.left() + 22.0, rect.top() + 160.0),
+        Vec2::new(rect.width() - 44.0, 20.0),
+    );
     let pop_check = Rect::from_center_size(
-        Pos2::new(rect.left() + 30.0, rect.top() + 170.0),
+        Pos2::new(pop_row.left() + 8.0, pop_row.center().y),
         Vec2::splat(16.0),
     );
-    if checkbox(ui, pop_check, *pop, theme).clicked() {
+    if checkbox(ui, pop_check, *pop, theme).clicked()
+        || ui
+            .interact(pop_row, ui.scope_id().with("unstash-pop-row"), Sense::click())
+            .clicked()
+    {
         *pop = !*pop;
     }
     ui.painter().text(
-        Pos2::new(rect.left() + 42.0, rect.top() + 170.0),
+        Pos2::new(pop_row.left() + 20.0, pop_row.center().y),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Pop stash", "弹出贮藏"),
         FontId::proportional(11.0),
         p.text2,
     );
+    let index_row = Rect::from_min_size(
+        Pos2::new(rect.left() + 22.0, rect.top() + 188.0),
+        Vec2::new(rect.width() - 44.0, 20.0),
+    );
     let index_check = Rect::from_center_size(
-        Pos2::new(rect.left() + 30.0, rect.top() + 198.0),
+        Pos2::new(index_row.left() + 8.0, index_row.center().y),
         Vec2::splat(16.0),
     );
-    if checkbox(ui, index_check, *reinstate_index, theme).clicked() {
+    if checkbox(ui, index_check, *reinstate_index, theme).clicked()
+        || ui
+            .interact(
+                index_row,
+                ui.scope_id().with("unstash-index-row"),
+                Sense::click(),
+            )
+            .clicked()
+    {
         *reinstate_index = !*reinstate_index;
     }
     ui.painter().text(
-        Pos2::new(rect.left() + 42.0, rect.top() + 198.0),
+        Pos2::new(index_row.left() + 20.0, index_row.center().y),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Reinstate index", "恢复索引"),
         FontId::proportional(11.0),

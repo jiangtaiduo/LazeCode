@@ -168,8 +168,10 @@ pub(super) fn draw_pane(
     let date_active = view_ref.date.is_some();
     let ref_active = view_ref.selected_ref_filter.is_some();
     let path_active = !view_ref.path.is_empty();
-    let filter_count =
-        usize::from(user_active) + usize::from(date_active) + usize::from(ref_active);
+    let filter_count = usize::from(user_active)
+        + usize::from(date_active)
+        + usize::from(ref_active)
+        + usize::from(path_active);
     let show_graph = rt.cb_show_graph[side_index_us];
     let has_side_data = !side.commits.is_empty() || !side.files.is_empty();
     let _ = has_side_data;
@@ -673,7 +675,12 @@ pub(super) fn draw_pane(
                         Stroke::new(1.0, p.hairline),
                     );
 
-                    // DAG cell（26px，与行高等高）。
+                    // DAG cell（26px，与行高等高，按 max_lane 动态宽度）。
+                    let dag_width = if show_graph {
+                        (10.0 + (dag.max_lane + 1) as f32 * lazecode_git::dag::LANE_W).max(36.0)
+                    } else {
+                        0.0
+                    };
                     if show_graph {
                         let row_bg = if is_selected {
                             selected_bg
@@ -682,7 +689,7 @@ pub(super) fn draw_pane(
                         } else {
                             p.editor
                         };
-                        let cell_rect = Rect::from_min_size(row.min, Vec2::new(36.0, ROW_H));
+                        let cell_rect = Rect::from_min_size(row.min, Vec2::new(dag_width, ROW_H));
                         crate::panel::draw_dag_cell(
                             ui.painter(),
                             cell_rect,
@@ -695,7 +702,7 @@ pub(super) fn draw_pane(
                     }
 
                     // 主题 + merge 图标 + 引用章。
-                    let mut msg_x = row.left() + RULER_GAP + if show_graph { 30.0 } else { 0.0 };
+                    let mut msg_x = row.left() + RULER_GAP + dag_width;
                     if commit.parents.len() > 1 {
                         paint_icon(
                             ui.painter(),

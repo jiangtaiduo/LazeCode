@@ -362,7 +362,7 @@ pub(super) fn draw_dialog(
         confirm |= arm_confirm;
     }
     if matches!(&dialog, DialogState::NewTag { .. }) {
-        let (arm_close, arm_confirm) = sync::draw_new_tag(ui, theme, rect, &mut dialog);
+        let (arm_close, arm_confirm) = sync::draw_new_tag(ui, model, theme, rect, &mut dialog);
         close |= arm_close;
         confirm |= arm_confirm;
     }
@@ -503,7 +503,13 @@ pub(super) fn draw_dialog(
             }
         }
         DialogState::RenameBranch { .. } => crate::tr!(model, "Rename", "重命名"),
-        DialogState::Push { .. } => crate::tr!(model, "Push", "推送"),
+        DialogState::Push { force, .. } => {
+            if *force {
+                crate::tr!(model, "Force push", "强制推送")
+            } else {
+                crate::tr!(model, "Push", "推送")
+            }
+        }
         DialogState::Pull { .. } => crate::tr!(model, "Pull", "拉取"),
         DialogState::Remotes { .. } => crate::tr!(model, "Done", "完成"),
         DialogState::Reset { .. } => crate::tr!(model, "Reset", "重置"),
@@ -529,6 +535,13 @@ pub(super) fn draw_dialog(
         | DialogState::ConfirmDeleteUntracked { .. }
         | DialogState::ConfirmDeleteShelf { .. } => {
             crate::tr!(model, "Delete", "删除")
+        }
+        DialogState::ConfirmDropStash { stash } => {
+            if stash.is_some() {
+                crate::tr!(model, "Drop", "丢弃")
+            } else {
+                crate::tr!(model, "Clear", "清空")
+            }
         }
         DialogState::NewShelf { .. } => crate::tr!(model, "Save", "保存"),
         DialogState::GoToLine { .. } => crate::tr!(model, "Go", "跳转"),

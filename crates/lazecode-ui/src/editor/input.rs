@@ -282,6 +282,10 @@ pub(super) fn handle_editor_key(
     }
     if cmd {
         match key {
+            Key::Slash => {
+                doc.toggle_comment();
+                return true;
+            }
             Key::Y => {
                 doc.redo();
                 return true;

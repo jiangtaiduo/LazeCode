@@ -202,6 +202,13 @@ pub(super) fn draw_tree(
         if response.changed() {
             model.ui.tree_filter = filter_value;
         }
+        let clear_rect = Rect::from_center_size(
+            Pos2::new(input_rect.right() - 13.0, input_rect.center().y),
+            Vec2::splat(16.0),
+        );
+        if crate::widgets::icon_button(ui, clear_rect, Icon::X, false, theme).clicked() {
+            model.ui.tree_filter.clear();
+        }
         Rect::from_min_max(Pos2::new(rect.left(), input_rect.bottom() + 4.0), rect.max)
     } else {
         Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 2.0), rect.max)
@@ -218,9 +225,10 @@ pub(super) fn draw_tree(
                     .unwrap_or_else(|_| std::path::PathBuf::from(path))
             })
         });
-    // Keyboard: with the pointer over the tree, ↑/↓/Home/End move the single
-    // selection and scroll the row into view. Typing surfaces (editor,
-    // console, filter fields) keep their own arrow keys.
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let tree_focused =
+        rt.list_region_focused(crate::runtime::ActiveListRegion::FilesTree, window_focused);
+    // Keyboard: ↑/↓/Home/End move selection while the pointer is over the tree.
     let keys_free = crate::list_nav::keys_free(ui, model, rt);
     if keys_free {
         if let Some(mv) = crate::list_nav::hovered_move(ui, list_rect) {
@@ -245,8 +253,7 @@ pub(super) fn draw_tree(
         }
     }
 
-    // PyCharm-style horizontal moves: Right expands a collapsed folder or
-    // steps into it; Left collapses an open folder or steps out to its parent.
+    // PyCharm-style horizontal moves & focused tree actions (Enter / F2 / Delete / Speed Search).
     if keys_free && ui.rect_contains_pointer(list_rect) && !ui.ctx().text_edit_focused() {
         let horizontal = ui.input(|input| {
             let plain = !input.modifiers.command && !input.modifiers.ctrl && !input.modifiers.alt;
@@ -289,6 +296,106 @@ pub(super) fn draw_tree(
             }
         }
     }
+    if keys_free && tree_focused && !ui.ctx().text_edit_focused() {
+        let (enter, f2, delete_pressed, esc, typed) = ui.input(|input| {
+            let plain = !input.modifiers.command && !input.modifiers.ctrl && !input.modifiers.alt;
+            let text: String = if plain {
+                input
+                    .events
+                    .iter()
+                    .filter_map(|ev| match ev {
+                        egui::Event::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                String::new()
+            };
+            (
+                plain && input.key_pressed(Key::Enter),
+                plain && input.key_pressed(Key::F2),
+                input.key_pressed(Key::Delete)
+                    || (input.modifiers.command && input.key_pressed(Key::Backspace)),
+                input.key_pressed(Key::Escape),
+                text,
+            )
+        });
+        if esc && !model.ui.tree_filter.is_empty() {
+            model.ui.tree_filter.clear();
+        } else if !typed.is_empty() && typed.chars().all(|c| !c.is_control()) {
+            model.ui.tree_filter.push_str(&typed);
+        }
+        let selected_row = model
+            .ui
+            .tree_selected
+            .as_ref()
+            .and_then(|sel| rows.iter().find(|row| &row.path == sel));
+        if enter {
+            if let Some(row) = selected_row {
+                match row.kind {
+                    NodeKind::Folder => {
+                        if row.path.as_os_str().is_empty() {
+                            let project = &mut model.projects[active_index];
+                            project.root_expanded = !project.root_expanded;
+                        } else {
+                            toggle_folder(model, active_index, &row.path);
+                        }
+                    }
+                    NodeKind::File => {
+                        let path = model.projects[active_index].active_root().join(&row.path);
+                        match model.open_file_in(active_index, path) {
+                            Ok(id) => {
+                                model.ui.reveal_editor_area();
+                                rt.set_editor_focus(id);
+                                rt.focus_list_region(
+                                    model,
+                                    crate::runtime::ActiveListRegion::Editor,
+                                );
+                            }
+                            Err(err) => model.toast(err, ToastKind::Error),
+                        }
+                    }
+                }
+            }
+        } else if f2 {
+            if let Some(row) = selected_row {
+                if !row.path.as_os_str().is_empty() {
+                    let abs = model.projects[active_index].active_root().join(&row.path);
+                    let name = abs
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    rt.dialog = crate::runtime::DialogState::RenamePath {
+                        old_path: abs,
+                        value: name,
+                        error: None,
+                    };
+                }
+            }
+        } else if delete_pressed {
+            let root = model.projects[active_index].active_root().to_path_buf();
+            if model.ui.tree_selection.len() > 1 {
+                let paths: Vec<std::path::PathBuf> = model
+                    .ui
+                    .tree_selection
+                    .iter()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| root.join(p))
+                    .collect();
+                if !paths.is_empty() {
+                    rt.dialog = crate::runtime::DialogState::ConfirmDeleteUntracked { paths };
+                }
+            } else if let Some(row) = selected_row {
+                if !row.path.as_os_str().is_empty() {
+                    rt.dialog = crate::runtime::DialogState::DeletePath {
+                        path: root.join(&row.path),
+                        is_dir: row.kind == NodeKind::Folder,
+                    };
+                }
+            }
+        }
+    }
     let mut chevron_click: Option<std::path::PathBuf> = None;
     let target_reveal = model.ui.tree_reveal.clone();
     // `show_rows` only builds visible rows, so scroll before virtualization
@@ -308,9 +415,6 @@ pub(super) fn draw_tree(
         if let Some(offset) = reveal_offset {
             area = area.vertical_scroll_offset(offset);
         }
-        let window_focused = crate::widgets::window_focused(ui.ctx());
-        let tree_focused =
-            rt.list_region_focused(crate::runtime::ActiveListRegion::FilesTree, window_focused);
         area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
             for index in range {
                 let row = &rows[index];
@@ -457,7 +561,7 @@ pub(super) fn draw_tree(
                         'M' => p.blue,
                         'A' => p.green,
                         'D' => p.rose,
-                        'U' => p.orange,
+                        'U' => p.git_untracked,
                         'C' => p.rose,
                         _ => p.blue,
                     }
@@ -518,7 +622,7 @@ pub(super) fn draw_tree(
                         letter.to_string(),
                         FontId::monospace(11.0),
                         match letter {
-                            'U' => p.green,
+                            'U' => p.git_untracked,
                             'D' => p.rose,
                             'A' => p.green,
                             'M' => p.blue,

@@ -200,6 +200,26 @@ pub(super) fn draw_commit_detail(
     }
     rx -= 22.0;
 
+    // 3. View options (toggle Group by Directory vs flat list)
+    let view_rect = Rect::from_min_size(
+        Pos2::new(rx - 20.0, header_rect.top() + 5.0),
+        Vec2::splat(20.0),
+    );
+    let view_resp = icon_button(
+        ui,
+        view_rect,
+        Icon::ViewOptions,
+        !rt.commit_files_flat_view,
+        theme,
+    );
+    if view_resp.hovered() {
+        view_resp.show_tooltip_text(crate::tr!(model, "Group by Directory", "按目录分组"));
+    }
+    if view_resp.clicked() {
+        rt.commit_files_flat_view = !rt.commit_files_flat_view;
+    }
+    rx -= 22.0;
+
     // 2. Full commit diff
     let diff_rect = Rect::from_min_size(
         Pos2::new(rx - 20.0, header_rect.top() + 5.0),
@@ -411,6 +431,91 @@ pub(super) fn draw_commit_detail(
             (tree, flat)
         }
     };
+    let display_rows: Vec<lazecode_git::FlatFileRow> = if rt.commit_files_flat_view {
+        let mut rows: Vec<lazecode_git::FlatFileRow> = details
+            .files
+            .iter()
+            .map(|f| lazecode_git::FlatFileRow {
+                is_dir: false,
+                depth: 0,
+                name: f.path.clone(),
+                path: f.path.clone(),
+                file: Some(f.clone()),
+                total_files: 1,
+            })
+            .collect();
+        rows.sort_by(|a, b| a.path.cmp(&b.path));
+        rows
+    } else {
+        flat_files.clone()
+    };
+
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let details_focused = rt.list_region_focused(
+        crate::runtime::ActiveListRegion::GitCommitDetails,
+        window_focused,
+    );
+    let selected_bg = if details_focused {
+        p.selected_row
+    } else {
+        p.active.gamma_multiply(0.55)
+    };
+    let root_collapsed = model.projects[index].commit_files_root_collapsed;
+    if !root_collapsed && !display_rows.is_empty() && crate::list_nav::keys_free(ui, model, rt) {
+        if let Some(mv) = crate::list_nav::focused_or_hovered_move(ui, files_rect, details_focused) {
+            let current = rt
+                .commit_file_selected
+                .as_deref()
+                .and_then(|sel| display_rows.iter().position(|r| r.path == sel));
+            if let Some(next) = crate::list_nav::stepped(current, display_rows.len(), mv) {
+                rt.focus_list_region(model, crate::runtime::ActiveListRegion::GitCommitDetails);
+                rt.commit_file_selected = Some(display_rows[next].path.clone());
+            }
+        }
+        if details_focused {
+            let left = ui.input(|i| i.key_pressed(egui::Key::ArrowLeft));
+            let right = ui.input(|i| i.key_pressed(egui::Key::ArrowRight));
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if let Some(sel) = rt.commit_file_selected.clone() {
+                if let Some(row) = display_rows.iter().find(|r| r.path == sel) {
+                    if row.is_dir {
+                        if left {
+                            model.projects[index]
+                                .commit_file_dirs_collapsed
+                                .insert(row.path.clone());
+                        } else if right {
+                            model.projects[index]
+                                .commit_file_dirs_collapsed
+                                .remove(&row.path);
+                        } else if enter {
+                            let set = &mut model.projects[index].commit_file_dirs_collapsed;
+                            if set.contains(&row.path) {
+                                set.remove(&row.path);
+                            } else {
+                                set.insert(row.path.clone());
+                            }
+                        }
+                    } else if enter {
+                        if let Some(file) = &row.file {
+                            if let Some(range) = range {
+                                model.queue(Command::OpenCompareCommitsDiff {
+                                    from: range.from.clone(),
+                                    to: range.to.clone(),
+                                    path: file.path.clone(),
+                                });
+                            } else {
+                                model.queue(Command::OpenCommitDiff {
+                                    commit: details.info.id.clone(),
+                                    path: file.path.clone(),
+                                });
+                            }
+                            model.ui.reveal_editor_area();
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     crate::app_ui::region(ui, files_rect, "commit-files-tree", |ui| {
         egui::ScrollArea::vertical()
@@ -418,7 +523,6 @@ pub(super) fn draw_commit_detail(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // Root Project Row (exactly matching stable details-tree-root)
-                let root_collapsed = model.projects[index].commit_files_root_collapsed;
                 let (root_row, root_resp) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
                 if root_resp.hovered() {
@@ -480,16 +584,25 @@ pub(super) fn draw_commit_detail(
                 }
 
                 if !root_collapsed {
-                    for item in &flat_files {
+                    for item in &display_rows {
+                        let is_selected =
+                            rt.commit_file_selected.as_deref() == Some(item.path.as_str());
                         let (row, response) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), 20.0),
                             Sense::click(),
                         );
-                        if response.hovered() {
+                        if is_selected {
+                            ui.painter()
+                                .rect_filled(row, egui::CornerRadius::same(3), selected_bg);
+                        } else if response.hovered() {
                             ui.painter()
                                 .rect_filled(row, egui::CornerRadius::same(3), p.hover);
                         }
-                        let indent = 8.0 + (item.depth + 1) as f32 * 12.0;
+                        let indent = if rt.commit_files_flat_view {
+                            16.0
+                        } else {
+                            8.0 + (item.depth + 1) as f32 * 12.0
+                        };
                         if item.is_dir {
                             let is_expanded = !model.projects[index]
                                 .commit_file_dirs_collapsed
@@ -543,6 +656,7 @@ pub(super) fn draw_commit_detail(
                                     model,
                                     crate::runtime::ActiveListRegion::GitCommitDetails,
                                 );
+                                rt.commit_file_selected = Some(item.path.clone());
                                 if is_expanded {
                                     model.projects[index]
                                         .commit_file_dirs_collapsed
@@ -577,13 +691,20 @@ pub(super) fn draw_commit_detail(
                                 ),
                                 &item.name,
                                 FontId::proportional(12.5),
-                                if response.hovered() {
+                                if is_selected || response.hovered() {
                                     p.text
                                 } else {
                                     name_color
                                 },
                                 Align2::LEFT_CENTER,
                             );
+                            if response.clicked() {
+                                rt.focus_list_region(
+                                    model,
+                                    crate::runtime::ActiveListRegion::GitCommitDetails,
+                                );
+                                rt.commit_file_selected = Some(file.path.clone());
+                            }
                             let mut sx = row.right() - 8.0;
                             if file.deletions > 0 {
                                 let del_str = format!("-{}", file.deletions);
@@ -621,6 +742,7 @@ pub(super) fn draw_commit_detail(
                                     model,
                                     crate::runtime::ActiveListRegion::GitCommitDetails,
                                 );
+                                rt.commit_file_selected = Some(file.path.clone());
                                 if let Some(range) = range {
                                     model.queue(Command::OpenCompareCommitsDiff {
                                         from: range.from.clone(),
@@ -633,6 +755,7 @@ pub(super) fn draw_commit_detail(
                                         path: file.path.clone(),
                                     });
                                 }
+                                model.ui.reveal_editor_area();
                             }
 
                             if response.secondary_clicked() {
@@ -640,6 +763,7 @@ pub(super) fn draw_commit_detail(
                                     model,
                                     crate::runtime::ActiveListRegion::GitCommitDetails,
                                 );
+                                rt.commit_file_selected = Some(file.path.clone());
                                 rt.open_menu(
                                     crate::runtime::MenuKind::CommitDetailsFileContext {
                                         project: index,

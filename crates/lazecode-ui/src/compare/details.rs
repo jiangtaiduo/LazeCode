@@ -192,6 +192,32 @@ pub(super) fn draw_details(
         crate::runtime::ActiveListRegion::CompareBranchesDetails(side_index),
         window_focused,
     );
+    if !rows.is_empty() && crate::list_nav::keys_free(ui, model, rt) {
+        if let Some(mv) = crate::list_nav::focused_or_hovered_move(ui, list_rect, details_focused) {
+            let current = selected_file
+                .as_deref()
+                .and_then(|sel| rows.iter().position(|r| r.key == sel));
+            if let Some(next) = crate::list_nav::stepped(current, rows.len(), mv) {
+                select_click_action = Some(rows[next].key.clone());
+            }
+        } else if details_focused {
+            let left = ui.input(|i| i.key_pressed(egui::Key::ArrowLeft));
+            let right = ui.input(|i| i.key_pressed(egui::Key::ArrowRight));
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if let Some(sel) = selected_file.as_deref() {
+                if let Some(row) = rows.iter().find(|r| r.key == sel) {
+                    if row.is_dir {
+                        let open = !collapsed.contains(&row.key);
+                        if (left && open) || (right && !open) || enter {
+                            toggle_click_action = Some(row.key.clone());
+                        }
+                    } else if enter {
+                        open_click_action = Some(row.key.clone());
+                    }
+                }
+            }
+        }
+    }
     crate::app_ui::region(ui, list_rect, "cb-tree", |ui| {
         if details_files.is_empty() && !files_loading {
             ui.painter().text(
@@ -799,6 +825,7 @@ pub(super) fn open_file_diff(
                 commit,
                 path: path.to_string(),
             });
+            model.ui.reveal_editor_area();
         }
         Some(CompareDetailSource::Range { from, to }) => {
             model.queue(Command::OpenCompareCommitsDiff {
@@ -806,6 +833,7 @@ pub(super) fn open_file_diff(
                 to,
                 path: path.to_string(),
             });
+            model.ui.reveal_editor_area();
         }
         None => {}
     }

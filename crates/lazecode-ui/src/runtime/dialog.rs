@@ -50,6 +50,7 @@ pub enum DialogState {
     NewTag {
         commit: String,
         value: String,
+        message: String,
         error: Option<String>,
     },
     NewWorktree {
@@ -108,6 +109,11 @@ pub enum DialogState {
         name: String,
         /// true = 「最近删除」中的彻底删除（不可恢复）。
         purge: bool,
+    },
+    /// 丢弃单个或全部 Git Stash 前确认。
+    ConfirmDropStash {
+        /// `Some(stash)` = 丢弃指定贮藏；`None` = 清空全部贮藏。
+        stash: Option<String>,
     },
     ConflictResolve {
         path: String,

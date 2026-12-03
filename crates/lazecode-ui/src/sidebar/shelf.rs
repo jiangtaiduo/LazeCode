@@ -37,6 +37,8 @@ pub(super) fn shelf_view(
     rt: &mut UiRuntime,
     theme: &Theme,
     rect: Rect,
+    expand_all: bool,
+    collapse_all: bool,
 ) {
     let p = theme.palette;
     let root = active(model).active_root().to_path_buf();
@@ -51,6 +53,22 @@ pub(super) fn shelf_view(
         rt.shelf_loaded = Some(root.clone());
         rt.shelf_selected = None;
         rt.shelf_file_sel.clear();
+    }
+    if expand_all || collapse_all {
+        let keys: Vec<String> = rt
+            .shelf_entries
+            .iter()
+            .map(|entry| format!("__shelf__::{}", entry.name))
+            .collect();
+        if let Some(project) = model.active_project_mut() {
+            for key in keys {
+                if expand_all {
+                    project.collapsed_lists.remove(&key);
+                } else {
+                    project.collapsed_lists.insert(key);
+                }
+            }
+        }
     }
 
     #[derive(Clone)]
@@ -110,13 +128,14 @@ pub(super) fn shelf_view(
         }
     }
 
-    // Keyboard: ↑/↓/Home/End step the shelf entries (file rows stay
-    // mouse-only) and the selected entry's patch is what the footer actions
-    // operate on.
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let region_focused =
+        rt.list_region_focused(crate::runtime::ActiveListRegion::ShelfList, window_focused);
     let keys_free = !rt.blocks_input(model) && !rt.typing_surface_owns_keys(model, ui.ctx());
     let mut nav_scroll: Option<f32> = None;
+    let mut toggle_collapse: Option<String> = None;
     if keys_free {
-        if let Some(mv) = crate::list_nav::hovered_move(ui, rect) {
+        if let Some(mv) = crate::list_nav::focused_or_hovered_move(ui, rect, region_focused) {
             let entries: Vec<(usize, String)> = rows
                 .iter()
                 .enumerate()
@@ -136,12 +155,19 @@ pub(super) fn shelf_view(
                 rt.shelf_file_sel.clear();
                 nav_scroll = Some((row_index as f32 * 24.0 - rect.height() * 0.5 + 12.0).max(0.0));
             }
+        } else if region_focused && !ui.ctx().text_edit_focused() {
+            if let Some(sel) = rt.shelf_selected.clone() {
+                let key = format!("__shelf__::{sel}");
+                let is_collapsed = collapsed.contains(&key);
+                let expand = ui.input(|i| i.key_pressed(Key::ArrowRight)) && is_collapsed;
+                let collapse = ui.input(|i| i.key_pressed(Key::ArrowLeft)) && !is_collapsed;
+                if expand || collapse {
+                    toggle_collapse = Some(key);
+                }
+            }
         }
     }
 
-    let window_focused = crate::widgets::window_focused(ui.ctx());
-    let region_focused =
-        rt.list_region_focused(crate::runtime::ActiveListRegion::ShelfList, window_focused);
     let selected_bg = if region_focused {
         p.selected_row
     } else {
@@ -199,6 +225,19 @@ pub(super) fn shelf_view(
                         }
                         let expanded =
                             !collapsed.contains(&format!("__shelf__::{name}")) && !deleted;
+                        let chev_rect = Rect::from_center_size(
+                            Pos2::new(rect.left() + 10.0, rect.center().y),
+                            Vec2::splat(16.0),
+                        );
+                        let chev_resp = if *deleted {
+                            None
+                        } else {
+                            Some(ui.interact(
+                                chev_rect,
+                                ui.scope_id().with(("shelf-chev", name.as_str())),
+                                Sense::click(),
+                            ))
+                        };
                         paint_icon(
                             ui.painter(),
                             Rect::from_center_size(
@@ -212,6 +251,9 @@ pub(super) fn shelf_view(
                             },
                             p.text3,
                         );
+                        if chev_resp.as_ref().is_some_and(egui::Response::clicked) {
+                            toggle_collapse = Some(format!("__shelf__::{name}"));
+                        }
                         let mut name_rect = rect;
                         name_rect.min.x = rect.left() + 24.0;
                         name_rect.max.x = rect.right() - 140.0;
@@ -255,7 +297,12 @@ pub(super) fn shelf_view(
                             FontId::proportional(11.0),
                             p.text3,
                         );
-                        if response.clicked() {
+                        if response.double_clicked() && !deleted {
+                            toggle_collapse = Some(format!("__shelf__::{name}"));
+                        }
+                        if response.clicked()
+                            && !chev_resp.as_ref().is_some_and(egui::Response::clicked)
+                        {
                             rt.focus_list_region(
                                 model,
                                 crate::runtime::ActiveListRegion::ShelfList,
@@ -268,7 +315,13 @@ pub(super) fn shelf_view(
                                 model,
                                 crate::runtime::ActiveListRegion::ShelfList,
                             );
-                            let payload = format!("{name}\u{1}{}\u{1}", u8::from(*deleted));
+                            let mut parts = vec![name.clone(), u8::from(*deleted).to_string()];
+                            if !deleted {
+                                if let Some(files) = rt.shelf_files_map.get(name) {
+                                    parts.extend(files.iter().cloned());
+                                }
+                            }
+                            let payload = parts.join("\u{1}");
                             rt.open_menu(
                                 crate::runtime::MenuKind::ShelfContext {
                                     project: model.active_project.unwrap_or(0),
@@ -375,6 +428,13 @@ pub(super) fn shelf_view(
             }
         });
     });
+    if let Some(key) = toggle_collapse {
+        if let Some(project) = model.active_project_mut() {
+            if !project.collapsed_lists.remove(&key) {
+                project.collapsed_lists.insert(key);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

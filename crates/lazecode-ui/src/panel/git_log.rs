@@ -1019,6 +1019,36 @@ pub(super) fn draw_git_log(
                 Some(query.path.clone()),
             );
         }
+        button_x += paths_w + 6.0;
+    }
+
+    let filters_active = !query.text.is_empty()
+        || !query.branch.is_empty()
+        || !query.all_refs
+        || !query.author.is_empty()
+        || query.date != lazecode_core::DatePreset::All
+        || !query.path.is_empty();
+    if filters_active && button_x + 22.0 <= max_chip_right {
+        let clear_rect = Rect::from_min_size(
+            Pos2::new(button_x, filter.top() + 5.0),
+            Vec2::splat(20.0),
+        );
+        let clear_resp = icon_button(ui, clear_rect, Icon::X, false, theme);
+        if clear_resp.hovered() {
+            clear_resp.show_tooltip_text(crate::tr!(model, "Clear all filters", "清除全部筛选"));
+        }
+        if clear_resp.clicked() {
+            let q = &mut model.projects[index].log_query;
+            q.text.clear();
+            q.branch.clear();
+            q.author.clear();
+            q.path.clear();
+            q.since = 0;
+            q.date = lazecode_core::DatePreset::All;
+            q.all_refs = true;
+            model.projects[index].log_loading = true;
+            model.queue(Command::LogFilterChanged);
+        }
     }
     // Paint vertical toolbar (30px wide, PyCharm style)
     ui.painter().rect_filled(toolbar_rect, 0.0, p.panel);
@@ -1397,12 +1427,18 @@ pub(super) fn draw_git_log(
     let painter = ui.painter().with_clip_rect(list_rect);
     painter.rect_filled(list_rect, 0.0, p.panel);
 
-    // Keyboard: ↑/↓/Home/End move the active commit while the pointer is over
-    // the log table. The existing jump target centres the row, and the normal
-    // SelectCommit path refreshes the detail pane.
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let region_focused = rt.list_region_focused(
+        crate::runtime::ActiveListRegion::GitLogCommits,
+        window_focused,
+    );
+
+    // Keyboard: ↑/↓/Home/End move the active commit when the log table owns
+    // focus or the pointer hovers it; Shift+↑/↓ extends the multi-selection.
     let keys_free = !rt.blocks_input(model) && !rt.typing_surface_owns_keys(model, ui.ctx());
     if keys_free {
-        if let Some(mv) = crate::list_nav::hovered_move(ui, list_rect) {
+        if let Some(mv) = crate::list_nav::focused_or_hovered_move(ui, list_rect, region_focused) {
+            let shift = ui.input(|i| i.modifiers.shift);
             let current = {
                 let project = &model.projects[index];
                 project
@@ -1419,7 +1455,27 @@ pub(super) fn draw_git_log(
             if let Some(next) = crate::list_nav::stepped(current, filtered.len(), mv) {
                 rt.focus_list_region(model, crate::runtime::ActiveListRegion::GitLogCommits);
                 let id = filtered[next].id.clone();
+                if shift
+                    && matches!(
+                        mv,
+                        crate::list_nav::ListMove::Up | crate::list_nav::ListMove::Down
+                    )
+                    && !model.projects[index].selected_commits.is_empty()
                 {
+                    let project = &mut model.projects[index];
+                    let anchor = project
+                        .selected_commits
+                        .first()
+                        .cloned()
+                        .or_else(|| project.selected_commit.clone());
+                    project.selected_commits = log_shift_range(
+                        &filtered,
+                        anchor.as_deref(),
+                        &project.selected_commits,
+                        &id,
+                    );
+                    project.selected_commit = Some(id.clone());
+                } else {
                     let project = &mut model.projects[index];
                     project.selected_commits = vec![id.clone()];
                     project.selected_commit = Some(id.clone());
@@ -1436,11 +1492,6 @@ pub(super) fn draw_git_log(
     let mut request_more = false;
     let has_more = !model.projects[index].log_reached_end;
     let total_rows = filtered.len();
-    let window_focused = crate::widgets::window_focused(ui.ctx());
-    let region_focused = rt.list_region_focused(
-        crate::runtime::ActiveListRegion::GitLogCommits,
-        window_focused,
-    );
     let selected_bg = if region_focused {
         p.selected_row
     } else {

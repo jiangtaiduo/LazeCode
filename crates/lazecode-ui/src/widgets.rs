@@ -500,14 +500,34 @@ pub fn secondary_button_enabled(
 
 /// Icon-only chrome button.
 pub fn icon_button(ui: &mut Ui, rect: Rect, icon: Icon, active: bool, theme: &Theme) -> Response {
+    icon_button_enabled(ui, rect, icon, active, true, theme)
+}
+
+/// Icon-only chrome button with explicit enabled/disabled state.
+pub fn icon_button_enabled(
+    ui: &mut Ui,
+    rect: Rect,
+    icon: Icon,
+    active: bool,
+    enabled: bool,
+    theme: &Theme,
+) -> Response {
     let p = theme.palette;
     let r = theme.style.control_radius;
     let id = ui
         .scope_id()
         .with(("icon", rect.min.x as i32, rect.min.y as i32, icon as u8));
-    let response = ui.interact(rect, id, Sense::click());
-    let t = hover_t(ui, id.with("hov"), response.hovered());
-    if active {
+    let response = ui.interact(
+        rect,
+        id,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let t = hover_t(ui, id.with("hov"), enabled && response.hovered());
+    if enabled && active {
         ui.painter().rect_filled(
             rect,
             egui::CornerRadius::same(r),
@@ -517,11 +537,13 @@ pub fn icon_button(ui: &mut Ui, rect: Rect, icon: Icon, active: bool, theme: &Th
                 p.active
             },
         );
-    } else if t > 0.01 {
+    } else if enabled && t > 0.01 {
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(r), p.hover.gamma_multiply(t));
     }
-    let color = if active {
+    let color = if !enabled {
+        p.text3.gamma_multiply(0.45)
+    } else if active {
         if theme.style.duotone_icons {
             p.accent
         } else {

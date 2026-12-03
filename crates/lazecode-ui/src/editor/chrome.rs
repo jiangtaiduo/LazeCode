@@ -174,7 +174,7 @@ pub(super) fn draw_tabbar(
                         Vec2::splat(13.0),
                     );
                     if let Some(path) = path.as_deref() {
-                        crate::icons::paint_file(ui.painter(), icon_rect, path, theme, !is_active);
+                        crate::icons::paint_file(ui.painter(), icon_rect, path, theme, false);
                     } else {
                         paint_icon(
                             ui.painter(),
@@ -335,22 +335,17 @@ pub(super) fn draw_crumbs(
         rect.bottom() - 0.5,
         Stroke::new(1.0, p.border_soft),
     );
-    let project_root = model.projects[index].active_root().to_path_buf();
-    let (is_annotated, _cur_mode, path, file_path) = {
+    let (is_annotated, _cur_mode, path) = {
         let Some(tab) = model.projects[index].tab_by_id(tab_id) else {
             return;
         };
         let p_str = tab.path().unwrap_or_default().to_string();
-        let (ann, mode, fp) = match &tab.kind {
-            TabKind::File(f) => (f.annotate, f.md_mode, f.doc.path.clone()),
-            TabKind::Image(img) => (
-                false,
-                lazecode_core::MarkdownViewMode::Code,
-                img.path.clone(),
-            ),
-            _ => (false, lazecode_core::MarkdownViewMode::Code, PathBuf::new()),
+        let (ann, mode) = match &tab.kind {
+            TabKind::File(f) => (f.annotate, f.md_mode),
+            TabKind::Image(_) => (false, lazecode_core::MarkdownViewMode::Code),
+            _ => (false, lazecode_core::MarkdownViewMode::Code),
         };
-        (ann, mode, p_str, fp)
+        (ann, mode, p_str)
     };
     let root = model.projects[index].active_root().to_path_buf();
     let relative = std::path::Path::new(&path)
@@ -445,40 +440,8 @@ pub(super) fn draw_crumbs(
         toggle_blame = true;
     }
 
-    let zh = model.settings.language.is_zh();
-    let mut blame_notice = None;
     if toggle_blame {
-        if let Some(tab) = model.projects[index].tab_mut_by_id(tab_id) {
-            if let TabKind::File(file) = &mut tab.kind {
-                file.annotate = !file.annotate;
-                if file.annotate && file.blame.is_none() {
-                    let rel = file_path
-                        .strip_prefix(&project_root)
-                        .unwrap_or(&file_path)
-                        .to_string_lossy()
-                        .to_string();
-                    match lazecode_git::blame(&project_root, &rel) {
-                        Ok(lines) if lines.is_empty() => {
-                            blame_notice = Some(if zh {
-                                "该文件没有可用的 Blame 数据".to_string()
-                            } else {
-                                "No blame data for this file".to_string()
-                            });
-                        }
-                        Ok(lines) => file.blame = Some(lines),
-                        Err(err) => {
-                            blame_notice = Some(format!(
-                                "{}: {err}",
-                                if zh { "Blame 失败" } else { "Blame failed" }
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(message) = blame_notice {
-        model.toast(message, lazecode_core::ToastKind::Warning);
+        toggle_tab_blame(model, index, tab_id);
     }
 
     let toggle_rect = Rect::from_center_size(
@@ -629,5 +592,50 @@ pub(super) fn draw_markdown_toolbar(
                 file.md_mode = m;
             }
         }
+    }
+}
+
+pub(crate) fn toggle_tab_blame(model: &mut AppModel, index: usize, tab_id: u64) {
+    let zh = model.settings.language.is_zh();
+    let Some(project_root) = model
+        .projects
+        .get(index)
+        .map(|p| p.active_root().to_path_buf())
+    else {
+        return;
+    };
+    let mut notice = None;
+    if let Some(tab) = model.projects[index].tab_mut_by_id(tab_id) {
+        if let TabKind::File(file) = &mut tab.kind {
+            file.annotate = !file.annotate;
+            if file.annotate && file.blame.is_none() {
+                let rel = file
+                    .doc
+                    .path
+                    .strip_prefix(&project_root)
+                    .unwrap_or(&file.doc.path)
+                    .to_string_lossy()
+                    .to_string();
+                match lazecode_git::blame(&project_root, &rel) {
+                    Ok(lines) if lines.is_empty() => {
+                        notice = Some(if zh {
+                            "该文件没有可用的 Blame 数据".to_string()
+                        } else {
+                            "No blame data for this file".to_string()
+                        });
+                    }
+                    Ok(lines) => file.blame = Some(lines),
+                    Err(err) => {
+                        notice = Some(format!(
+                            "{}: {err}",
+                            if zh { "Blame 失败" } else { "Blame failed" }
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(message) = notice {
+        model.toast(message, lazecode_core::ToastKind::Warning);
     }
 }

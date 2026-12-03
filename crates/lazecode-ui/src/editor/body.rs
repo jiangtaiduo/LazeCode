@@ -370,6 +370,47 @@ pub(super) fn draw_file_inner(
                     p.current_line,
                 );
             }
+            if rt.find.open && !rt.find.matches.is_empty() {
+                let line_text = doc.line_content(line_index);
+                let active_idx = rt.find.index % rt.find.matches.len();
+                for (mi, &(m_start, m_end)) in rt.find.matches.iter().enumerate() {
+                    if m_end.line < line_index || m_start.line > line_index {
+                        continue;
+                    }
+                    let c0 = if m_start.line == line_index {
+                        m_start.col
+                    } else {
+                        0
+                    };
+                    let c1 = if m_end.line == line_index {
+                        m_end.col
+                    } else {
+                        doc.line_content_len(line_index)
+                    };
+                    if c0 < c1 {
+                        let v0 = Document::visual_col(&line_text, c0, tab_w);
+                        let v1 = Document::visual_col(&line_text, c1, tab_w);
+                        let m_rect = Rect::from_min_size(
+                            Pos2::new(content.left() + v0 as f32 * char_w - scroll_x, y),
+                            Vec2::new(((v1 - v0) as f32 * char_w).max(2.0), line_h),
+                        );
+                        let is_cur = mi == active_idx;
+                        painter.rect_filled(
+                            m_rect,
+                            egui::CornerRadius::same(2),
+                            p.amber.gamma_multiply(if is_cur { 0.34 } else { 0.18 }),
+                        );
+                        if is_cur {
+                            painter.rect_stroke(
+                                m_rect,
+                                egui::CornerRadius::same(2),
+                                Stroke::new(1.0, p.amber),
+                                StrokeKind::Inside,
+                            );
+                        }
+                    }
+                }
+            }
             if let Some((start, end)) = sel {
                 let line_start = doc.rope.line_to_char(line_index);
                 let line_len = doc.line_content_len(line_index);

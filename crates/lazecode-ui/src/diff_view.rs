@@ -235,10 +235,12 @@ pub fn draw_unified(
                 (top - (body.height() - ROW_H) / 2.0).max(0.0)
             })
         });
+    let ruler_jump_key = ui.scope_id().with(("diff-ruler-jump", ctx.tab_id, "unified"));
+    let ruler_jump = ui.data_mut(|d| d.remove_temp::<f32>(ruler_jump_key));
     let mut scroll_area = ScrollArea::vertical()
         .id_salt(("diff-body", ctx.tab_id))
         .auto_shrink([false, false]);
-    if let Some(offset) = jump_offset {
+    if let Some(offset) = jump_offset.or(ruler_jump) {
         scroll_area = scroll_area.vertical_scroll_offset(offset);
     }
     child.spacing_mut().item_spacing.y = 0.0;
@@ -399,12 +401,39 @@ pub fn draw_unified(
             StrokeKind::Inside,
         );
     }
-    // Viewport band (driven by the scroll state captured above).
     let content_h = ctx.rows.len() as f32 * ROW_H;
-    if content_h > scroll.content_size.y.max(1.0) {
-        let view_h = scroll.inner_rect.height();
+    draw_ruler_viewport_and_interact(
+        ui,
+        theme,
+        body,
+        ruler,
+        ruler_jump_key,
+        &scroll.state,
+        scroll.inner_rect.height(),
+        content_h,
+        scroll.content_size.y,
+        "unified",
+    );
+    scroll.inner
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ruler_viewport_and_interact(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    body: Rect,
+    ruler: Rect,
+    jump_key: egui::Id,
+    scroll_state: &egui::scroll_area::State,
+    view_h: f32,
+    content_h: f32,
+    measured_content_h: f32,
+    tag: &str,
+) {
+    let painter = ui.painter();
+    if content_h > measured_content_h.max(1.0) {
         let frac = (view_h / content_h).min(1.0);
-        let offset_frac = (scroll.state.clamped_offset().y / content_h).clamp(0.0, 1.0);
+        let offset_frac = (scroll_state.clamped_offset().y / content_h).clamp(0.0, 1.0);
         let band = Rect::from_min_max(
             Pos2::new(ruler.left(), body.top() + offset_frac * body.height()),
             Pos2::new(
@@ -430,7 +459,21 @@ pub fn draw_unified(
             StrokeKind::Inside,
         );
     }
-    scroll.inner
+
+    let resp = ui.interact(
+        ruler,
+        ui.scope_id().with(("diff-ruler", tag, jump_key)),
+        Sense::click_and_drag(),
+    );
+    if (resp.clicked() || resp.dragged()) && body.height() > 1.0 {
+        if let Some(pointer) = resp.interact_pointer_pos() {
+            let ratio = ((pointer.y - body.top()) / body.height()).clamp(0.0, 1.0);
+            let max_offset = (content_h - view_h).max(0.0);
+            let target = (ratio * content_h - view_h * 0.5).clamp(0.0, max_offset);
+            ui.data_mut(|d| d.insert_temp(jump_key, target));
+            ui.ctx().request_repaint();
+        }
+    }
 }
 
 /// Vertical band of the current group within a proportional `total` rows.
@@ -624,10 +667,12 @@ pub fn draw_split(
         let top = row_idx as f32 * ROW_H;
         (top - (body.height() - ROW_H) / 2.0).max(0.0)
     });
+    let ruler_jump_key = ui.scope_id().with(("diff-ruler-jump", ctx.tab_id, "split"));
+    let ruler_jump = ui.data_mut(|d| d.remove_temp::<f32>(ruler_jump_key));
     let mut scroll_area = ScrollArea::vertical()
         .id_salt(("diff-split", ctx.tab_id))
         .auto_shrink([false, false]);
-    if let Some(offset) = jump_offset {
+    if let Some(offset) = jump_offset.or(ruler_jump) {
         scroll_area = scroll_area.vertical_scroll_offset(offset);
     }
     child.spacing_mut().item_spacing.y = 0.0;
@@ -830,7 +875,8 @@ pub fn draw_split(
     }
     if ctx.current_group < ctx.groups {
         if let Some((y0, y1)) = split_group_band(&ctx, &pairs) {
-            let frac = |y: f32| (y - body.top()) / (pairs.len() as f32 * ROW_H);
+            let total_h = (pairs.len().max(1) as f32) * ROW_H;
+            let frac = |y: f32| (y / total_h).clamp(0.0, 1.0);
             painter.rect_stroke(
                 Rect::from_min_max(
                     Pos2::new(ruler.left(), body.top() + frac(y0) * body.height()),
@@ -845,6 +891,19 @@ pub fn draw_split(
             );
         }
     }
+    let content_h = pairs.len() as f32 * ROW_H;
+    draw_ruler_viewport_and_interact(
+        ui,
+        theme,
+        body,
+        ruler,
+        ruler_jump_key,
+        &scroll.state,
+        scroll.inner_rect.height(),
+        content_h,
+        scroll.content_size.y,
+        "split",
+    );
     scroll.inner
 }
 

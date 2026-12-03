@@ -195,6 +195,7 @@ pub(super) fn draw_tree_context_menu(
                 ("Absolute Path", "绝对路径", 2),
                 ("Relative Path", "相对路径", 3),
                 ("Path from Repository Root", "从仓库根目录的相对路径", 201),
+                ("File Name", "文件名", 202),
             ],
             "git" => {
                 if is_dir {
@@ -309,13 +310,44 @@ pub(super) fn draw_tree_context_menu(
                     ToastKind::Info,
                 );
             }
-            3 | 201 => {
+            3 => {
                 ui.ctx().copy_text(rel_path.to_string());
                 model.toast(
                     if zh {
                         "已复制相对路径"
                     } else {
                         "Relative path copied"
+                    },
+                    ToastKind::Info,
+                );
+            }
+            201 => {
+                let from_repo = abs_path
+                    .strip_prefix(&project.root)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| rel_path.to_string());
+                ui.ctx().copy_text(from_repo);
+                model.toast(
+                    if zh {
+                        "已复制仓库相对路径"
+                    } else {
+                        "Repository-relative path copied"
+                    },
+                    ToastKind::Info,
+                );
+            }
+            202 => {
+                let name = abs_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(rel_path)
+                    .to_string();
+                ui.ctx().copy_text(name);
+                model.toast(
+                    if zh {
+                        "已复制文件名"
+                    } else {
+                        "File name copied"
                     },
                     ToastKind::Info,
                 );
@@ -477,19 +509,19 @@ pub(super) fn draw_tree_context_menu(
                 let ignored = model.settings.ignored_patterns.clone();
                 if let Some(project) = model.projects.get_mut(project_idx) {
                     let base = std::path::Path::new(rel_path);
-                    project.expanded.insert(base.to_path_buf());
                     let mut pending = Vec::new();
-                    folder_paths(&project.active_tree().nodes, &mut pending);
-                    if !base.as_os_str().is_empty() {
+                    if base.as_os_str().is_empty() {
+                        project.root_expanded = true;
+                        folder_paths(&project.active_tree().nodes, &mut pending);
+                    } else {
+                        project.expanded.insert(base.to_path_buf());
                         pending.push(base.to_path_buf());
                     }
                     // Bounded scans defer subtrees; expanding them must load
                     // their children, including folders discovered on the way.
                     while let Some(path) = pending.pop() {
                         project.expanded.insert(path.clone());
-                        if !project.ensure_tree_children(&path, &ignored) {
-                            continue;
-                        }
+                        let _ = project.ensure_tree_children(&path, &ignored);
                         let discovered = {
                             let tree = &mut project.active_worktree_mut().tree;
                             let mut found = Vec::new();
@@ -574,7 +606,7 @@ pub(super) fn draw_editor_tab_context_menu(
     let p = theme.palette;
     // 条目与禁用规则对齐稳定版 EditorTabBar 菜单：关闭左侧在首标签禁用，
     // 关闭右侧在末标签禁用；「关闭未修改」与路径三件套是新版补充项。
-    let (is_first, is_last) = model
+    let (tab_count, is_first, is_last) = model
         .projects
         .get(project_idx)
         .map(|project| {
@@ -582,15 +614,15 @@ pub(super) fn draw_editor_tab_context_menu(
             let pos = project
                 .active_worktree_tabs()
                 .position(|tab| tab.id == tab_id);
-            (pos == Some(0), pos == Some(count.saturating_sub(1)))
+            (count, pos == Some(0), pos == Some(count.saturating_sub(1)))
         })
-        .unwrap_or((false, false));
+        .unwrap_or((0, false, false));
     let items: Vec<(String, u8, bool)> = vec![
         (crate::tr!(model, "Close", "关闭").to_string(), 0, true),
         (
             crate::tr!(model, "Close others", "关闭其他").to_string(),
             1,
-            true,
+            tab_count > 1,
         ),
         (
             crate::tr!(model, "Close to the left", "关闭左侧标签").to_string(),
@@ -926,11 +958,13 @@ pub(super) fn draw_editor_context_menu(
     path_str: &str,
 ) {
     let zh = model.settings.language.is_zh();
+    let p = theme.palette;
     let mut items = vec![
         (if zh { "剪切" } else { "Cut" }, 0),
         (if zh { "复制" } else { "Copy" }, 1),
         (if zh { "粘贴" } else { "Paste" }, 2),
         (if zh { "全选" } else { "Select All" }, 3),
+        ("", u8::MAX),
         (
             if zh {
                 "跳转到行…"
@@ -947,6 +981,7 @@ pub(super) fn draw_editor_context_menu(
             },
             5,
         ),
+        ("", u8::MAX),
         (if zh { "文件历史" } else { "File History" }, 6),
         (
             if zh {
@@ -958,17 +993,32 @@ pub(super) fn draw_editor_context_menu(
         ),
     ];
     if lazecode_core::is_json_path(std::path::Path::new(path_str)) {
+        items.push(("", u8::MAX));
         items.push((if zh { "格式化 JSON" } else { "Format JSON" }, 8));
         items.push((if zh { "压缩 JSON" } else { "Minify JSON" }, 9));
     }
-    let height = items.len() as f32 * MENU_ROW_H + 8.0;
+    let sep_h = 7.0f32;
+    let height: f32 = items
+        .iter()
+        .map(|(_, code)| if *code == u8::MAX { sep_h } else { MENU_ROW_H })
+        .sum::<f32>()
+        + 8.0;
     let rect = popover_rect(rt, screen, menu.anchor, 200.0, height);
     menu_frame(ui, rect, theme);
     let mut action: Option<u8> = None;
-    let row_start = rect.top() + 4.0;
+    let mut y = rect.top() + 4.0;
     for (i, (label, code)) in items.iter().enumerate() {
+        if *code == u8::MAX {
+            ui.painter().hline(
+                (rect.left() + 8.0)..=(rect.right() - 8.0),
+                y + 3.0,
+                Stroke::new(1.0, p.border_soft),
+            );
+            y += sep_h;
+            continue;
+        }
         let row = Rect::from_min_size(
-            Pos2::new(rect.left() + 4.0, row_start + i as f32 * MENU_ROW_H),
+            Pos2::new(rect.left() + 4.0, y),
             Vec2::new(rect.width() - 8.0, MENU_ROW_H),
         );
         if menu_row(
@@ -982,6 +1032,7 @@ pub(super) fn draw_editor_context_menu(
         ) {
             action = Some(*code);
         }
+        y += MENU_ROW_H;
     }
     let mut close = false;
     if let Some(code) = action {
@@ -1071,11 +1122,7 @@ pub(super) fn draw_editor_context_menu(
             }
             7 => {
                 if let Some(id) = active_tab_id {
-                    if let Some(tab) = model.projects[project_idx].tab_mut_by_id(id) {
-                        if let lazecode_core::TabKind::File(file) = &mut tab.kind {
-                            file.annotate = !file.annotate;
-                        }
-                    }
+                    crate::editor::toggle_tab_blame(model, project_idx, id);
                 }
             }
             8 | 9 => {

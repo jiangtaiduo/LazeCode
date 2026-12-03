@@ -333,7 +333,7 @@ pub(super) fn source_control(
                 .menu
                 .as_ref()
                 .is_some_and(|m| m.kind == crate::runtime::MenuKind::CommitViewOptions);
-        crate::widgets::icon_button(ui, rect, icon, active, theme)
+        crate::widgets::icon_button_enabled(ui, rect, icon, active, enabled, theme)
             .clicked()
             .then_some(())
             .filter(|_| enabled)
@@ -342,11 +342,24 @@ pub(super) fn source_control(
     let mut expand_all = false;
     let mut collapse_all = false;
     if tab == CommitTab::Commit {
-        let refresh = tool_btn(ui, 0, Icon::Refresh, true, theme);
-        let rollback = tool_btn(ui, 1, Icon::Undo, true, theme);
         let project_now = active(model);
-        let has_selection = !project_now.change_selection.is_empty();
-        let shelve_enabled = tool_btn(ui, 2, Icon::ShelveIn, true, theme);
+        let tracked_selected_paths: Vec<String> = project_now
+            .changes()
+            .iter()
+            .filter(|c| !c.untracked && project_now.change_selection.contains(&c.path))
+            .map(|c| c.path.clone())
+            .collect();
+        let checked_paths: Vec<String> = project_now
+            .changes()
+            .iter()
+            .filter(|change| checked.contains(&change.path))
+            .map(|change| change.path.clone())
+            .collect();
+        let has_tracked_selection = !tracked_selected_paths.is_empty();
+        let has_checked = !checked_paths.is_empty();
+        let refresh = tool_btn(ui, 0, Icon::Refresh, true, theme);
+        let rollback = tool_btn(ui, 1, Icon::Undo, has_tracked_selection, theme);
+        let shelve_enabled = tool_btn(ui, 2, Icon::ShelveIn, has_checked, theme);
         let eye = tool_btn(ui, 3, Icon::ViewOptions, true, theme);
         expand_all |= tool_btn(ui, 4, Icon::ExpandAll, true, theme);
         collapse_all |= tool_btn(ui, 5, Icon::CollapseAll, true, theme);
@@ -354,42 +367,31 @@ pub(super) fn source_control(
             model.queue(Command::ReloadGit);
             model.queue(Command::ReloadTree);
         }
-        if rollback && has_selection {
-            let paths: Vec<String> = model
-                .active_project()
-                .unwrap()
-                .change_selection
-                .iter()
-                .cloned()
-                .collect();
-            rt.dialog = crate::runtime::DialogState::ConfirmDiscard { paths };
+        if rollback && has_tracked_selection {
+            rt.dialog = crate::runtime::DialogState::ConfirmDiscard {
+                paths: tracked_selected_paths,
+            };
         }
-        if shelve_enabled {
-            // Shelve：只架藏勾选文件；默认名单文件取文件名（稳定版规则）。
-            let checked_paths: Vec<String> = model
-                .active_project()
-                .unwrap()
-                .changes()
-                .iter()
-                .filter(|change| checked.contains(&change.path))
-                .map(|change| change.path.clone())
-                .collect();
-            if !checked_paths.is_empty() {
-                let default_name = if checked_paths.len() == 1 {
-                    checked_paths[0]
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or("Default")
-                        .to_string()
-                } else {
-                    "Default".to_string()
-                };
-                rt.dialog = crate::runtime::DialogState::NewShelf {
-                    value: default_name,
-                    error: None,
-                    paths: checked_paths,
-                };
-            }
+        if shelve_enabled && has_checked {
+            // Shelve：只架藏勾选文件；单文件取文件名，多文件取默认变更列表名。
+            let default_name = if checked_paths.len() == 1 {
+                checked_paths[0]
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("Default")
+                    .to_string()
+            } else {
+                lazecode_git::Changelists::open(active(model).active_root())
+                    .lists()
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Default".to_string())
+            };
+            rt.dialog = crate::runtime::DialogState::NewShelf {
+                value: default_name,
+                error: None,
+                paths: checked_paths,
+            };
         }
         if eye {
             let eye_rect = Rect::from_center_size(
@@ -399,11 +401,11 @@ pub(super) fn source_control(
             rt.toggle_menu(crate::runtime::MenuKind::CommitViewOptions, eye_rect, None);
         }
     } else if tab == CommitTab::Shelf {
-        // Shelf 工具栏：静默恢复 / 视图选项。
-        let unshelve_silent = tool_btn(ui, 0, Icon::Undo, true, theme);
+        // Shelf 工具栏：静默恢复 / 视图选项 / 全部展开 / 全部折叠。
+        let unshelve_silent = tool_btn(ui, 0, Icon::Undo, rt.shelf_selected.is_some(), theme);
         let eye = tool_btn(ui, 1, Icon::ViewOptions, true, theme);
-        expand_all |= tool_btn(ui, 2, Icon::ExpandAll, true, theme);
-        collapse_all |= tool_btn(ui, 3, Icon::CollapseAll, true, theme);
+        expand_all |= tool_btn(ui, 2, Icon::ExpandAll, !rt.shelf_entries.is_empty(), theme);
+        collapse_all |= tool_btn(ui, 3, Icon::CollapseAll, !rt.shelf_entries.is_empty(), theme);
         if unshelve_silent {
             // ⌥⌘U：恢复到首个变更列表，不弹对话框（稳定版 Unshelve Silently）。
             if let Some(name) = rt.shelf_selected.clone() {
@@ -496,13 +498,13 @@ pub(super) fn source_control(
         .collect();
     let selection: HashSet<String> = project.change_selection.clone();
 
-    let dock_height = if changes.is_empty() { 0.0 } else { 168.0 };
+    let dock_height = if changes.is_empty() && !amend { 0.0 } else { 168.0 };
     let dock = Rect::from_min_max(
         Pos2::new(rect.left(), rect.bottom() - dock_height),
         rect.max,
     );
     let list = Rect::from_min_max(
-        Pos2::new(rect.left(), head.bottom()),
+        Pos2::new(rect.left(), toolbar.bottom()),
         Pos2::new(rect.right(), dock.top()),
     );
 
@@ -572,7 +574,7 @@ pub(super) fn source_control(
             Pos2::new(rect.left(), toolbar.bottom()),
             Pos2::new(rect.right(), rect.bottom()),
         );
-        crate::sidebar::shelf_view(ui, model, rt, theme, body);
+        crate::sidebar::shelf_view(ui, model, rt, theme, body, expand_all, collapse_all);
         return;
     }
 
@@ -604,6 +606,36 @@ pub(super) fn source_control(
             return;
         }
         draw_clean_state(ui, theme, list, last.as_ref(), model.settings.language);
+        if amend {
+            draw_commit_dock(
+                ui,
+                model,
+                rt,
+                theme,
+                dock,
+                &changes,
+                &commit_message,
+                amend,
+                checked.len(),
+                can_git,
+            );
+        } else if last.is_some() && list.height() > 225.0 {
+            let amend_btn = Rect::from_center_size(
+                Pos2::new(list.center().x, list.top() + 210.0),
+                Vec2::new(148.0, 24.0),
+            );
+            if crate::widgets::secondary_button(
+                ui,
+                amend_btn,
+                crate::tr!(model, "Amend last commit", "修补上次提交"),
+                Some(Icon::Commit),
+                theme,
+            )
+            .clicked()
+            {
+                active_mut(model).amend = true;
+            }
+        }
         return;
     }
 
@@ -1000,9 +1032,14 @@ pub(super) fn source_control(
     // Keyboard: ↑/↓/Home/End move the single file selection while the pointer
     // is over the list. Group and directory rows stay mouse-only (clicking a
     // group selects the whole changelist), so only file rows are stepped.
+    let window_focused = crate::widgets::window_focused(ui.ctx());
+    let changes_focused = rt.list_region_focused(
+        crate::runtime::ActiveListRegion::ChangesList,
+        window_focused,
+    );
     let mut nav_scroll: Option<f32> = None;
     if crate::list_nav::keys_free(ui, model, rt) {
-        if let Some(mv) = crate::list_nav::hovered_move(ui, rows_rect) {
+        if let Some(mv) = crate::list_nav::focused_or_hovered_move(ui, rows_rect, changes_focused) {
             let current = {
                 let project = active(model);
                 flat_order.iter().position(|index| {
@@ -1023,15 +1060,34 @@ pub(super) fn source_control(
                 nav_scroll = file_row_index(rows.iter().map(|row| row.change), flat_order[next])
                     .map(|row| crate::list_nav::centered_scroll(row, 21.0, rows_rect.height()));
             }
+        } else if changes_focused && !ui.ctx().text_edit_focused() {
+            let ignored_set: HashSet<&str> = groups
+                .iter()
+                .filter(|g| g.is_ignored)
+                .flat_map(|g| g.files.iter())
+                .map(|idx| changes[*idx].path.as_str())
+                .collect();
+            if ui.input(|i| i.key_pressed(Key::Space)) {
+                let target_paths: Vec<String> = selection
+                    .iter()
+                    .filter(|p| !ignored_set.contains(p.as_str()))
+                    .cloned()
+                    .collect();
+                if !target_paths.is_empty() {
+                    let all_checked = target_paths.iter().all(|p| checked.contains(p));
+                    group_toggle = Some((target_paths, !all_checked));
+                }
+            } else if ui.input(|i| i.key_pressed(Key::Enter)) {
+                if let Some(anchor) = active(model).change_anchor.clone() {
+                    if !ignored_set.contains(anchor.as_str()) {
+                        open_diff = Some(anchor);
+                    }
+                }
+            }
         }
     }
 
     let mut focus_changes = false;
-    let window_focused = crate::widgets::window_focused(ui.ctx());
-    let changes_focused = rt.list_region_focused(
-        crate::runtime::ActiveListRegion::ChangesList,
-        window_focused,
-    );
     let selected_bg = if changes_focused {
         p.selected_row
     } else {
@@ -1099,18 +1155,23 @@ pub(super) fn source_control(
                                     .join("\u{1}"),
                             ));
                         }
-                        // 组头三态勾选：有未勾项→全勾，否则全不勾。
-                        let mut paths: Vec<String> = group_paths.clone();
-                        let state = group_check_state(&checked, &paths);
-                        let checkbox_rect = Rect::from_center_size(
-                            Pos2::new(rect.left() + 26.0, rect.center().y),
-                            Vec2::splat(16.0),
-                        );
-                        let chk_resp = checkbox_tri(ui, checkbox_rect, state, theme);
-                        if chk_resp.clicked() {
-                            paths.sort();
-                            group_toggle = Some((paths, state != TriState::Checked));
-                        }
+                        // 组头三态勾选：被忽略分组不可参与提交勾选。
+                        let chk_clicked = if group.is_ignored {
+                            false
+                        } else {
+                            let mut paths: Vec<String> = group_paths.clone();
+                            let state = group_check_state(&checked, &paths);
+                            let checkbox_rect = Rect::from_center_size(
+                                Pos2::new(rect.left() + 26.0, rect.center().y),
+                                Vec2::splat(16.0),
+                            );
+                            let chk_resp = checkbox_tri(ui, checkbox_rect, state, theme);
+                            if chk_resp.clicked() {
+                                paths.sort();
+                                group_toggle = Some((paths, state != TriState::Checked));
+                            }
+                            chk_resp.clicked()
+                        };
                         let expanded = !collapsed_lists.contains(&group.key);
                         let chevron = if expanded {
                             Icon::ChevronDown
@@ -1158,7 +1219,7 @@ pub(super) fn source_control(
                             FontId::monospace(11.0),
                             p.text3,
                         );
-                        if response.clicked() && !chk_resp.clicked() && !chev_resp.clicked() {
+                        if response.clicked() && !chk_clicked && !chev_resp.clicked() {
                             focus_changes = true;
                             if response.double_clicked() {
                                 let project = active_mut(model);
@@ -1697,7 +1758,7 @@ pub(super) fn draw_commit_dock(
     rect: Rect,
     changes: &[lazecode_git::Change],
     message: &str,
-    _amend: bool,
+    amend: bool,
     checked: usize,
     can_commit: bool,
 ) {
@@ -1710,7 +1771,7 @@ pub(super) fn draw_commit_dock(
         Stroke::new(1.0, p.hairline),
     );
     // 稳定版 commit-bottom-box：padding 10 / gap 8。
-    // 1) 选项行：提交信息历史按钮（右对齐，无历史时禁用态）。
+    // 1) 选项行：选中计数 + Amend 复选框 + 提交信息历史按钮。
     let options_row = Rect::from_min_size(
         Pos2::new(rect.left() + 10.0, rect.top() + 8.0),
         Vec2::new(rect.width() - 20.0, 20.0),
@@ -1732,6 +1793,34 @@ pub(super) fn draw_commit_dock(
         Pos2::new(options_row.right() - 10.0, options_row.center().y),
         Vec2::splat(20.0),
     );
+    let amend_row = Rect::from_min_max(
+        Pos2::new((history_rect.left() - 88.0).max(options_row.left() + 72.0), options_row.top()),
+        Pos2::new(history_rect.left() - 6.0, options_row.bottom()),
+    );
+    if amend_row.width() >= 58.0 {
+        let amend_box = Rect::from_center_size(
+            Pos2::new(amend_row.left() + 8.0, amend_row.center().y),
+            Vec2::splat(14.0),
+        );
+        let box_clicked = checkbox(ui, amend_box, amend, theme).clicked();
+        let row_clicked = ui
+            .interact(amend_row, ui.scope_id().with("dock-amend-row"), Sense::click())
+            .clicked();
+        if box_clicked || row_clicked {
+            active_mut(model).amend = !amend;
+        }
+        text_clipped(
+            ui.painter(),
+            Rect::from_min_max(
+                Pos2::new(amend_box.right() + 5.0, amend_row.top()),
+                amend_row.max,
+            ),
+            crate::tr!(model, "Amend", "修补"),
+            FontId::proportional(11.0),
+            if amend { p.accent } else { p.text2 },
+            Align2::LEFT_CENTER,
+        );
+    }
     let history_response = ui.interact(
         history_rect,
         ui.scope_id().with("dock-history"),
@@ -1760,7 +1849,7 @@ pub(super) fn draw_commit_dock(
             None::<String>,
         );
     }
-    // 2) 提交信息输入（80px，placeholder "Commit Message"）。
+    // 2) 提交信息输入（80px）。
     let input = Rect::from_min_size(
         Pos2::new(rect.left() + 10.0, options_row.bottom() + 4.0),
         Vec2::new(rect.width() - 20.0, 80.0),
@@ -1774,7 +1863,7 @@ pub(super) fn draw_commit_dock(
         editor_rect,
         TextEdit::multiline(&mut value)
             .frame(egui::Frame::NONE)
-            .hint_text("Commit Message")
+            .hint_text(crate::tr!(model, "Commit Message", "输入提交信息"))
             .font(FontId::proportional(12.0))
             .desired_width(editor_rect.width()),
     );
@@ -1792,7 +1881,7 @@ pub(super) fn draw_commit_dock(
         StrokeKind::Inside,
     );
     if response.changed() {
-        active_mut(model).commit_message = value;
+        active_mut(model).commit_message = value.clone();
     }
     if response.lost_focus() {
         model.save_workspace();
@@ -1808,10 +1897,12 @@ pub(super) fn draw_commit_dock(
         Pos2::new(commit_rect.right() + 6.0, actions_y),
         Pos2::new(rect.right() - 10.0, actions_y + 28.0),
     );
-    let enabled = can_commit && !message.trim().is_empty() && checked > 0;
+    let enabled = can_commit && !value.trim().is_empty() && (checked > 0 || amend);
+    let cmd_enter = response.has_focus()
+        && ui.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(Key::Enter));
     let label = crate::tr!(model, "Commit", "提交").to_string();
     let response = primary_button(ui, commit_rect, &label, None, enabled, theme);
-    if response.clicked() && enabled {
+    if (response.clicked() || cmd_enter) && enabled {
         // A plain Commit must not inherit the push intent left over from a
         // failed "Commit and Push…" attempt.
         if let Some(project) = model.active_project_mut() {

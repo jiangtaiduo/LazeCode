@@ -142,13 +142,33 @@ pub(super) fn draw_diff(
     let can_prev_file = has_nav && nav_index.is_some_and(|i| i > 0);
     let can_next_file = has_nav && nav_index.is_some_and(|i| i + 1 < nav_files.len());
 
-    // F7 / Shift+F7（稳定版快捷键）。
-    let (f7, f7_shift) = ui.input(|input| {
-        (
-            input.key_pressed(egui::Key::F7),
-            input.modifiers.shift && input.key_pressed(egui::Key::F7),
-        )
-    });
+    // F7 / Shift+F7 (hunk nav) and F4 (Jump to Source), guarded against overlays / typing.
+    let diff_keys_free = !rt.blocks_input(model) && !rt.typing_surface_owns_keys(model, ui.ctx());
+    let (f7, f7_shift, f4) = if diff_keys_free {
+        ui.input(|input| {
+            (
+                input.key_pressed(egui::Key::F7),
+                input.modifiers.shift && input.key_pressed(egui::Key::F7),
+                input.key_pressed(egui::Key::F4),
+            )
+        })
+    } else {
+        (false, false, false)
+    };
+    if f4 && !path.is_empty() {
+        let target_line = rows
+            .iter()
+            .find(|r| r.group as usize == current_group)
+            .and_then(|r| r.new_no.or(r.old_no))
+            .unwrap_or(1);
+        let abs = model.projects[index].active_root().join(&path);
+        model.queue(Command::OpenFileAt {
+            path: abs,
+            line: target_line.saturating_sub(1),
+            character: 0,
+        });
+        model.ui.reveal_editor_area();
+    }
     let mut nav_request: i32 = 0;
     if f7_shift {
         nav_request = -1;
@@ -538,30 +558,106 @@ pub(super) fn draw_diff(
         }
     }
 
-    // ----- pane 标题栏：hash（或 "diff"）+ 路径 + 状态 tag -----
-    let hash_text = match &diff_source {
-        DiffSource::Commit { commit, .. } => commit.chars().take(8).collect::<String>(),
-        _ => "diff".to_string(),
-    };
-    let hash_w = hash_text.chars().count() as f32 * 6.6 + 8.0;
-    ui.painter().text(
-        Pos2::new(titlebar.left() + 8.0, titlebar.center().y),
-        Align2::LEFT_CENTER,
-        &hash_text,
-        FontId::monospace(12.0),
-        p.text3,
-    );
-    text_clipped(
-        ui.painter(),
-        Rect::from_min_max(
-            Pos2::new(titlebar.left() + 8.0 + hash_w, titlebar.top()),
-            Pos2::new(titlebar.right() - 60.0, titlebar.bottom()),
-        ),
-        &path,
-        FontId::monospace(12.5),
-        p.text_bright,
-        Align2::LEFT_CENTER,
-    );
+    // ----- pane 标题栏：Unified 单栏 vs SideBySide 双栏对照 -----
+    if view_mode == DiffViewMode::SideBySide {
+        let ruler_left = titlebar.right() - crate::diff_view::RULER_W;
+        let half = ((ruler_left - titlebar.left()) / 2.0).round();
+        let mid = titlebar.left() + half;
+        let (left_rev, right_rev): (String, String) = match &diff_source {
+            DiffSource::Worktree { .. } => (
+                "HEAD".to_string(),
+                crate::tr!(model, "Working Tree", "工作区").to_string(),
+            ),
+            DiffSource::Index { .. } => (
+                crate::tr!(model, "Index", "暂存区").to_string(),
+                crate::tr!(model, "Working Tree", "工作区").to_string(),
+            ),
+            DiffSource::Commit { commit, .. } => {
+                let short: String = commit.chars().take(8).collect();
+                (format!("{short}^"), short)
+            }
+            DiffSource::CompareCommits { from, to, .. } => (
+                from.chars().take(8).collect(),
+                to.chars().take(8).collect(),
+            ),
+            DiffSource::CompareWithLocal { commit, .. } => (
+                commit.chars().take(8).collect(),
+                crate::tr!(model, "Local", "本地").to_string(),
+            ),
+            DiffSource::Stash { stash, .. } => (
+                "HEAD".to_string(),
+                stash.clone(),
+            ),
+            DiffSource::StashBeforeLocal { .. } => (
+                crate::tr!(model, "Before", "更改前").to_string(),
+                crate::tr!(model, "Working Tree", "工作区").to_string(),
+            ),
+            DiffSource::Files { old_path, new_path } => (
+                old_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string(),
+                new_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+        };
+        let draw_pane_header = |ui: &mut Ui, x0: f32, x1: f32, rev: &str, right_pad: f32| {
+            let rev_w = rev.chars().count() as f32 * 6.8 + 10.0;
+            ui.painter().text(
+                Pos2::new(x0 + 8.0, titlebar.center().y),
+                Align2::LEFT_CENTER,
+                rev,
+                FontId::monospace(11.5),
+                p.text3,
+            );
+            text_clipped(
+                ui.painter(),
+                Rect::from_min_max(
+                    Pos2::new(x0 + 8.0 + rev_w, titlebar.top()),
+                    Pos2::new(x1 - right_pad, titlebar.bottom()),
+                ),
+                &path,
+                FontId::monospace(12.0),
+                p.text_bright,
+                Align2::LEFT_CENTER,
+            );
+        };
+        draw_pane_header(ui, titlebar.left(), mid, &left_rev, 8.0);
+        ui.painter().vline(
+            mid + 0.5,
+            titlebar.y_range(),
+            Stroke::new(1.0, p.border_soft),
+        );
+        draw_pane_header(ui, mid + 1.0, ruler_left, &right_rev, 54.0);
+    } else {
+        let hash_text = match &diff_source {
+            DiffSource::Commit { commit, .. } => commit.chars().take(8).collect::<String>(),
+            _ => "diff".to_string(),
+        };
+        let hash_w = hash_text.chars().count() as f32 * 6.6 + 8.0;
+        ui.painter().text(
+            Pos2::new(titlebar.left() + 8.0, titlebar.center().y),
+            Align2::LEFT_CENTER,
+            &hash_text,
+            FontId::monospace(12.0),
+            p.text3,
+        );
+        text_clipped(
+            ui.painter(),
+            Rect::from_min_max(
+                Pos2::new(titlebar.left() + 8.0 + hash_w, titlebar.top()),
+                Pos2::new(titlebar.right() - 60.0, titlebar.bottom()),
+            ),
+            &path,
+            FontId::monospace(12.5),
+            p.text_bright,
+            Align2::LEFT_CENTER,
+        );
+    }
     let tag_kind = status.filter(|kind| {
         matches!(
             kind,
@@ -675,6 +771,16 @@ pub(super) fn draw_diff(
             }),
             DiffSource::Worktree { .. } => Some(Command::OpenDiff(target)),
             DiffSource::Index { .. } => Some(Command::OpenIndexDiff(target)),
+            DiffSource::Stash { stash, .. } => Some(Command::OpenStashDiff {
+                stash: stash.clone(),
+                path: target,
+            }),
+            DiffSource::StashBeforeLocal { stash, .. } => {
+                Some(Command::OpenStashBeforeLocalDiff {
+                    stash: stash.clone(),
+                    path: target,
+                })
+            }
             _ => None,
         };
         if let Some(cmd) = cmd {

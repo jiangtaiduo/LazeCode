@@ -110,12 +110,63 @@ const TEXT_COL: f32 = 45.0;
 
 /// The tree already gives a ref its parent folder's depth: a root-level ref is
 /// depth 0 and sits with folders, a ref inside `backup` is depth 1 and sits one
-/// column deeper. The current branch is pinned to column 0.
-fn ref_shift(depth: usize, is_current: bool) -> f32 {
-    if is_current {
-        0.0
+/// column deeper.
+fn ref_shift(depth: usize, _is_current: bool) -> f32 {
+    depth as f32 * INDENT_STEP
+}
+
+enum BranchNavItem {
+    Section(String),
+    Dir {
+        key: String,
+    },
+    Branch {
+        name: String,
+        remote: bool,
+        parent_dir: Option<String>,
+    },
+    Tag(String),
+}
+
+impl BranchNavItem {
+    fn cursor_key(&self) -> String {
+        match self {
+            Self::Section(k) | Self::Dir { key: k } => k.clone(),
+            Self::Branch { name, .. } => format!("branch:{name}"),
+            Self::Tag(t) => format!("tag:{t}"),
+        }
+    }
+}
+
+fn update_ref_selection_click(
+    selection: &mut Vec<String>,
+    ordered: &[String],
+    clicked: &str,
+    cmd: bool,
+    shift: bool,
+) {
+    if cmd {
+        if let Some(pos) = selection.iter().position(|n| n == clicked) {
+            selection.remove(pos);
+        } else {
+            selection.push(clicked.to_string());
+        }
+    } else if shift && !selection.is_empty() {
+        let anchor = selection
+            .first()
+            .cloned()
+            .unwrap_or_else(|| clicked.to_string());
+        let pos1 = ordered.iter().position(|n| n == &anchor).unwrap_or(0);
+        let pos2 = ordered.iter().position(|n| n == clicked).unwrap_or(0);
+        let (start, end) = (pos1.min(pos2), pos1.max(pos2));
+        for n in &ordered[start..=end] {
+            if !selection.contains(n) {
+                selection.push(n.clone());
+            }
+        }
     } else {
-        depth as f32 * INDENT_STEP
+        selection.clear();
+        selection.push(clicked.to_string());
     }
 }
 
@@ -210,7 +261,28 @@ pub(super) fn draw_branch_list(
     }
     let needle = model.projects[index].branch_query.to_lowercase();
     let matches = |name: &str| needle.is_empty() || name.to_lowercase().contains(&needle);
-    let expanded_dirs: HashSet<String> = model.projects[index].ref_dirs_expanded.clone();
+    let local_key = branch_section_key("Local");
+    let remote_key = branch_section_key("Remote");
+    let tags_key = branch_section_key("Tags");
+    let mut expanded_dirs: HashSet<String> = model.projects[index].ref_dirs_expanded.clone();
+    if !needle.is_empty() {
+        expanded_dirs.insert(local_key.clone());
+        expanded_dirs.insert(remote_key.clone());
+        expanded_dirs.insert(tags_key.clone());
+        for b in branches {
+            if matches(&b.name) {
+                let mut path = String::new();
+                for part in b.name.split('/').filter(|part| !part.is_empty()) {
+                    path = if path.is_empty() {
+                        part.to_string()
+                    } else {
+                        format!("{path}/{part}")
+                    };
+                    expanded_dirs.insert(branch_dir_key(&path));
+                }
+            }
+        }
+    }
     let window_focused = crate::widgets::window_focused(ui.ctx());
     let branches_focused = rt.list_region_focused(
         crate::runtime::ActiveListRegion::GitBranchesTree,
@@ -251,12 +323,28 @@ pub(super) fn draw_branch_list(
                 .filter(|branch| branch.remote && matches(&branch.name))
                 .cloned()
                 .collect();
-            let tags: Vec<String> = tags.iter().filter(|tag| matches(tag)).cloned().collect();
+            let mut tags: Vec<String> = tags.iter().filter(|tag| matches(tag)).cloned().collect();
+            tags.sort_by(|a, b| {
+                let fa = model.is_favorite_branch(
+                    &favorite_root,
+                    &lazecode_core::gitref::tag_favorite_key(a),
+                );
+                let fb = model.is_favorite_branch(
+                    &favorite_root,
+                    &lazecode_core::gitref::tag_favorite_key(b),
+                );
+                fb.cmp(&fa)
+            });
             let mut local_tree = lazecode_core::gitref::build_ref_tree(&local);
             sort_ref_entries(&mut local_tree, &|entry| match entry {
                 lazecode_core::gitref::RefTreeEntry::Ref(branch) if branch.name == current => 0,
-                lazecode_core::gitref::RefTreeEntry::Dir(_) => 1,
-                _ => 2,
+                lazecode_core::gitref::RefTreeEntry::Ref(branch)
+                    if model.is_favorite_branch(&favorite_root, &branch.name) =>
+                {
+                    1
+                }
+                lazecode_core::gitref::RefTreeEntry::Dir(_) => 2,
+                _ => 3,
             });
             let local_flat = lazecode_core::gitref::flatten_ref_tree(&local_tree, &expanded_dirs);
             let mut remote_tree = lazecode_core::gitref::build_ref_tree(&remote);
@@ -275,9 +363,6 @@ pub(super) fn draw_branch_list(
             (local, remote, tags, local_flat, remote_flat)
         }
     };
-    let local_key = branch_section_key("Local");
-    let remote_key = branch_section_key("Remote");
-    let tags_key = branch_section_key("Tags");
     let local_open = expanded_dirs.contains(&local_key);
     let remote_open = expanded_dirs.contains(&remote_key);
     let tags_open = expanded_dirs.contains(&tags_key);
@@ -312,6 +397,70 @@ pub(super) fn draw_branch_list(
                     .allocate_exact_size(Vec2::new(ui.available_width(), total_h), Sense::hover());
                 let mut y = container_rect.top();
 
+                let mut nav_items: Vec<BranchNavItem> = Vec::new();
+                nav_items.push(BranchNavItem::Section(local_key.clone()));
+                if local_open {
+                    for row_ref in local_flat.iter() {
+                        if row_ref.dir {
+                            nav_items.push(BranchNavItem::Dir {
+                                key: branch_dir_key(&row_ref.path),
+                            });
+                        } else if !row_ref.is_tag {
+                            if let Some(branch) = row_ref.branch.as_ref() {
+                                nav_items.push(BranchNavItem::Branch {
+                                    name: branch.name.clone(),
+                                    remote: false,
+                                    parent_dir: branch
+                                        .name
+                                        .rsplit_once('/')
+                                        .map(|(p, _)| branch_dir_key(p)),
+                                });
+                            }
+                        }
+                    }
+                }
+                if !remote.is_empty() {
+                    nav_items.push(BranchNavItem::Section(remote_key.clone()));
+                    if remote_open {
+                        for row_ref in remote_flat.iter() {
+                            if row_ref.dir {
+                                nav_items.push(BranchNavItem::Dir {
+                                    key: branch_dir_key(&row_ref.path),
+                                });
+                            } else if let Some(branch) = row_ref.branch.as_ref() {
+                                nav_items.push(BranchNavItem::Branch {
+                                    name: branch.name.clone(),
+                                    remote: true,
+                                    parent_dir: branch
+                                        .name
+                                        .rsplit_once('/')
+                                        .map(|(p, _)| branch_dir_key(p)),
+                                });
+                            }
+                        }
+                    }
+                }
+                if !tags.is_empty() {
+                    nav_items.push(BranchNavItem::Section(tags_key.clone()));
+                    if tags_open {
+                        for tag in tags.iter() {
+                            nav_items.push(BranchNavItem::Tag(tag.clone()));
+                        }
+                    }
+                }
+
+                let local_names: Vec<String> = local_flat
+                    .iter()
+                    .filter(|r| !r.dir && !r.is_tag)
+                    .filter_map(|r| r.branch.as_ref().map(|b| b.name.clone()))
+                    .collect();
+                let remote_names: Vec<String> = remote_flat
+                    .iter()
+                    .filter(|r| !r.dir)
+                    .filter_map(|r| r.branch.as_ref().map(|b| b.name.clone()))
+                    .collect();
+
+                let branch_cursor = rt.branch_tree_cursor.clone();
                 let tree_x = container_rect.left() + TREE_X;
                 let draw_header = |ui: &mut Ui, label: &str, key: &str, y: &mut f32| {
                     let row = Rect::from_min_size(
@@ -323,7 +472,12 @@ pub(super) fn draw_branch_list(
                         ui.scope_id().with(("refsection", key.to_string())),
                         Sense::click(),
                     );
-                    if response.hovered() {
+                    let cursor_here =
+                        branches_focused && branch_cursor.as_deref() == Some(key);
+                    if cursor_here {
+                        ui.painter()
+                            .rect_filled(row, egui::CornerRadius::same(4), selected_bg);
+                    } else if response.hovered() {
                         ui.painter()
                             .rect_filled(row, egui::CornerRadius::same(4), p.hover);
                     }
@@ -362,12 +516,18 @@ pub(super) fn draw_branch_list(
                         Pos2::new(container_rect.left() + ROW_MARGIN, *y),
                         Vec2::new(container_rect.width() - 2.0 * ROW_MARGIN, ROW_H),
                     );
+                    let dir_key = branch_dir_key(path);
                     let response = ui.interact(
                         row,
-                        ui.scope_id().with(("refdir", branch_dir_key(path))),
+                        ui.scope_id().with(("refdir", dir_key.clone())),
                         Sense::click(),
                     );
-                    if response.hovered() {
+                    let cursor_here =
+                        branches_focused && branch_cursor.as_deref() == Some(dir_key.as_str());
+                    if cursor_here {
+                        ui.painter()
+                            .rect_filled(row, egui::CornerRadius::same(4), selected_bg);
+                    } else if response.hovered() {
                         ui.painter()
                             .rect_filled(row, egui::CornerRadius::same(4), p.hover);
                     }
@@ -406,16 +566,44 @@ pub(super) fn draw_branch_list(
                     response.clicked()
                 };
 
-                // HEAD (Current Branch)：纯标签行，和 PyCharm 一样 20px。
+                // HEAD (Current Branch)：20px，点击选中当前分支并聚焦分支树。
+                let head_row = Rect::from_min_size(
+                    Pos2::new(container_rect.left() + ROW_MARGIN, y),
+                    Vec2::new(container_rect.width() - 2.0 * ROW_MARGIN, ROW_H),
+                );
+                let head_resp = ui.interact(
+                    head_row,
+                    ui.scope_id().with("ref-head-current"),
+                    Sense::click(),
+                );
+                if head_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(head_row, egui::CornerRadius::same(4), p.hover);
+                }
                 ui.painter().text(
-                    Pos2::new(container_rect.left() + HEADER_TEXT_X, y + ROW_H / 2.0),
+                    Pos2::new(container_rect.left() + HEADER_TEXT_X, head_row.center().y),
                     Align2::LEFT_CENTER,
                     "HEAD (Current Branch)",
                     FontId::proportional(12.0),
                     p.text2,
                 );
+                if head_resp.clicked() && !current.is_empty() {
+                    rt.editor_focus = None;
+                    rt.terminal_focus = None;
+                    rt.focus_list_region(
+                        model,
+                        crate::runtime::ActiveListRegion::GitBranchesTree,
+                    );
+                    model.projects[index].ref_selection = vec![current.to_string()];
+                    rt.branch_tree_cursor = Some(format!("branch:{current}"));
+                }
                 y += ROW_H;
                 if draw_header(ui, crate::tr!(model, "Local", "本地"), &local_key, &mut y) {
+                    rt.focus_list_region(
+                        model,
+                        crate::runtime::ActiveListRegion::GitBranchesTree,
+                    );
+                    rt.branch_tree_cursor = Some(local_key.clone());
                     toggle_section = Some(local_key.clone());
                 }
                 if local_open {
@@ -429,7 +617,13 @@ pub(super) fn draw_branch_list(
                                 branch_dir_expanded(&expanded_dirs, &row_ref.path),
                                 &mut y,
                             ) {
-                                toggle_dir = Some(branch_dir_key(&row_ref.path));
+                                let key = branch_dir_key(&row_ref.path);
+                                rt.focus_list_region(
+                                    model,
+                                    crate::runtime::ActiveListRegion::GitBranchesTree,
+                                );
+                                rt.branch_tree_cursor = Some(key.clone());
+                                toggle_dir = Some(key);
                             }
                         } else if row_ref.is_tag {
                             // Tags live in their own section below.
@@ -517,6 +711,7 @@ pub(super) fn draw_branch_list(
                                     model,
                                     crate::runtime::ActiveListRegion::GitBranchesTree,
                                 );
+                                rt.branch_tree_cursor = Some(format!("branch:{}", branch.name));
                                 if !model.projects[index].ref_selection.contains(&branch.name) {
                                     model.projects[index].ref_selection.clear();
                                     model.projects[index]
@@ -538,47 +733,16 @@ pub(super) fn draw_branch_list(
                                     model,
                                     crate::runtime::ActiveListRegion::GitBranchesTree,
                                 );
+                                rt.branch_tree_cursor = Some(format!("branch:{}", branch.name));
                                 let cmd = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-                                let shift = ui.input(|i| i.modifiers.shift);
-                                if cmd {
-                                    let selection = &mut model.projects[index].ref_selection;
-                                    if let Some(pos) =
-                                        selection.iter().position(|n| n == &branch.name)
-                                    {
-                                        selection.remove(pos);
-                                    } else {
-                                        selection.push(branch.name.clone());
-                                    }
-                                } else if shift && !model.projects[index].ref_selection.is_empty() {
-                                    let all_names: Vec<String> = local_flat
-                                        .iter()
-                                        .filter_map(|r| r.branch.as_ref().map(|b| b.name.clone()))
-                                        .collect();
-                                    let anchor = model.projects[index]
-                                        .ref_selection
-                                        .first()
-                                        .cloned()
-                                        .unwrap_or_else(|| branch.name.clone());
-                                    let pos1 =
-                                        all_names.iter().position(|n| n == &anchor).unwrap_or(0);
-                                    let pos2 = all_names
-                                        .iter()
-                                        .position(|n| n == &branch.name)
-                                        .unwrap_or(0);
-                                    let start = pos1.min(pos2);
-                                    let end = pos1.max(pos2);
-                                    for n in &all_names[start..=end] {
-                                        let selection = &mut model.projects[index].ref_selection;
-                                        if !selection.contains(n) {
-                                            selection.push(n.clone());
-                                        }
-                                    }
-                                } else {
-                                    model.projects[index].ref_selection.clear();
-                                    model.projects[index]
-                                        .ref_selection
-                                        .push(branch.name.clone());
-                                }
+                                let shift_mod = ui.input(|i| i.modifiers.shift);
+                                update_ref_selection_click(
+                                    &mut model.projects[index].ref_selection,
+                                    &local_names,
+                                    &branch.name,
+                                    cmd,
+                                    shift_mod,
+                                );
                             }
                             if response.double_clicked() {
                                 model.queue(Command::CheckoutBranch(branch.name.clone()));
@@ -592,6 +756,11 @@ pub(super) fn draw_branch_list(
                 if !remote.is_empty()
                     && draw_header(ui, crate::tr!(model, "Remote", "远程"), &remote_key, &mut y)
                 {
+                    rt.focus_list_region(
+                        model,
+                        crate::runtime::ActiveListRegion::GitBranchesTree,
+                    );
+                    rt.branch_tree_cursor = Some(remote_key.clone());
                     toggle_section = Some(remote_key.clone());
                 }
                 if remote_open && !remote.is_empty() {
@@ -605,7 +774,13 @@ pub(super) fn draw_branch_list(
                                 branch_dir_expanded(&expanded_dirs, &row_ref.path),
                                 &mut y,
                             ) {
-                                toggle_dir = Some(branch_dir_key(&row_ref.path));
+                                let key = branch_dir_key(&row_ref.path);
+                                rt.focus_list_region(
+                                    model,
+                                    crate::runtime::ActiveListRegion::GitBranchesTree,
+                                );
+                                rt.branch_tree_cursor = Some(key.clone());
+                                toggle_dir = Some(key);
                             }
                         } else if let Some(branch) = row_ref.branch.as_ref() {
                             let row = Rect::from_min_size(
@@ -669,6 +844,7 @@ pub(super) fn draw_branch_list(
                                     model,
                                     crate::runtime::ActiveListRegion::GitBranchesTree,
                                 );
+                                rt.branch_tree_cursor = Some(format!("branch:{}", branch.name));
                                 if !model.projects[index].ref_selection.contains(&branch.name) {
                                     model.projects[index].ref_selection.clear();
                                     model.projects[index]
@@ -688,22 +864,19 @@ pub(super) fn draw_branch_list(
                                     model,
                                     crate::runtime::ActiveListRegion::GitBranchesTree,
                                 );
+                                rt.branch_tree_cursor = Some(format!("branch:{}", branch.name));
                                 let cmd = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-                                if cmd {
-                                    let selection = &mut model.projects[index].ref_selection;
-                                    if let Some(pos) =
-                                        selection.iter().position(|n| n == &branch.name)
-                                    {
-                                        selection.remove(pos);
-                                    } else {
-                                        selection.push(branch.name.clone());
-                                    }
-                                } else {
-                                    model.projects[index].ref_selection.clear();
-                                    model.projects[index]
-                                        .ref_selection
-                                        .push(branch.name.clone());
-                                }
+                                let shift_mod = ui.input(|i| i.modifiers.shift);
+                                update_ref_selection_click(
+                                    &mut model.projects[index].ref_selection,
+                                    &remote_names,
+                                    &branch.name,
+                                    cmd,
+                                    shift_mod,
+                                );
+                            }
+                            if response.double_clicked() {
+                                model.queue(Command::CheckoutBranch(branch.name.clone()));
                             }
                             y += ROW_H;
                         }
@@ -714,6 +887,11 @@ pub(super) fn draw_branch_list(
                 if !tags.is_empty()
                     && draw_header(ui, crate::tr!(model, "Tags", "标签"), &tags_key, &mut y)
                 {
+                    rt.focus_list_region(
+                        model,
+                        crate::runtime::ActiveListRegion::GitBranchesTree,
+                    );
+                    rt.branch_tree_cursor = Some(tags_key.clone());
                     toggle_section = Some(tags_key.clone());
                 }
                 if tags_open && !tags.is_empty() {
@@ -738,13 +916,17 @@ pub(super) fn draw_branch_list(
                         }
                         // Tag rows share the folder/current-branch icon column.
                         let shift = 0.0;
+                        let tag_fav = model.is_favorite_branch(
+                            &favorite_root,
+                            &lazecode_core::gitref::tag_favorite_key(tag),
+                        );
                         paint_icon(
                             ui.painter(),
                             Rect::from_center_size(
                                 Pos2::new(tree_x + ICON_COL + shift, row.center().y),
                                 Vec2::splat(12.0),
                             ),
-                            Icon::Tag,
+                            if tag_fav { Icon::Star } else { Icon::Tag },
                             p.amber,
                         );
                         ui.painter().text(
@@ -761,14 +943,29 @@ pub(super) fn draw_branch_list(
                                 model,
                                 crate::runtime::ActiveListRegion::GitBranchesTree,
                             );
-                            model.projects[index].ref_selection = vec![tag.clone()];
+                            rt.branch_tree_cursor = Some(format!("tag:{tag}"));
+                            let cmd = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+                            let shift_mod = ui.input(|i| i.modifiers.shift);
+                            update_ref_selection_click(
+                                &mut model.projects[index].ref_selection,
+                                &tags,
+                                tag,
+                                cmd,
+                                shift_mod,
+                            );
+                        }
+                        if response.double_clicked() {
+                            model.queue(Command::CheckoutRevision(tag.clone()));
                         }
                         if response.secondary_clicked() {
                             rt.focus_list_region(
                                 model,
                                 crate::runtime::ActiveListRegion::GitBranchesTree,
                             );
-                            model.projects[index].ref_selection = vec![tag.clone()];
+                            rt.branch_tree_cursor = Some(format!("tag:{tag}"));
+                            if !model.projects[index].ref_selection.contains(tag) {
+                                model.projects[index].ref_selection = vec![tag.clone()];
+                            }
                             let anchor = ui
                                 .input(|i| i.pointer.hover_pos())
                                 .map(|p| Rect::from_min_size(p, Vec2::splat(1.0)))
@@ -776,6 +973,97 @@ pub(super) fn draw_branch_list(
                             open_tag = Some((tag.clone(), anchor));
                         }
                         y += ROW_H;
+                    }
+                }
+
+                // Keyboard navigation (↑/↓/Home/End/←/→/Enter/F2) for branch tree.
+                if !nav_items.is_empty() && crate::list_nav::keys_free(ui, model, rt) {
+                    let cur_idx = rt
+                        .branch_tree_cursor
+                        .as_deref()
+                        .and_then(|key| nav_items.iter().position(|n| n.cursor_key() == key))
+                        .or_else(|| {
+                            model.projects[index].ref_selection.first().and_then(|sel| {
+                                nav_items.iter().position(|n| match n {
+                                    BranchNavItem::Branch { name, .. } => name == sel,
+                                    BranchNavItem::Tag(t) => t == sel,
+                                    _ => false,
+                                })
+                            })
+                        });
+                    if let Some(mv) =
+                        crate::list_nav::focused_or_hovered_move(ui, rows_rect, branches_focused)
+                    {
+                        if let Some(next) = crate::list_nav::stepped(cur_idx, nav_items.len(), mv)
+                        {
+                            rt.focus_list_region(
+                                model,
+                                crate::runtime::ActiveListRegion::GitBranchesTree,
+                            );
+                            let item = &nav_items[next];
+                            rt.branch_tree_cursor = Some(item.cursor_key());
+                            match item {
+                                BranchNavItem::Branch { name, .. } => {
+                                    model.projects[index].ref_selection = vec![name.clone()];
+                                }
+                                BranchNavItem::Tag(tag) => {
+                                    model.projects[index].ref_selection = vec![tag.clone()];
+                                }
+                                BranchNavItem::Section(_) | BranchNavItem::Dir { .. } => {}
+                            }
+                        }
+                    } else if branches_focused {
+                        let left = ui.input(|i| i.key_pressed(egui::Key::ArrowLeft));
+                        let right = ui.input(|i| i.key_pressed(egui::Key::ArrowRight));
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let f2 = ui.input(|i| i.key_pressed(egui::Key::F2));
+                        if let Some(idx) = cur_idx {
+                            match &nav_items[idx] {
+                                BranchNavItem::Section(key) | BranchNavItem::Dir { key } => {
+                                    let is_open = expanded_dirs.contains(key);
+                                    if (left && is_open) || (right && !is_open) || enter {
+                                        if matches!(&nav_items[idx], BranchNavItem::Section(_)) {
+                                            toggle_section = Some(key.clone());
+                                        } else {
+                                            toggle_dir = Some(key.clone());
+                                        }
+                                    } else if right && is_open && idx + 1 < nav_items.len() {
+                                        let next = &nav_items[idx + 1];
+                                        rt.branch_tree_cursor = Some(next.cursor_key());
+                                        if let BranchNavItem::Branch { name, .. } = next {
+                                            model.projects[index].ref_selection =
+                                                vec![name.clone()];
+                                        } else if let BranchNavItem::Tag(t) = next {
+                                            model.projects[index].ref_selection = vec![t.clone()];
+                                        }
+                                    }
+                                }
+                                BranchNavItem::Branch {
+                                    name,
+                                    remote,
+                                    parent_dir,
+                                } => {
+                                    if left {
+                                        if let Some(dir_key) = parent_dir {
+                                            rt.branch_tree_cursor = Some(dir_key.clone());
+                                        }
+                                    } else if enter {
+                                        model.queue(Command::CheckoutBranch(name.clone()));
+                                    } else if f2 && !*remote {
+                                        rt.dialog = crate::runtime::DialogState::RenameBranch {
+                                            from: name.clone(),
+                                            value: name.clone(),
+                                            error: None,
+                                        };
+                                    }
+                                }
+                                BranchNavItem::Tag(tag) => {
+                                    if enter {
+                                        model.queue(Command::CheckoutRevision(tag.clone()));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             });

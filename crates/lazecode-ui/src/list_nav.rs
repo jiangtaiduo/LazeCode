@@ -27,6 +27,15 @@ pub(crate) fn hovered_move(ui: &Ui, area: Rect) -> Option<ListMove> {
     read(ui, false)
 }
 
+/// A move for a list in the main window: accepts arrows when the list region
+/// owns keyboard focus OR when the pointer hovers over `area`.
+pub(crate) fn focused_or_hovered_move(ui: &Ui, area: Rect, focused: bool) -> Option<ListMove> {
+    if ui.ctx().text_edit_focused() || (!focused && !ui.rect_contains_pointer(area)) {
+        return None;
+    }
+    read(ui, false)
+}
+
 /// A move for a modal dialog list: the dialog owns the keyboard, so only a
 /// focused text field suppresses it.
 pub(crate) fn modal_move(ui: &Ui) -> Option<ListMove> {

@@ -35,6 +35,7 @@ pub(super) fn finish_dialog(
                 ..
             } => {
                 let value = value.trim().to_string();
+                let zh = model.settings.language.is_zh();
                 if value.is_empty() {
                     rt.dialog = DialogState::NewBranch {
                         value,
@@ -43,6 +44,16 @@ pub(super) fn finish_dialog(
                         error: Some(
                             crate::tr!(model, "Enter a branch name", "请输入分支名").to_string(),
                         ),
+                    };
+                    close = true;
+                } else if let Some(reason) =
+                    super::branch::invalid_branch_name_reason(&value, zh)
+                {
+                    rt.dialog = DialogState::NewBranch {
+                        value,
+                        start_point: start_point.clone(),
+                        checkout: *checkout,
+                        error: Some(reason.to_string()),
                     };
                     close = true;
                 } else {
@@ -136,7 +147,16 @@ pub(super) fn finish_dialog(
                     };
                     close = true;
                 } else {
-                    model.queue(Command::CheckoutBranch(value));
+                    let is_local_branch = model.active_project().is_some_and(|p| {
+                        p.branches
+                            .iter()
+                            .any(|b| !b.remote && b.name == value)
+                    });
+                    if is_local_branch {
+                        model.queue(Command::CheckoutBranch(value));
+                    } else {
+                        model.queue(Command::CheckoutRevision(value));
+                    }
                     close = true;
                 }
             }
@@ -278,6 +298,7 @@ pub(super) fn finish_dialog(
             DialogState::NewTag {
                 commit: commit_hint,
                 value,
+                message,
                 ..
             } => {
                 let name = value.trim().to_string();
@@ -285,14 +306,17 @@ pub(super) fn finish_dialog(
                     rt.dialog = DialogState::NewTag {
                         commit: commit_hint.clone(),
                         value: value.clone(),
+                        message: message.clone(),
                         error: Some(
                             crate::tr!(model, "Enter a tag name", "请输入标签名").to_string(),
                         ),
                     };
                 } else {
+                    let msg = message.trim();
                     model.queue(Command::CreateTag {
                         name,
                         commit: commit_hint.clone(),
+                        message: (!msg.is_empty()).then(|| msg.to_string()),
                     });
                     close = true;
                 }
@@ -515,6 +539,14 @@ pub(super) fn finish_dialog(
                         error: None,
                         loaded: false,
                     };
+                }
+                close = true;
+            }
+            DialogState::ConfirmDropStash { stash } => {
+                if let Some(name) = stash {
+                    model.queue(Command::StashDrop(name.clone()));
+                } else {
+                    model.queue(Command::StashClear);
                 }
                 close = true;
             }

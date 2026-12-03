@@ -139,12 +139,12 @@ pub(super) fn draw_stash_entry_menu(
         }
         Some(3) => {
             if let Some(stash) = stash {
-                model.queue(Command::StashDrop(stash));
+                rt.dialog = crate::runtime::DialogState::ConfirmDropStash { stash: Some(stash) };
             }
             close = true;
         }
         Some(4) => {
-            model.queue(Command::StashClear);
+            rt.dialog = crate::runtime::DialogState::ConfirmDropStash { stash: None };
             close = true;
         }
         Some(5) => {
@@ -448,7 +448,7 @@ pub(super) fn draw_shelf_context_menu(
                     name: name.clone(),
                     files,
                     target: None,
-                    new_name: name.clone(),
+                    new_name: String::new(),
                     error: None,
                 };
             }

@@ -805,3 +805,449 @@ fn shelf_rename_is_enabled_when_the_shelf_has_files() {
     ]));
     assert!(!lazecode_ui::overlays::shelf_rename_enabled(&[]));
 }
+
+fn frame_with_output(
+    ctx: &egui::Context,
+    model: &mut AppModel,
+    rt: &mut UiRuntime,
+    events: Vec<Event>,
+    t: f64,
+) -> egui::FullOutput {
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H));
+    let mut viewports = egui::ViewportIdMap::default();
+    viewports.insert(
+        ViewportId::ROOT,
+        ViewportInfo {
+            native_pixels_per_point: Some(SCALE),
+            inner_rect: Some(rect),
+            outer_rect: Some(rect),
+            focused: Some(true),
+            ..Default::default()
+        },
+    );
+    let mut output = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(rect),
+            viewports,
+            time: Some(t),
+            events,
+            ..Default::default()
+        },
+        |ui| {
+            lazecode_ui::app_ui::draw(ui, model, rt);
+        },
+    );
+    output.textures_delta.clear();
+    output
+}
+
+fn find_text_rect(output: &egui::FullOutput, needle: &str) -> Option<Rect> {
+    fn walk(shape: &egui::Shape, needle: &str) -> Option<Rect> {
+        match shape {
+            egui::Shape::Text(text) => {
+                if text.galley.text() == needle {
+                    let b = text.visual_bounding_rect();
+                    Some(if b.width() > 0.0 && b.height() > 0.0 {
+                        b
+                    } else {
+                        Rect::from_min_size(text.pos, Vec2::new(40.0, 14.0))
+                    })
+                } else {
+                    None
+                }
+            }
+            egui::Shape::Vec(list) => list.iter().rev().find_map(|s| walk(s, needle)),
+            _ => None,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|clipped| walk(&clipped.shape, needle))
+}
+
+#[test]
+fn branch_menu_tag_opens_submenu_and_executes_pycharm_actions() {
+    let (settings, mut app, _root) =
+        git_project("branch-menu-tags", &[("a.rs", "a\n")], Vec::new(), Vec::new());
+    app.projects[0].branches = vec![lazecode_git::BranchInfo {
+        name: "main".to_string(),
+        full_name: "refs/heads/main".to_string(),
+        remote: false,
+        current: true,
+        target: "0000".to_string(),
+        tracking: None,
+        ahead: 0,
+        behind: 0,
+    }];
+    app.projects[0].tags = vec!["v0.4.9".to_string(), "v0.4.10".to_string()];
+    app.projects[0].remotes = vec![lazecode_git::RemoteInfo {
+        name: "origin".to_string(),
+        url: "https://example.com/repo.git".to_string(),
+    }];
+
+    let mut rt = UiRuntime::default();
+    rt.open_menu(
+        MenuKind::Branch,
+        Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(4.0)),
+        None,
+    );
+    let ctx = egui::Context::default();
+    lazecode_ui::install_fonts(&ctx, &settings);
+
+    let out = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.5);
+    let tag_rect = find_text_rect(&out, "v0.4.10").expect("v0.4.10 tag visible");
+    let tag_click = Pos2::new(tag_rect.center().x + 20.0, tag_rect.center().y);
+
+    // Hovering a tag row alone must NOT auto-open its submenu; clicking opens it.
+    let hover_out = frame_with_output(&ctx, &mut app, &mut rt, pointer(tag_click), 0.55);
+    assert!(
+        find_text_rect(&hover_out, "Show Diff with Working Tree").is_none(),
+        "hovering tag row must not auto-open submenu"
+    );
+    let sub_out = frame_with_output(&ctx, &mut app, &mut rt, click(tag_click, Modifiers::NONE), 0.6);
+    assert!(
+        app.commands.is_empty(),
+        "clicking tag row must open submenu instead of checking out immediately"
+    );
+    assert!(rt.menu.is_some(), "branch menu stays open when submenu opens");
+    assert!(find_text_rect(&sub_out, "Checkout").is_some());
+    assert!(find_text_rect(&sub_out, "Show Diff with Working Tree").is_some());
+    assert!(find_text_rect(&sub_out, "Merge 'v0.4.10' into 'main'").is_some());
+    assert!(find_text_rect(&sub_out, "Push to origin").is_some());
+    let delete_rect = find_text_rect(&sub_out, "Delete").expect("Delete submenu item");
+
+    // Clicking "Push to origin" queues PushTag.
+    let push_rect = find_text_rect(&sub_out, "Push to origin").expect("Push to origin");
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(push_rect.center()), 0.65);
+    let _ = frame_with_output(
+        &ctx,
+        &mut app,
+        &mut rt,
+        click(push_rect.center(), Modifiers::NONE),
+        0.7,
+    );
+    assert!(
+        matches!(
+            app.commands.as_slice(),
+            [Command::PushTag { remote, tag }] if remote == "origin" && tag == "v0.4.10"
+        ),
+        "unexpected commands: {:?}",
+        app.commands
+    );
+
+    // Re-open, open submenu on v0.4.10, and click Delete.
+    app.commands.clear();
+    rt.open_menu(
+        MenuKind::Branch,
+        Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(4.0)),
+        None,
+    );
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.75);
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(tag_click), 0.8);
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, click(tag_click, Modifiers::NONE), 0.85);
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(delete_rect.center()), 0.9);
+    let _ = frame_with_output(
+        &ctx,
+        &mut app,
+        &mut rt,
+        click(delete_rect.center(), Modifiers::NONE),
+        0.95,
+    );
+    assert!(
+        matches!(app.commands.as_slice(), [Command::DeleteTag(tag)] if tag == "v0.4.10"),
+        "unexpected delete commands: {:?}",
+        app.commands
+    );
+}
+
+#[test]
+fn branch_menu_tag_star_toggles_favorite_and_sorts_first() {
+    let (settings, mut app, _root) =
+        git_project("branch-menu-star", &[("a.rs", "a\n")], Vec::new(), Vec::new());
+    let fav_root = app.projects[0].root.clone();
+    app.projects[0].branches = vec![lazecode_git::BranchInfo {
+        name: "main".to_string(),
+        full_name: "refs/heads/main".to_string(),
+        remote: false,
+        current: true,
+        target: "0000".to_string(),
+        tracking: None,
+        ahead: 0,
+        behind: 0,
+    }];
+    app.projects[0].tags = vec!["v0.4.9".to_string(), "v0.4.10".to_string()];
+
+    let mut rt = UiRuntime::default();
+    rt.open_menu(
+        MenuKind::Branch,
+        Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(4.0)),
+        None,
+    );
+    let ctx = egui::Context::default();
+    lazecode_ui::install_fonts(&ctx, &settings);
+
+    let out = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.5);
+    let v9 = find_text_rect(&out, "v0.4.9").expect("v0.4.9 visible");
+    let v10 = find_text_rect(&out, "v0.4.10").expect("v0.4.10 visible");
+    assert!(v9.top() < v10.top(), "v0.4.9 initially precedes v0.4.10");
+
+    // Star hitbox sits 10px from menu row left edge (menu left=100 + 6 pad + 10 = 116).
+    let star_pos = Pos2::new(116.0, v10.center().y);
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(star_pos), 0.55);
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, click(star_pos, Modifiers::NONE), 0.6);
+    let out3 = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.65);
+
+    assert!(rt.menu.is_some(), "starring must keep the branch popup open");
+    assert!(app.commands.is_empty(), "starring must not queue checkout");
+    assert!(
+        app.is_favorite_branch(&fav_root, &lazecode_core::gitref::tag_favorite_key("v0.4.10")),
+        "v0.4.10 must be marked as a favorite tag"
+    );
+    let v9_after = find_text_rect(&out3, "v0.4.9").expect("v0.4.9 after star");
+    let v10_after = find_text_rect(&out3, "v0.4.10").expect("v0.4.10 after star");
+    assert!(
+        v10_after.top() < v9_after.top(),
+        "favorite tag v0.4.10 must sort above v0.4.9"
+    );
+}
+
+#[test]
+fn branch_menu_keyboard_escape_closes_submenu_before_main_menu() {
+    let (settings, mut app, _root) =
+        git_project("branch-menu-esc", &[("a.rs", "a\n")], Vec::new(), Vec::new());
+    app.projects[0].branches = vec![lazecode_git::BranchInfo {
+        name: "main".to_string(),
+        full_name: "refs/heads/main".to_string(),
+        remote: false,
+        current: true,
+        target: "0000".to_string(),
+        tracking: None,
+        ahead: 0,
+        behind: 0,
+    }];
+    app.projects[0].tags = vec!["v0.4.10".to_string()];
+
+    let mut rt = UiRuntime::default();
+    rt.open_menu(
+        MenuKind::Branch,
+        Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(4.0)),
+        None,
+    );
+    let ctx = egui::Context::default();
+    lazecode_ui::install_fonts(&ctx, &settings);
+
+    let out = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.5);
+    let tag_rect = find_text_rect(&out, "v0.4.10").expect("v0.4.10 visible");
+    let tag_click = Pos2::new(tag_rect.center().x + 20.0, tag_rect.center().y);
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(tag_click), 0.55);
+    let sub_out = frame_with_output(&ctx, &mut app, &mut rt, click(tag_click, Modifiers::NONE), 0.6);
+    assert!(find_text_rect(&sub_out, "Checkout").is_some());
+
+    // First Escape closes only the cascade submenu.
+    let after_first_esc = frame_with_output(&ctx, &mut app, &mut rt, key(Key::Escape), 0.65);
+    assert!(rt.menu.is_some(), "main branch menu must remain open after first Escape");
+    assert!(
+        find_text_rect(&after_first_esc, "Show Diff with Working Tree").is_none(),
+        "submenu must close on first Escape"
+    );
+
+    // Second Escape closes the main branch menu.
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, key(Key::Escape), 0.7);
+    assert!(rt.menu.is_none(), "main branch menu must close on second Escape");
+}
+
+#[test]
+fn amend_checkbox_queues_amend_commit_even_on_clean_tree() {
+    let (settings, mut app, _root) = git_project(
+        "amend-clean",
+        &[("a.rs", "a\n")],
+        Vec::new(),
+        Vec::new(),
+    );
+    app.projects[0]
+        .active_worktree_mut()
+        .git
+        .as_mut()
+        .expect("git snapshot")
+        .head = Some(lazecode_git::HeadInfo {
+        id: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        short: "0123456".to_string(),
+        message: "Initial commit".to_string(),
+        author: "Tester".to_string(),
+        time: 1_700_000_000,
+    });
+    app.ui.sidebar_visible = true;
+    app.ui.sidebar_view = SidebarView::Git;
+    let mut rt = UiRuntime::default();
+    rt.commit_tab = CommitTab::Commit;
+    let ctx = egui::Context::default();
+    lazecode_ui::install_fonts(&ctx, &settings);
+
+    let out = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.5);
+    let amend_btn = find_text_rect(&out, "Amend last commit")
+        .expect("clean tree shows Amend last commit button");
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(amend_btn.center()), 0.55);
+    let _ = frame_with_output(
+        &ctx,
+        &mut app,
+        &mut rt,
+        click(amend_btn.center(), Modifiers::NONE),
+        0.6,
+    );
+    assert!(app.projects[0].amend, "clicking Amend last commit sets amend=true");
+
+    app.projects[0].commit_message = "amended message".to_string();
+    let out2 = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.65);
+    let commit_btn = find_text_rect(&out2, "Commit").expect("Commit button visible in amend mode");
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(commit_btn.center()), 0.7);
+    let _ = frame_with_output(
+        &ctx,
+        &mut app,
+        &mut rt,
+        click(commit_btn.center(), Modifiers::NONE),
+        0.75,
+    );
+    assert!(
+        app.commands.iter().any(|c| matches!(c, Command::Commit)),
+        "Amend on clean tree must queue Command::Commit; got {:?}",
+        app.commands
+    );
+}
+
+#[test]
+fn stash_drop_requires_confirmation_dialog() {
+    let (settings, mut app, root) =
+        git_project("stash-drop", &[("a.rs", "a\n")], Vec::new(), Vec::new());
+    let mut rt = UiRuntime::default();
+    rt.stash_loaded = Some(root);
+    rt.stash_entries = vec![lazecode_git::StashEntry {
+        name: "stash@{0}".to_string(),
+        subject: "WIP on main".to_string(),
+        branch: Some("main".to_string()),
+    }];
+    rt.open_menu(
+        MenuKind::StashEntryMenu { project: 0 },
+        Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(4.0)),
+        Some("stash@{0}".to_string()),
+    );
+    let ctx = egui::Context::default();
+    lazecode_ui::install_fonts(&ctx, &settings);
+
+    let out = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.5);
+    let drop_item = find_text_rect(&out, "Drop").expect("Drop menu item visible");
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(drop_item.center()), 0.55);
+    let out2 = frame_with_output(
+        &ctx,
+        &mut app,
+        &mut rt,
+        click(drop_item.center(), Modifiers::NONE),
+        0.6,
+    );
+    assert!(
+        app.commands.is_empty(),
+        "Drop must not execute before confirmation; got {:?}",
+        app.commands
+    );
+    assert!(
+        matches!(
+            &rt.dialog,
+            DialogState::ConfirmDropStash { stash: Some(s) } if s == "stash@{0}"
+        ),
+        "Drop must open ConfirmDropStash dialog"
+    );
+
+    let confirm_btn = find_text_rect(&out2, "Drop").expect("Confirm Drop button visible");
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(confirm_btn.center()), 0.65);
+    let _ = frame_with_output(
+        &ctx,
+        &mut app,
+        &mut rt,
+        click(confirm_btn.center(), Modifiers::NONE),
+        0.7,
+    );
+    assert!(
+        matches!(app.commands.as_slice(), [Command::StashDrop(s)] if s == "stash@{0}"),
+        "Confirming dialog must queue Command::StashDrop; got {:?}",
+        app.commands
+    );
+}
+
+#[test]
+fn palette_scrolls_beyond_initial_viewport() {
+    let (settings, mut app) = many_files_project("palette-scroll");
+    let mut rt = UiRuntime::default();
+    rt.open_palette();
+    app.ui.command_palette_open = true;
+    let ctx = egui::Context::default();
+    lazecode_ui::install_fonts(&ctx, &settings);
+
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.35);
+    let _ = frame_with_output(
+        &ctx,
+        &mut app,
+        &mut rt,
+        vec![Event::Text("txt".to_string())],
+        0.4,
+    );
+    let mut last_out = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.45);
+    for step in 0..16 {
+        let t = 0.5 + step as f64 * 0.05;
+        last_out = frame_with_output(&ctx, &mut app, &mut rt, key(Key::ArrowDown), t);
+    }
+    let scrolled_out = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 1.5);
+    let _ = last_out;
+    // Row 16 (f16.txt) is well past the old fixed viewport cap (~9 rows) and must now be rendered.
+    assert!(
+        find_text_rect(&scrolled_out, "f16.txt").is_some(),
+        "scrolled palette item f16.txt must be visible in viewport"
+    );
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, key(Key::Enter), 1.6);
+    assert!(
+        app.projects[0]
+            .tabs
+            .iter()
+            .any(|tab| tab.title() == "f16.txt"),
+        "Enter on scrolled palette row must open f16.txt"
+    );
+}
+
+#[test]
+fn tree_expand_all_expands_only_target_subtree() {
+    let (settings, mut app) = tree_project(
+        "expand-subtree",
+        &[
+            ("dir_a/sub_a/a.rs", "a\n"),
+            ("dir_b/sub_b/b.rs", "b\n"),
+        ],
+    );
+    app.projects[0].expanded.clear();
+    let mut rt = UiRuntime::default();
+    rt.open_menu(
+        MenuKind::TreeContext {
+            project: 0,
+            is_dir: true,
+        },
+        Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(4.0)),
+        Some("dir_a".to_string()),
+    );
+    let ctx = egui::Context::default();
+    lazecode_ui::install_fonts(&ctx, &settings);
+
+    let out = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.5);
+    let expand_item = find_text_rect(&out, "Expand All").expect("Expand All menu item visible");
+    let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(expand_item.center()), 0.55);
+    let _ = frame_with_output(
+        &ctx,
+        &mut app,
+        &mut rt,
+        click(expand_item.center(), Modifiers::NONE),
+        0.6,
+    );
+
+    assert!(app.projects[0].expanded.contains(Path::new("dir_a")));
+    assert!(app.projects[0].expanded.contains(Path::new("dir_a/sub_a")));
+    assert!(!app.projects[0].expanded.contains(Path::new("dir_b")));
+    assert!(!app.projects[0].expanded.contains(Path::new("dir_b/sub_b")));
+}

@@ -2178,4 +2178,72 @@ mod tests {
             } if path == "a.txt" && ours == "ours" && theirs == "theirs" && worktree == "worktree"
         ));
     }
+
+    #[test]
+    fn git_refreshed_after_external_commit_clears_open_worktree_diff() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        git_ok(&root_path, &["init", "-b", "main"]);
+        git_ok(&root_path, &["config", "user.email", "test@example.com"]);
+        git_ok(&root_path, &["config", "user.name", "Tester"]);
+        std::fs::write(root_path.join("a.txt"), "one\n").unwrap();
+        git_ok(&root_path, &["add", "a.txt"]);
+        git_ok(&root_path, &["commit", "-m", "initial"]);
+
+        // Modify a.txt and open its Working Tree Diff tab.
+        std::fs::write(root_path.join("a.txt"), "one\ntwo\n").unwrap();
+        let (mut model, mut runtime, mut queue) = open_command_model(&root_path);
+        queue.refresh_git(root_path.clone(), None);
+        let snap1 = queue
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        queue.apply(&mut model, &mut runtime, snap1);
+
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::OpenDiff("a.txt".into()),
+        );
+        let tab_id = model.projects[0].active_tab.expect("diff tab opened");
+        let before = match &model.projects[0].tab_by_id(tab_id).unwrap().kind {
+            TabKind::Diff(d) => d.diff.as_ref().expect("initial diff loaded").clone(),
+            _ => panic!("expected diff tab"),
+        };
+        assert!(!before.diff.hunks.is_empty(), "initial diff must show hunks");
+
+        // Commit externally and run a git refresh: open worktree diff must reload & clear.
+        git_ok(&root_path, &["add", "a.txt"]);
+        git_ok(&root_path, &["commit", "-m", "commit all"]);
+        queue.refresh_git(root_path.clone(), None);
+        let snap2 = queue
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        queue.apply(&mut model, &mut runtime, snap2);
+        assert!(
+            queue.in_flight.iter().any(|k| k.starts_with("diff:")),
+            "GitRefreshed must re-request stale open worktree diff tabs"
+        );
+        while queue.has_in_flight() {
+            let reloaded = queue
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            queue.apply(&mut model, &mut runtime, reloaded);
+        }
+
+        let after = match &model.projects[0].tab_by_id(tab_id).unwrap().kind {
+            TabKind::Diff(d) => d.diff.as_ref().expect("reloaded diff").clone(),
+            _ => panic!("expected diff tab"),
+        };
+        assert!(
+            after.diff.hunks.is_empty(),
+            "committed worktree diff must clear hunks"
+        );
+        assert_eq!(after.diff.additions, 0);
+        assert_eq!(after.diff.deletions, 0);
+        let _ = std::fs::remove_dir_all(&root_path);
+    }
 }

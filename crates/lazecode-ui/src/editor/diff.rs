@@ -837,11 +837,19 @@ pub(super) fn draw_diff(
     if !has_hunks || rows.is_empty() {
         let empty = match &diff_source {
             DiffSource::Worktree { .. } => {
-                crate::tr!(
-                    model,
-                    "This file has no uncommitted changes",
-                    "该文件没有未提交的改动"
-                )
+                if model.projects[index].changes().is_empty() {
+                    crate::tr!(
+                        model,
+                        "Working tree clean — no uncommitted changes",
+                        "工作区干净 — 没有未提交的改动"
+                    )
+                } else {
+                    crate::tr!(
+                        model,
+                        "This file has no uncommitted changes",
+                        "该文件没有未提交的改动"
+                    )
+                }
             }
             DiffSource::Index { .. } => {
                 crate::tr!(

@@ -1,5 +1,7 @@
 //! Job completion handling: apply each `JobResult` to the model/runtime.
 
+use std::path::Path;
+
 use super::*;
 
 impl JobQueue {
@@ -113,29 +115,23 @@ impl JobQueue {
             }
             JobResult::GitRefreshed { root, result } => {
                 let mut local_compare = None;
+                let mut state_changed = false;
                 if let Some(project) = model.project_mut_for_git_root(&root) {
                     let worktree_index = project
                         .worktrees
                         .iter()
                         .position(|worktree| worktree.path == root);
-                    let old_head = worktree_index.and_then(|index| {
-                        project.worktrees[index].git.as_ref().map(|git| {
-                            (
-                                git.head.as_ref().map(|head| head.id.clone()),
-                                git.branch.clone(),
-                            )
-                        })
-                    });
+                    let old_fp = worktree_index
+                        .and_then(|index| project.worktrees[index].git.as_ref())
+                        .map(git_diff_fingerprint);
+                    let old_head = old_fp.as_ref().map(|(head, branch, _)| (head.clone(), branch.clone()));
                     let query = project.log_query.clone();
                     project.apply_git_snapshot(&root, result);
-                    let new_head = worktree_index.and_then(|index| {
-                        project.worktrees[index].git.as_ref().map(|git| {
-                            (
-                                git.head.as_ref().map(|head| head.id.clone()),
-                                git.branch.clone(),
-                            )
-                        })
-                    });
+                    let new_fp = worktree_index
+                        .and_then(|index| project.worktrees[index].git.as_ref())
+                        .map(git_diff_fingerprint);
+                    let new_head = new_fp.as_ref().map(|(head, branch, _)| (head.clone(), branch.clone()));
+                    state_changed = old_fp != new_fp;
                     if old_head != new_head {
                         self.refresh_log(root.clone(), query, 0);
                         self.refresh_branches(root.clone());
@@ -147,6 +143,9 @@ impl JobQueue {
                             .filter(|session| session.local)
                             .map(|session| session.from.clone());
                     }
+                }
+                if state_changed {
+                    self.refresh_open_local_diffs(model, &root, None);
                 }
                 if let Some(commit) = local_compare {
                     if let Some(session) = model
@@ -599,10 +598,6 @@ impl JobQueue {
                     self.refresh_log(root.clone(), log_query, 0);
                     self.refresh_branches(root.clone());
                     let project = &mut model.projects[index];
-                    // Hunk stage/rollback, staging a file or a commit all
-                    // change what a worktree diff should show. Re-request
-                    // those tabs instead of leaving the pre-op diff painted.
-                    let mut stale_diffs = Vec::new();
                     // Sequencer/conflict state follows every git op, but only
                     // the checkout that actually ran the operation owns it.
                     let active_checkout = project.active_root() == root;
@@ -652,35 +647,10 @@ impl JobQueue {
                             }
                         }
                     }
-                    for tab in &project.tabs {
-                        if tab.worktree != root {
-                            continue;
-                        }
-                        if let TabKind::Diff(diff) = &tab.kind {
-                            if matches!(
-                                diff.source,
-                                DiffSource::Worktree { .. }
-                                    | DiffSource::Index { .. }
-                                    | DiffSource::CompareWithLocal { .. }
-                            ) {
-                                stale_diffs.push(diff.source.clone());
-                            }
-                        }
-                    }
-                    for source in stale_diffs {
-                        if let Some(project) = model.project_mut_for_git_root(&root) {
-                            if let Some(tab) = project.tabs.iter_mut().find(|tab| {
-                                tab.worktree == root
-                                    && matches!(&tab.kind, TabKind::Diff(diff) if diff.source == source)
-                            }) {
-                                if let TabKind::Diff(diff) = &mut tab.kind {
-                                    diff.loading = true;
-                                    diff.error = None;
-                                }
-                            }
-                        }
-                        self.diff_source(root.clone(), source);
-                    }
+                    // Hunk stage/rollback, staging a file or a commit all
+                    // change what a worktree diff should show. Re-request
+                    // those tabs instead of leaving the pre-op diff painted.
+                    self.refresh_open_local_diffs(model, &root, None);
                     if let Some(commit) = local_compare {
                         if let Some(project) = model.project_mut_for_git_root(&root) {
                             if let Some(session) = project.compare_session.as_mut() {
@@ -738,9 +708,10 @@ impl JobQueue {
                     if pending.data.disk_stamp == expected_stamp {
                         pending.data.disk_stamp = wrote_stamp;
                     }
-                    self.dispatch_save(pending.root, path, pending.data, pending.revision);
+                    self.dispatch_save(pending.root, path.clone(), pending.data, pending.revision);
                 }
                 if saved {
+                    self.refresh_open_local_diffs(model, &root, Some(&path));
                     let commit = model
                         .project_mut_for_git_root(&root)
                         .filter(|project| project.active_root() == root)
@@ -913,4 +884,72 @@ impl JobQueue {
             }
         }
     }
+
+    fn refresh_open_local_diffs(
+        &mut self,
+        model: &mut AppModel,
+        root: &Path,
+        only_abs_path: Option<&Path>,
+    ) {
+        let Some(project) = model.project_mut_for_git_root(root) else {
+            return;
+        };
+        let mut stale_diffs = Vec::new();
+        for tab in &mut project.tabs {
+            if tab.worktree != root {
+                continue;
+            }
+            if let TabKind::Diff(diff) = &mut tab.kind {
+                let rel_opt = match &diff.source {
+                    DiffSource::Worktree { path }
+                    | DiffSource::Index { path }
+                    | DiffSource::CompareWithLocal { path, .. } => Some(path.as_str()),
+                    _ => None,
+                };
+                if let Some(rel) = rel_opt {
+                    if only_abs_path.is_none_or(|abs| root.join(rel) == abs) {
+                        diff.loading = true;
+                        diff.error = None;
+                        stale_diffs.push(diff.source.clone());
+                    }
+                }
+            }
+        }
+        for source in stale_diffs {
+            self.diff_source(root.to_path_buf(), source);
+        }
+    }
+}
+
+type GitDiffFingerprint = (
+    Option<String>,
+    Option<String>,
+    Vec<(
+        String,
+        Option<lazecode_git::ChangeKind>,
+        Option<lazecode_git::ChangeKind>,
+        bool,
+        bool,
+    )>,
+);
+
+fn git_diff_fingerprint(git: &lazecode_git::RepoSnapshot) -> GitDiffFingerprint {
+    let changes = git
+        .changes
+        .iter()
+        .map(|c| {
+            (
+                c.path.clone(),
+                c.staged,
+                c.unstaged,
+                c.untracked,
+                c.conflicted,
+            )
+        })
+        .collect();
+    (
+        git.head.as_ref().map(|h| h.id.clone()),
+        git.branch.clone(),
+        changes,
+    )
 }

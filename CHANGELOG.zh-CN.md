@@ -6,6 +6,16 @@
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/spec/v2.0.0.html)。
 
+## [0.4.17] - 2026-12-03
+
+### 修复
+
+- 修复 Git 测试中构造模拟 LFS 指针数据时被 CI 宿主机全局 `git-lfs` 过滤器拦截的问题，确保 GitHub Actions CI 与 Release 构建稳定通过。
+
+### 变更
+
+- 清理工作树 `releases/` 中历史累积的 `0.4.1`–`0.4.16` 旧安装包，并调整 `scripts/release-update.sh` 仅保留当前最新版本的更新包以减少仓库冗余体积。
+
 ## [0.4.16] - 2026-12-02
 
 ### 新增

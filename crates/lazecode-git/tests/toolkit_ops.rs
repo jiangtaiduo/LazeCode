@@ -23,6 +23,23 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+/// Run `git` with global/system `filter.lfs` disabled so tests preparing
+/// synthetic LFS pointer fixtures do not invoke an installed `git-lfs` binary.
+fn git_without_lfs(dir: &Path, args: &[&str]) -> String {
+    let mut full = vec![
+        "-c",
+        "filter.lfs.clean=",
+        "-c",
+        "filter.lfs.smudge=",
+        "-c",
+        "filter.lfs.process=",
+        "-c",
+        "filter.lfs.required=false",
+    ];
+    full.extend_from_slice(args);
+    git(dir, &full)
+}
+
 fn repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-q", "-b", "main"]);
@@ -918,8 +935,8 @@ fn stash_apply_reports_unsafe_lfs_path_instead_of_writing_pointer_text() {
         "00".repeat(32)
     );
     std::fs::write(root.join("a.bin"), &base_pointer).unwrap();
-    git(root, &["add", "."]);
-    git(root, &["commit", "-q", "-m", "lfs base"]);
+    git_without_lfs(root, &["add", "."]);
+    git_without_lfs(root, &["commit", "-q", "-m", "lfs base"]);
 
     let objects = root.join(".git/lfs/objects");
     std::fs::create_dir_all(&objects).unwrap();
@@ -929,7 +946,7 @@ fn stash_apply_reports_unsafe_lfs_path_instead_of_writing_pointer_text() {
         "b".repeat(62)
     );
     std::fs::write(root.join("a.bin"), &unsafe_pointer).unwrap();
-    git(root, &["stash", "push", "-q", "-m", "unsafe lfs"]);
+    git_without_lfs(root, &["stash", "push", "-q", "-m", "unsafe lfs"]);
     assert_eq!(
         std::fs::read_to_string(root.join("a.bin")).unwrap(),
         base_pointer

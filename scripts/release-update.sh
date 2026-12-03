@@ -56,10 +56,12 @@ fi
 # 1. Build and bundle.
 ./scripts/build-app.sh
 
-# 2. Pack the bundle.
+# 2. Pack the bundle and prune older tarballs so the repository keeps only the
+#    active release artifact referenced by latest.json.
 RELEASE_DIR="$ROOT/releases"
 mkdir -p "$RELEASE_DIR"
 ARTIFACT="$RELEASE_DIR/LazeCode-$VERSION-macos-$UPDATER_ARCH.app.tar.gz"
+find "$RELEASE_DIR" -maxdepth 1 -type f -name "LazeCode-*-macos-$UPDATER_ARCH.app.tar.gz" ! -name "$(basename "$ARTIFACT")" -delete
 rm -f "$ARTIFACT"
 # COPYFILE_DISABLE=1 stops macOS tar from adding `._*` AppleDouble sidecars
 # for extended attributes; they would appear as extra `.app` roots to the
@@ -156,6 +158,6 @@ echo "Staged release $VERSION:"
 echo "  artifact : releases/$(basename "$ARTIFACT")"
 echo "  manifest : ${MANIFEST_OUT:-$ROOT/latest.json}"
 echo
-echo "Publish: git add releases/$(basename "$ARTIFACT") latest.json && git commit && git push"
+echo "Publish: git add releases/ latest.json && git commit && git push"
 echo "Verify locally before publishing:"
 echo "  shasum -a 256 '$ARTIFACT'   # must print $SHA256"

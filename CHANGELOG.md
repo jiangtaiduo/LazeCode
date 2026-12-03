@@ -6,6 +6,16 @@ All notable changes to LazeCode are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.17] - 2026-12-03
+
+### Fixed
+
+- Neutralized global/system `filter.lfs` hooks during synthetic LFS pointer fixture setup in `toolkit_ops` so GitHub Actions macOS runners (with `git-lfs` preinstalled) pass CI and produce GitHub Releases cleanly.
+
+### Changed
+
+- Pruned historical `0.4.1`–`0.4.16` release archives from `releases/` and updated `scripts/release-update.sh` to retain only the active release tarball alongside `latest.json`.
+
 ## [0.4.16] - 2026-12-02
 
 ### Added

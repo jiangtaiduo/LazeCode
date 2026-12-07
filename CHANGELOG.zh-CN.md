@@ -6,6 +6,17 @@
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/spec/v2.0.0.html)。
 
+## [0.4.18] - 2026-12-07
+
+### 新增
+
+- 完整复刻 PyCharm 风格的 **Push Commits** 对话框（`Push Commits to <项目名>`）：支持可拖拽左右分栏、点击 `<remote>` 切换远程与原地编辑 `<target_branch>` 目标分支、顶部推送目标汇总与提交单选/多选联动、自动折叠单级目录的变更文件树、工具栏操作（`Show Diff ⌘D`、内联差异预览、`Jump to Source F4`、`Commit Details` 开关与全部展开/折叠）、底部提交详情面板、`Push tags`（`All` / `Current Branch`）下拉选项以及 `[Push | ⌄]` 拆分按钮（`Force Push (with lease)` 与 `Set upstream`）。
+- 顶栏分支与 Tag 弹窗改为点击展开子菜单（支持 `Checkout`、`Show Diff with Working Tree`、`Merge`、`Push to origin`、`Delete` 与星标置顶），并全项目维度对齐 Commit/Shelf/Stash 抽屉、Git 面板、Compare Branches、三方合并冲突工具、项目文件树、编辑器搜索/标签页、命令面板、状态栏与快捷键等交互体验。
+
+### 修复
+
+- 修复外部/终端提交或文件保存后已打开的本地差异标签页（`Working Tree Diff`、暂存区 Diff 等）未随 Git 状态刷新同步清空的问题，并在工作区干净时展示明确的空状态提示。
+
 ## [0.4.17] - 2026-12-03
 
 ### 修复

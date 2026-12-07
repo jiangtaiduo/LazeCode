@@ -6,6 +6,17 @@ All notable changes to LazeCode are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.18] - 2026-12-07
+
+### Added
+
+- PyCharm-style **Push Commits** dialog (`Push Commits to <Project>`): two-column resizable layout with clickable `<remote>` and inline-editable `<target_branch>` links, branch-target vs single/multi-commit selection, compressed changed-files tree with `N files` counts, toolbar actions (`Show Diff ⌘D`, `Show Diff Preview`, `Jump to Source F4`, `Show Commit Details`, `Expand/Collapse All`), bottom commit details pane, `Push tags` (`All` / `Current Branch`) mode selector, and `[Push | ⌄]` split button (`Force Push (with lease)` & `Set upstream`).
+- PyCharm-aligned top-bar branch/tag popup (`click-to-open` tag cascade submenus with `Checkout`, `Show Diff with Working Tree`, `Merge`, `Push to origin`, and `Delete`, plus favorite-star toggling) and consistent UX across Commit/Shelf/Stash drawers, Git panel, Compare Branches, 3-way conflict merge tool, Project Tree, Editor/Find/Tabs, Command Palette, Statusbar, and Shortcuts.
+
+### Fixed
+
+- Open local diff tabs (`Working Tree Diff`, `Index`, and `Compare with Local`) now automatically reload and clear when an external commit or file save changes working-tree/HEAD state, displaying a clear `"Working tree clean"` state instead of stale hunks.
+
 ## [0.4.17] - 2026-12-03
 
 ### Fixed

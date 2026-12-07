@@ -1,11 +1,11 @@
 {
-  "version": "0.4.17",
-  "url": "https://raw.githubusercontent.com/jiangtaiduo/LazeCode/main/releases/LazeCode-0.4.17-macos-aarch64.app.tar.gz",
-  "sha256": "064c79e4b7e13014d55f74ff64270ffad29463bd612c5a744e1494854b48e460",
-  "notes": "### Fixed\n\n- Neutralized global/system `filter.lfs` hooks during synthetic LFS pointer fixture setup in `toolkit_ops` so GitHub Actions macOS runners (with `git-lfs` preinstalled) pass CI and produce GitHub Releases cleanly.\n\n### Changed\n\n- Pruned historical `0.4.1`–`0.4.16` release archives from `releases/` and updated `scripts/release-update.sh` to retain only the active release tarball alongside `latest.json`.\n\n---\n\n### 修复\n\n- 修复 Git 测试中构造模拟 LFS 指针数据时被 CI 宿主机全局 `git-lfs` 过滤器拦截的问题，确保 GitHub Actions CI 与 Release 构建稳定通过。\n\n### 变更\n\n- 清理工作树 `releases/` 中历史累积的 `0.4.1`–`0.4.16` 旧安装包，并调整 `scripts/release-update.sh` 仅保留当前最新版本的更新包以减少仓库冗余体积。",
+  "version": "0.4.18",
+  "url": "https://raw.githubusercontent.com/jiangtaiduo/LazeCode/main/releases/LazeCode-0.4.18-macos-aarch64.app.tar.gz",
+  "sha256": "37b67075da0eaebaba61a4a3c232132c4736a420bde4f445f186284baeb2af98",
+  "notes": "### Added\n\n- PyCharm-style **Push Commits** dialog (`Push Commits to <Project>`): two-column resizable layout with clickable `<remote>` and inline-editable `<target_branch>` links, branch-target vs single/multi-commit selection, compressed changed-files tree with `N files` counts, toolbar actions (`Show Diff ⌘D`, `Show Diff Preview`, `Jump to Source F4`, `Show Commit Details`, `Expand/Collapse All`), bottom commit details pane, `Push tags` (`All` / `Current Branch`) mode selector, and `[Push | ⌄]` split button (`Force Push (with lease)` & `Set upstream`).\n- PyCharm-aligned top-bar branch/tag popup (`click-to-open` tag cascade submenus with `Checkout`, `Show Diff with Working Tree`, `Merge`, `Push to origin`, and `Delete`, plus favorite-star toggling) and consistent UX across Commit/Shelf/Stash drawers, Git panel, Compare Branches, 3-way conflict merge tool, Project Tree, Editor/Find/Tabs, Command Palette, Statusbar, and Shortcuts.\n\n### Fixed\n\n- Open local diff tabs (`Working Tree Diff`, `Index`, and `Compare with Local`) now automatically reload and clear when an external commit or file save changes working-tree/HEAD state, displaying a clear `\"Working tree clean\"` state instead of stale hunks.\n\n---\n\n### 新增\n\n- 完整复刻 PyCharm 风格的 **Push Commits** 对话框（`Push Commits to <项目名>`）：支持可拖拽左右分栏、点击 `<remote>` 切换远程与原地编辑 `<target_branch>` 目标分支、顶部推送目标汇总与提交单选/多选联动、自动折叠单级目录的变更文件树、工具栏操作（`Show Diff ⌘D`、内联差异预览、`Jump to Source F4`、`Commit Details` 开关与全部展开/折叠）、底部提交详情面板、`Push tags`（`All` / `Current Branch`）下拉选项以及 `[Push | ⌄]` 拆分按钮（`Force Push (with lease)` 与 `Set upstream`）。\n- 顶栏分支与 Tag 弹窗改为点击展开子菜单（支持 `Checkout`、`Show Diff with Working Tree`、`Merge`、`Push to origin`、`Delete` 与星标置顶），并全项目维度对齐 Commit/Shelf/Stash 抽屉、Git 面板、Compare Branches、三方合并冲突工具、项目文件树、编辑器搜索/标签页、命令面板、状态栏与快捷键等交互体验。\n\n### 修复\n\n- 修复外部/终端提交或文件保存后已打开的本地差异标签页（`Working Tree Diff`、暂存区 Diff 等）未随 Git 状态刷新同步清空的问题，并在工作区干净时展示明确的空状态提示。",
   "min_os": "",
   "arch": "aarch64",
   "kind": "app-bundle",
-  "signature": "LYccdHFZ9a5sv76BxsmluydlChJXAM08YMijGHJotASmT6yPnldS+eyA/SB6evCa3IwOGNBYnTofWYlDR5K7CA==",
-  "date": "2026-12-03"
+  "signature": "OLsEheH5fyIqcIGu4EmUybNGlGrCJEqtkYk5xXN4DqGu1NTAI60MsA4MgKzhAHeMK6RNYIdJIRxWFFWyvPU1DA==",
+  "date": "2026-12-07"
 }

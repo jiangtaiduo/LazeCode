@@ -245,10 +245,16 @@ impl JobQueue {
                     self.refresh_log(root, latest, offset);
                 }
             }
-            JobResult::BranchesLoaded { root, result, tags } => {
+            JobResult::BranchesLoaded {
+                root,
+                result,
+                tags,
+                worktrees,
+            } => {
                 if let Some(project) = model.project_mut_for_git_root(&root) {
                     project.branches = result;
                     project.tags = tags;
+                    project.git_worktrees = worktrees;
                 }
                 if self.pending_branches.remove(&root) {
                     self.refresh_branches(root);
@@ -889,6 +895,7 @@ impl JobQueue {
                 if let Some((root, query)) = fallback {
                     self.refresh_git(root.clone(), None);
                     self.refresh_log(root, query, 0);
+                    self.refresh_branches(project_root);
                 }
             }
         }

@@ -76,6 +76,7 @@ impl ProjectState {
             change_anchor: None,
             open_push_after_commit: false,
             worktrees: vec![worktree],
+            git_worktrees: Vec::new(),
             active_worktree: 0,
             watcher: None,
             git_loading: false,
@@ -151,6 +152,11 @@ impl ProjectState {
         } else {
             Vec::new()
         };
+        let git_worktrees = if git.is_some() {
+            lazecode_git::list_worktrees(&root).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut project = Self {
             root,
             name,
@@ -199,6 +205,7 @@ impl ProjectState {
             change_anchor: None,
             open_push_after_commit: false,
             worktrees: Vec::new(),
+            git_worktrees,
             active_worktree: 0,
             watcher,
             git_loading: false,
@@ -557,6 +564,9 @@ impl ProjectState {
             .unwrap_or(0);
         if let Ok(tags) = lazecode_git::tags(&self.root) {
             self.tags = tags;
+        }
+        if let Ok(worktrees) = lazecode_git::list_worktrees(&self.root) {
+            self.git_worktrees = worktrees;
         }
         // Target of each tag => short-commit-id rows.
         let mut targets = Vec::new();

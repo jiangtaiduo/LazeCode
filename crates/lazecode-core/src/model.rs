@@ -1141,6 +1141,9 @@ pub struct ProjectState {
     pub open_push_after_commit: bool,
     /// All worktrees incl. the main one at index 0.
     pub worktrees: Vec<WorktreeState>,
+    /// All git-registered worktrees (including unattached checkouts), updated
+    /// on open/refresh so the Worktrees popup lists every checkout immediately.
+    pub git_worktrees: Vec<lazecode_git::WorktreeInfo>,
     /// Index into `worktrees` of the console/tree pane target.
     pub active_worktree: usize,
     pub watcher: Option<ProjectWatcher>,

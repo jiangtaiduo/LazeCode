@@ -225,34 +225,22 @@ pub(super) fn draw_branch_context_menu(
                 }
             }
             72 => {
-                model.queue(Command::FetchAll);
+                model.queue(Command::UpdateBranches(selected_refs));
             }
             73 => {
                 if selected_refs.len() == 2 {
                     model.queue(Command::CompareOpen {
-                        from: selected_refs[1].clone(),
-                        to: selected_refs[0].clone(),
+                        from: selected_refs[0].clone(),
+                        to: selected_refs[1].clone(),
                     });
                     model.ui.sidebar_view = lazecode_core::SidebarView::Compare;
                 }
             }
             71 => {
-                for b in selected_refs {
-                    if model.projects[index]
-                        .branches
-                        .iter()
-                        .any(|branch| branch.name == b && branch.remote)
-                    {
-                        model.queue(Command::DeleteRemoteBranch(b));
-                    } else if model.projects[index].tags.iter().any(|tag| tag == &b) {
-                        model.queue(Command::DeleteTag(b));
-                    } else {
-                        model.queue(Command::DeleteBranch {
-                            name: b,
-                            force: false,
-                        });
-                    }
-                }
+                rt.dialog = DialogState::ConfirmDeleteBranches {
+                    names: selected_refs,
+                    force: false,
+                };
             }
             _ => {}
         }
@@ -647,7 +635,7 @@ fn execute_submenu_action(
                     status: None,
                 };
             } else {
-                model.queue(Command::FetchAll);
+                model.queue(Command::UpdateBranches(vec![bname.clone()]));
             }
         }
         4 => {
@@ -676,16 +664,16 @@ fn execute_submenu_action(
             ref_name: bname.clone(),
         }),
         15 => {
-            rt.dialog = DialogState::Pull {
+            model.queue(Command::PullBranch {
+                remote_branch: bname.clone(),
                 mode: lazecode_git::PullMode::Rebase,
-                status: None,
-            };
+            });
         }
         16 => {
-            rt.dialog = DialogState::Pull {
+            model.queue(Command::PullBranch {
+                remote_branch: bname.clone(),
                 mode: lazecode_git::PullMode::Merge,
-                status: None,
-            };
+            });
         }
         20 => {
             rt.dialog = DialogState::DeleteBranch {
@@ -1862,10 +1850,13 @@ pub(super) fn draw_branch_menu(
                         }
 
                         let display_text = match *code {
-                            1 => format!(
-                                "{} '{bname}'...",
-                                crate::tr!(model, "New Branch from", "基于此新建分支")
-                            ),
+                            1 => {
+                                if model.settings.language.is_zh() {
+                                    format!("基于 '{bname}' 新建分支…")
+                                } else {
+                                    format!("New Branch from '{bname}'...")
+                                }
+                            }
                             10 => format!("{} '{bname}'", crate::tr!(model, "Checkout", "检出")),
                             11 => format!(
                                 "{} '{current_branch}'...",
@@ -1889,18 +1880,20 @@ pub(super) fn draw_branch_menu(
                                     format!("Merge '{bname}' into '{current_branch}'")
                                 }
                             }
-                            15 => format!(
-                                "{} '{}' {}",
-                                crate::tr!(model, "Pull into", "拉取到"),
-                                current_branch,
-                                crate::tr!(model, "Using Rebase", "使用变基")
-                            ),
-                            16 => format!(
-                                "{} '{}' {}",
-                                crate::tr!(model, "Pull into", "拉取到"),
-                                current_branch,
-                                crate::tr!(model, "Using Merge", "使用合并")
-                            ),
+                            15 => {
+                                if model.settings.language.is_zh() {
+                                    format!("使用变基将 '{bname}' 拉取到 '{current_branch}'")
+                                } else {
+                                    format!("Pull into '{current_branch}' Using Rebase")
+                                }
+                            }
+                            16 => {
+                                if model.settings.language.is_zh() {
+                                    format!("使用合并将 '{bname}' 拉取到 '{current_branch}'")
+                                } else {
+                                    format!("Pull into '{current_branch}' Using Merge")
+                                }
+                            }
                             31 => format!(
                                 "{} {default_remote}",
                                 crate::tr!(model, "Push to", "推送到")

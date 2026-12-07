@@ -188,6 +188,15 @@ pub(super) fn finish_dialog(
                 }
                 close = true;
             }
+            DialogState::ConfirmDeleteBranches { names, force } => {
+                if !names.is_empty() {
+                    model.queue(Command::DeleteBranches {
+                        names: names.clone(),
+                        force: *force,
+                    });
+                }
+                close = true;
+            }
             DialogState::RenameBranch { from, value, .. } => {
                 let value = value.trim().to_string();
                 if value.is_empty() || value == *from {

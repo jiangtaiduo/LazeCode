@@ -53,6 +53,12 @@ pub enum Command {
         name: String,
         force: bool,
     },
+    /// Batch-delete selected branches/tags from the branches tree after
+    /// confirmation, executing sequentially in one background job.
+    DeleteBranches {
+        names: Vec<String>,
+        force: bool,
+    },
     /// Delete `<remote>/<branch>` on the remote (never the local branch).
     DeleteRemoteBranch(String),
     RenameBranch {
@@ -70,6 +76,9 @@ pub enum Command {
     CherryPick {
         hash: String,
     },
+    /// Sequentially cherry-pick multiple commits in one background job so
+    /// multi-select never races on HEAD/index.lock.
+    CherryPickMany(Vec<String>),
     Merge {
         ref_name: String,
     },
@@ -127,8 +136,15 @@ pub enum Command {
     RevertCommit {
         hash: String,
     },
+    /// Sequentially revert multiple commits in one background job.
+    RevertMany(Vec<String>),
     DropCommit {
         hash: String,
+        force: bool,
+    },
+    /// Sequentially drop multiple commits in one background job.
+    DropCommits {
+        hashes: Vec<String>,
         force: bool,
     },
     ResetTo {
@@ -182,6 +198,14 @@ pub enum Command {
     Pull {
         mode: lazecode_git::PullMode,
     },
+    /// Fetch and integrate a specific remote branch (`<remote>/<branch>`)
+    /// into the checked-out branch using `mode`.
+    PullBranch {
+        remote_branch: String,
+        mode: lazecode_git::PullMode,
+    },
+    /// Update one or more selected branches from their remotes/upstreams.
+    UpdateBranches(Vec<String>),
     RemoteAdd {
         name: String,
         url: String,

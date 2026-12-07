@@ -161,7 +161,9 @@ pub(super) fn draw_checkout_revision(
             .hint_text("v1.0.0 or commit hash or branch")
             .font(FontId::monospace(11.0)),
     );
-    response.request_focus();
+    if ui.memory(|m| m.focused().is_none()) {
+        response.request_focus();
+    }
     if let Some(err) = error {
         ui.painter().text(
             Pos2::new(input.left(), input.bottom() + 12.0),
@@ -312,6 +314,74 @@ pub(super) fn draw_rename_branch(
     }
 
     (close, confirm)
+}
+
+/// Draw the body of `DialogState::ConfirmDeleteBranches`.
+pub(super) fn draw_confirm_delete_branches(
+    ui: &mut Ui,
+    model: &mut AppModel,
+    theme: &Theme,
+    rect: Rect,
+    dialog: &mut DialogState,
+) -> (bool, bool) {
+    let DialogState::ConfirmDeleteBranches { names, force } = dialog else {
+        return (false, false);
+    };
+    let p = theme.palette;
+    let show = names.len().min(4);
+    for (idx, name) in names.iter().take(show).enumerate() {
+        text_clipped(
+            ui.painter(),
+            Rect::from_min_max(
+                Pos2::new(rect.left() + 22.0, rect.top() + 92.0 + idx as f32 * 18.0),
+                Pos2::new(rect.right() - 22.0, rect.top() + 108.0 + idx as f32 * 18.0),
+            ),
+            name,
+            FontId::monospace(10.5),
+            p.amber,
+            Align2::LEFT_CENTER,
+        );
+    }
+    let mut y = rect.top() + 92.0 + show as f32 * 18.0;
+    if names.len() > show {
+        ui.painter().text(
+            Pos2::new(rect.left() + 22.0, y + 6.0),
+            Align2::LEFT_CENTER,
+            format!("… +{}", names.len() - show),
+            FontId::monospace(10.5),
+            p.text3,
+        );
+        y += 18.0;
+    }
+    let force_row = Rect::from_min_size(
+        Pos2::new(rect.left() + 22.0, y + 8.0),
+        Vec2::new(rect.width() - 44.0, 24.0),
+    );
+    let check = Rect::from_center_size(
+        Pos2::new(rect.left() + 30.0, force_row.center().y),
+        Vec2::splat(16.0),
+    );
+    let cb_resp = checkbox(ui, check, *force, theme);
+    let lbl_resp = ui.interact(
+        Rect::from_min_max(Pos2::new(check.right() + 4.0, force_row.top()), force_row.max),
+        ui.scope_id().with("del-branches-force"),
+        egui::Sense::click(),
+    );
+    if cb_resp.clicked() || lbl_resp.clicked() {
+        *force = !*force;
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 44.0, force_row.center().y),
+        Align2::LEFT_CENTER,
+        crate::tr!(
+            model,
+            "Force delete local branches (bypass merged check)",
+            "强制删除本地分支（跳过已合并检查）"
+        ),
+        FontId::proportional(10.5),
+        if *force { p.rose } else { p.text2 },
+    );
+    (false, false)
 }
 
 /// Draw the body of `DialogState::RemoveWorktree`.

@@ -1,6 +1,7 @@
 use lazecode_git::{
-    clone, delete_remote_branch, fetch_all, pending_commits, pending_count, pull, push, push_tag,
-    remote_add, remote_list, remote_remove, remote_rename, remote_set_url, PullMode,
+    clone, delete_remote_branch, fetch_all, pending_commits, pending_count, pull, pull_branch, push,
+    push_tag, remote_add, remote_list, remote_remove, remote_rename, remote_set_url,
+    update_branch, PullMode,
 };
 use std::path::Path;
 use std::process::Command;
@@ -297,4 +298,161 @@ fn push_rejects_option_like_remote_names() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn pull_branch_rebase_and_merge_work_without_upstream_configured() {
+    let bare = tempfile::tempdir().unwrap();
+    let bare_path = bare.path().join("upstream.git");
+    git(bare.path(), &["init", "--bare", bare_path.to_str().unwrap()]);
+
+    let seed = tempfile::tempdir().unwrap();
+    let seed_root = seed.path();
+    git(seed_root, &["init", "-q", "-b", "main"]);
+    git(seed_root, &["config", "user.name", "T"]);
+    git(seed_root, &["config", "user.email", "t@e"]);
+    std::fs::write(seed_root.join("base.txt"), "base\n").unwrap();
+    git(seed_root, &["add", "."]);
+    git(seed_root, &["commit", "-q", "-m", "base"]);
+    remote_add(seed_root, "origin", bare_path.to_str().unwrap()).unwrap();
+    push(seed_root, "origin", "main", true, false).unwrap();
+
+    git(seed_root, &["checkout", "-q", "-b", "docs-only"]);
+    std::fs::write(seed_root.join("docs.txt"), "docs v1\n").unwrap();
+    git(seed_root, &["add", "."]);
+    git(seed_root, &["commit", "-q", "-m", "docs v1"]);
+    push(seed_root, "origin", "docs-only", true, false).unwrap();
+
+    let work = tempfile::tempdir().unwrap();
+    let local_root = work.path().join("local");
+    clone(bare_path.to_str().unwrap(), &local_root).unwrap();
+    git(&local_root, &["config", "user.name", "L"]);
+    git(&local_root, &["config", "user.email", "l@e"]);
+    git(&local_root, &["checkout", "-q", "-b", "pick-test"]);
+    std::fs::write(local_root.join("local.txt"), "local\n").unwrap();
+    git(&local_root, &["add", "."]);
+    git(&local_root, &["commit", "-q", "-m", "local commit"]);
+
+    pull_branch(&local_root, "origin/docs-only", PullMode::Merge).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(local_root.join("docs.txt")).unwrap(),
+        "docs v1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(local_root.join("local.txt")).unwrap(),
+        "local\n"
+    );
+
+    std::fs::write(seed_root.join("docs2.txt"), "docs v2\n").unwrap();
+    git(seed_root, &["add", "."]);
+    git(seed_root, &["commit", "-q", "-m", "docs v2"]);
+    push(seed_root, "origin", "docs-only", false, false).unwrap();
+
+    pull_branch(&local_root, "origin/docs-only", PullMode::Rebase).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(local_root.join("docs2.txt")).unwrap(),
+        "docs v2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(local_root.join("local.txt")).unwrap(),
+        "local\n"
+    );
+}
+
+#[test]
+fn update_branch_fast_forwards_non_current_and_blocks_linked_worktree() {
+    let bare = tempfile::tempdir().unwrap();
+    let bare_path = bare.path().join("upstream.git");
+    git(bare.path(), &["init", "--bare", bare_path.to_str().unwrap()]);
+
+    let seed = tempfile::tempdir().unwrap();
+    let seed_root = seed.path();
+    git(seed_root, &["init", "-q", "-b", "main"]);
+    git(seed_root, &["config", "user.name", "T"]);
+    git(seed_root, &["config", "user.email", "t@e"]);
+    std::fs::write(seed_root.join("a.txt"), "one\n").unwrap();
+    git(seed_root, &["add", "."]);
+    git(seed_root, &["commit", "-q", "-m", "one"]);
+    remote_add(seed_root, "origin", bare_path.to_str().unwrap()).unwrap();
+    push(seed_root, "origin", "main", true, false).unwrap();
+
+    git(seed_root, &["checkout", "-q", "-b", "feature/wt"]);
+    std::fs::write(seed_root.join("wt.txt"), "wt1\n").unwrap();
+    git(seed_root, &["add", "."]);
+    git(seed_root, &["commit", "-q", "-m", "wt1"]);
+    push(seed_root, "origin", "feature/wt", true, false).unwrap();
+
+    let work = tempfile::tempdir().unwrap();
+    let local_root = work.path().join("local");
+    clone(bare_path.to_str().unwrap(), &local_root).unwrap();
+    git(&local_root, &["config", "user.name", "L"]);
+    git(&local_root, &["config", "user.email", "l@e"]);
+    git(
+        &local_root,
+        &["checkout", "-q", "-b", "feature/wt", "--track", "origin/feature/wt"],
+    );
+    git(&local_root, &["checkout", "-q", "-b", "pick-test"]);
+    let wt_dir = local_root.join(".worktree").join("wt");
+    git(
+        &local_root,
+        &["worktree", "add", wt_dir.to_str().unwrap(), "feature/wt"],
+    );
+
+    git(seed_root, &["checkout", "-q", "main"]);
+    std::fs::write(seed_root.join("b.txt"), "two\n").unwrap();
+    git(seed_root, &["add", "."]);
+    git(seed_root, &["commit", "-q", "-m", "two"]);
+    push(seed_root, "origin", "main", false, false).unwrap();
+
+    git(seed_root, &["checkout", "-q", "feature/wt"]);
+    std::fs::write(seed_root.join("wt2.txt"), "wt2\n").unwrap();
+    git(seed_root, &["add", "."]);
+    git(seed_root, &["commit", "-q", "-m", "wt2"]);
+    push(seed_root, "origin", "feature/wt", false, false).unwrap();
+
+    update_branch(&local_root, "main").unwrap();
+    assert_eq!(
+        git(&local_root, &["rev-parse", "main"]),
+        git(&local_root, &["rev-parse", "origin/main"])
+    );
+
+    let wt_err = update_branch(&local_root, "feature/wt")
+        .unwrap_err()
+        .to_string();
+    assert!(wt_err.contains("worktree"), "{wt_err}");
+    assert_ne!(
+        git(&local_root, &["rev-parse", "feature/wt"]),
+        git(&local_root, &["rev-parse", "origin/feature/wt"])
+    );
+}
+
+#[test]
+fn delete_remote_branch_handles_slash_branch_name() {
+    let bare = tempfile::tempdir().unwrap();
+    let bare_path = bare.path().join("upstream.git");
+    git(bare.path(), &["init", "--bare", bare_path.to_str().unwrap()]);
+
+    let seed = tempfile::tempdir().unwrap();
+    let seed_root = seed.path();
+    git(seed_root, &["init", "-q", "-b", "main"]);
+    git(seed_root, &["config", "user.name", "T"]);
+    git(seed_root, &["config", "user.email", "t@e"]);
+    std::fs::write(seed_root.join("a.txt"), "one\n").unwrap();
+    git(seed_root, &["add", "."]);
+    git(seed_root, &["commit", "-q", "-m", "one"]);
+    remote_add(seed_root, "origin", bare_path.to_str().unwrap()).unwrap();
+    push(seed_root, "origin", "main", true, false).unwrap();
+    git(seed_root, &["checkout", "-q", "-b", "feature/login"]);
+    std::fs::write(seed_root.join("login.txt"), "login\n").unwrap();
+    git(seed_root, &["add", "."]);
+    git(seed_root, &["commit", "-q", "-m", "login"]);
+    push(seed_root, "origin", "feature/login", true, false).unwrap();
+
+    let work = tempfile::tempdir().unwrap();
+    let local_root = work.path().join("local");
+    clone(bare_path.to_str().unwrap(), &local_root).unwrap();
+    delete_remote_branch(&local_root, "origin/feature/login").unwrap();
+
+    let remote_heads = git(&local_root, &["ls-remote", "--heads", "origin"]);
+    assert!(!remote_heads.contains("feature/login"), "{remote_heads}");
 }

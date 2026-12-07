@@ -154,6 +154,10 @@ pub enum DialogState {
         remote: bool,
         error: Option<String>,
     },
+    ConfirmDeleteBranches {
+        names: Vec<String>,
+        force: bool,
+    },
     RenameBranch {
         from: String,
         value: String,

@@ -423,9 +423,6 @@ fn pull_fast_forward(root: &Path) -> Result<String> {
     if head.is_unborn() || head.is_detached() {
         anyhow::bail!("fast-forward pull requires a checked-out branch");
     }
-    if crate::status::snapshot(root)?.has_tracked_changes() {
-        anyhow::bail!("cannot fast-forward: working tree has uncommitted changes");
-    }
     let branch = head
         .referent_name()
         .map(|name| name.shorten().to_string())
@@ -441,25 +438,140 @@ fn pull_fast_forward(root: &Path) -> Result<String> {
         .ok_or_else(|| anyhow!("branch '{branch}' has no upstream branch"))?;
     let leaf = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
     fetch_remote(root, &remote)?;
-    // The git process updated the refs; drop the handle so the ref cache
-    // below reflects what it wrote.
-    let repo = discover(root)?;
     let upstream_ref = format!("refs/remotes/{remote}/{leaf}");
+    let repo = discover(root)?;
     let upstream = repo
         .find_reference(upstream_ref.as_str())
         .ok()
         .and_then(|reference| reference.target().try_id().map(|id| id.to_owned()))
         .ok_or_else(|| anyhow!("remote-tracking ref {upstream_ref} is missing"))?;
+    fast_forward_head(root, &repo, upstream)
+}
+
+fn fast_forward_head(
+    root: &Path,
+    repo: &gix::Repository,
+    target_id: gix::ObjectId,
+) -> Result<String> {
+    let head = repo.head()?;
+    if head.is_unborn() || head.is_detached() {
+        anyhow::bail!("fast-forward pull requires a checked-out branch");
+    }
+    if crate::status::snapshot(root)?.has_tracked_changes() {
+        anyhow::bail!("cannot fast-forward: working tree has uncommitted changes");
+    }
     let head_id = repo.head_id()?.detach();
     let base = repo
-        .merge_base(head_id, upstream)?
+        .merge_base(head_id, target_id)?
         .ok_or_else(|| anyhow!("no common ancestor with upstream"))?
         .detach();
     if base != head_id {
         anyhow::bail!("cannot fast-forward: local branch has diverged");
     }
-    crate::history::reset(root, &upstream.to_string(), crate::history::ResetMode::Hard)?;
+    crate::history::reset(root, &target_id.to_string(), crate::history::ResetMode::Hard)?;
     Ok("fast-forwarded".to_string())
+}
+
+/// Fetch `remote` and integrate `full_remote_branch` (`<remote>/<branch>`) into
+/// the currently checked-out branch using `mode`.
+pub fn pull_branch(root: &Path, full_remote_branch: &str, mode: PullMode) -> Result<String> {
+    let full = full_remote_branch.trim();
+    let (remote, branch) = full
+        .split_once('/')
+        .ok_or_else(|| anyhow!("remote branch must be '<remote>/<branch>'"))?;
+    validated_remote_name(remote)?;
+    if branch.is_empty() || validated_remote_name(branch).is_err() {
+        anyhow::bail!("unsuitable remote branch name '{full}'");
+    }
+    fetch_remote(root, remote)?;
+    let tracking_ref = format!("refs/remotes/{remote}/{branch}");
+    let repo = discover(root)?;
+    let target_id = repo
+        .find_reference(tracking_ref.as_str())
+        .ok()
+        .and_then(|reference| reference.target().try_id().map(|id| id.to_owned()))
+        .ok_or_else(|| anyhow!("remote-tracking ref {tracking_ref} is missing"))?;
+    let target_spec = format!("{remote}/{branch}");
+    match mode {
+        PullMode::Merge => crate::history::merge(root, &target_spec),
+        PullMode::Rebase => crate::history::rebase(root, &target_spec),
+        PullMode::FastForwardOnly => fast_forward_head(root, &repo, target_id),
+    }
+}
+
+/// Update one local branch from its configured upstream (fast-forward if
+/// behind; pulls when it is the checked-out branch).
+pub fn update_branch(root: &Path, branch: &str) -> Result<String> {
+    let branch = validated_remote_name(branch)?;
+    let repo = discover(root)?;
+    let current = repo
+        .head()
+        .ok()
+        .and_then(|head| head.referent_name().map(|name| name.shorten().to_string()));
+    if current.as_deref() == Some(branch) {
+        return pull(root, PullMode::Merge);
+    }
+    let current_workdir = crate::workdir(&repo)
+        .ok()
+        .map(|p| p.canonicalize().unwrap_or(p));
+    if let Ok(worktrees) = crate::worktree::list_worktrees(root) {
+        for wt in worktrees {
+            if Some(&wt.path) != current_workdir.as_ref() && wt.branch.as_deref() == Some(branch) {
+                anyhow::bail!(
+                    "cannot update '{branch}': checked out in worktree '{}'",
+                    wt.name
+                );
+            }
+        }
+    }
+    let config = repo.config_snapshot();
+    let remote = config
+        .string(&format!("branch.{branch}.remote"))
+        .map(|value| value.to_string())
+        .ok_or_else(|| anyhow!("branch '{branch}' has no upstream branch"))?;
+    let merge = config
+        .string(&format!("branch.{branch}.merge"))
+        .map(|value| value.to_string())
+        .ok_or_else(|| anyhow!("branch '{branch}' has no upstream branch"))?;
+    let leaf = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
+    fetch_remote(root, &remote)?;
+
+    let repo = discover(root)?;
+    let local_full = format!("refs/heads/{branch}");
+    let local_id = repo
+        .find_reference(local_full.as_str())
+        .ok()
+        .and_then(|reference| reference.target().try_id().map(|id| id.to_owned()))
+        .ok_or_else(|| anyhow!("branch '{branch}' does not exist"))?;
+    let upstream_ref = format!("refs/remotes/{remote}/{leaf}");
+    let upstream_id = repo
+        .find_reference(upstream_ref.as_str())
+        .ok()
+        .and_then(|reference| reference.target().try_id().map(|id| id.to_owned()))
+        .ok_or_else(|| anyhow!("remote-tracking ref {upstream_ref} is missing"))?;
+    if local_id == upstream_id {
+        return Ok(format!("{branch}: already up to date"));
+    }
+    let base = repo
+        .merge_base(local_id, upstream_id)?
+        .ok_or_else(|| anyhow!("branch '{branch}' has no common ancestor with upstream"))?
+        .detach();
+    if base == upstream_id {
+        return Ok(format!("{branch}: ahead of upstream"));
+    }
+    if base != local_id {
+        anyhow::bail!("cannot fast-forward diverged branch '{branch}'");
+    }
+    let full_name: gix::refs::FullName = local_full.as_str().try_into()?;
+    let mut edit = RefEdit::update(
+        full_name,
+        gix::refs::Target::Object(upstream_id),
+        PreviousValue::MustExistAndMatch(gix::refs::Target::Object(local_id)),
+        format!("update {branch} from {remote}/{leaf}"),
+    );
+    edit.deref = false;
+    repo.edit_reference(edit)?;
+    Ok(format!("Updated {branch}"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

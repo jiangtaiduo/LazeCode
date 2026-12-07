@@ -239,6 +239,7 @@ pub enum JobResult {
         root: PathBuf,
         result: Vec<BranchInfo>,
         tags: Vec<String>,
+        worktrees: Vec<lazecode_git::WorktreeInfo>,
     },
     CommitDetails {
         root: PathBuf,
@@ -2423,6 +2424,378 @@ mod tests {
             }
             git_ok(&root, &["reset", "--hard", "HEAD"]);
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn pull_branch_update_branches_and_delete_branches_execute_end_to_end() {
+        let bare = tempfile::tempdir().unwrap();
+        let bare_path = bare.path().join("upstream.git");
+        git_ok(bare.path(), &["init", "--bare", bare_path.to_str().unwrap()]);
+
+        let (seed, seed_remote) = temp_repo("pull-update-del-seed");
+        git_ok(&seed, &["init", "-q", "-b", "main"]);
+        git_ok(&seed, &["config", "user.name", "T"]);
+        git_ok(&seed, &["config", "user.email", "t@e"]);
+        commit(&seed, "base.txt", "base\n", "base");
+        git_ok(&seed, &["remote", "add", "origin", bare_path.to_str().unwrap()]);
+        git_ok(&seed, &["push", "-q", "-u", "origin", "main"]);
+
+        for b in ["docs-only", "feature/b1", "feature/wt", "feature/del-local", "feature/del-remote"]
+        {
+            git_ok(&seed, &["checkout", "-q", "-b", b, "main"]);
+            commit(&seed, &format!("{}.txt", b.replace('/', "_")), "v1\n", &format!("{b} v1"));
+            git_ok(&seed, &["push", "-q", "-u", "origin", b]);
+        }
+        git_ok(&seed, &["tag", "v0.1.1", "main"]);
+        git_ok(&seed, &["push", "-q", "origin", "v0.1.1"]);
+
+        let (root, remote) = temp_repo("pull-update-del-local");
+        git_ok(&root, &["clone", "-q", bare_path.to_str().unwrap(), "."]);
+        git_ok(&root, &["config", "user.name", "L"]);
+        git_ok(&root, &["config", "user.email", "l@e"]);
+        git_ok(&root, &["fetch", "-q", "--tags", "origin"]);
+        git_ok(&root, &["checkout", "-q", "-b", "feature/b1", "--track", "origin/feature/b1"]);
+        git_ok(&root, &["checkout", "-q", "-b", "feature/wt", "--track", "origin/feature/wt"]);
+        git_ok(&root, &["checkout", "-q", "-b", "feature/del-local", "origin/feature/del-local"]);
+        git_ok(&root, &["checkout", "-q", "-b", "pick-test", "main"]);
+        let wt_dir = root.join(".worktree").join("wt-b");
+        git_ok(&root, &["worktree", "add", wt_dir.to_str().unwrap(), "feature/wt"]);
+
+        // Seed advances docs-only, feature/b1, feature/wt
+        git_ok(&seed, &["checkout", "-q", "feature/b1"]);
+        commit(&seed, "b1_v2.txt", "b1 v2\n", "b1 v2");
+        git_ok(&seed, &["push", "-q", "origin", "feature/b1"]);
+
+        git_ok(&seed, &["checkout", "-q", "feature/wt"]);
+        commit(&seed, "wt_v2.txt", "wt v2\n", "wt v2");
+        git_ok(&seed, &["push", "-q", "origin", "feature/wt"]);
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+
+        // 1. PullBranch (Merge & Rebase) works on branch with NO upstream configured.
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::PullBranch {
+                remote_branch: "origin/docs-only".into(),
+                mode: lazecode_git::PullMode::Merge,
+            },
+        );
+        assert!(root.join("docs-only.txt").exists(), "PullBranch merge should bring docs-only.txt");
+
+        git_ok(&seed, &["checkout", "-q", "docs-only"]);
+        commit(&seed, "docs_v2.txt", "docs v2\n", "docs v2");
+        git_ok(&seed, &["push", "-q", "origin", "docs-only"]);
+
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::PullBranch {
+                remote_branch: "origin/docs-only".into(),
+                mode: lazecode_git::PullMode::Rebase,
+            },
+        );
+        assert!(root.join("docs_v2.txt").exists(), "PullBranch rebase should bring docs_v2.txt");
+
+        // 2. UpdateBranches fast-forwards non-current tracking branch and blocks linked worktree (ZH).
+        model.settings.language = lazecode_core::Language::Chinese;
+        model.toasts.clear();
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::UpdateBranches(vec!["feature/b1".into(), "feature/wt".into()]),
+        );
+        assert_eq!(
+            git_ok(&root, &["rev-parse", "feature/b1"]),
+            git_ok(&root, &["rev-parse", "origin/feature/b1"]),
+            "non-current tracking branch should fast-forward"
+        );
+        assert_ne!(
+            git_ok(&root, &["rev-parse", "feature/wt"]),
+            git_ok(&root, &["rev-parse", "origin/feature/wt"]),
+            "linked worktree branch must not be rewritten out from under worktree"
+        );
+        assert!(
+            model.toasts.iter().any(|t| t.message.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))),
+            "partial failure toast should be localized in ZH"
+        );
+
+        // 3. DeleteBranches sequentially removes remote branch + tag, protects unmerged local when force=false, then force-deletes it; failing current branch in ZH.
+        model.toasts.clear();
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::DeleteBranches {
+                names: vec![
+                    "feature/del-local".into(),
+                    "origin/feature/del-remote".into(),
+                    "v0.1.1".into(),
+                ],
+                force: false,
+            },
+        );
+        let remote_heads = git_ok(&root, &["ls-remote", "--heads", "origin"]);
+        assert!(!remote_heads.contains("feature/del-remote"));
+        let local_tags = git_ok(&root, &["tag", "-l"]);
+        assert!(!local_tags.lines().any(|l| l == "v0.1.1"));
+        let local_refs_before_force = git_ok(&root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+        assert!(
+            local_refs_before_force.lines().any(|l| l == "feature/del-local"),
+            "unmerged local branch must be kept when force=false"
+        );
+        assert!(
+            model.toasts.iter().any(|t| {
+                t.message.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+            }),
+            "unmerged failure in mixed delete should surface ZH message"
+        );
+
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::DeleteBranches {
+                names: vec!["feature/del-local".into()],
+                force: true,
+            },
+        );
+        let local_refs = git_ok(&root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+        assert!(!local_refs.lines().any(|l| l == "feature/del-local"));
+
+        model.toasts.clear();
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::DeleteBranches {
+                names: vec!["pick-test".into()],
+                force: false,
+            },
+        );
+        assert!(
+            model.toasts.iter().any(|t| {
+                matches!(t.kind, ToastKind::Error)
+                    && t.message.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+            }),
+            "deleting checked-out branch must fail with localized ZH toast"
+        );
+
+        let _ = std::fs::remove_dir_all(&seed);
+        let _ = std::fs::remove_dir_all(&seed_remote);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn cherry_pick_revert_and_drop_many_run_sequentially_without_index_lock_races() {
+        let (root, remote) = temp_repo("seq-multi-commit");
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "base.txt", "base\n", "base");
+        git_ok(&root, &["checkout", "-q", "-b", "feature"]);
+        commit(&root, "f1.txt", "f1\n", "f1");
+        let c1 = git_ok(&root, &["rev-parse", "HEAD"]);
+        commit(&root, "f2.txt", "f2\n", "f2");
+        let c2 = git_ok(&root, &["rev-parse", "HEAD"]);
+        commit(&root, "f3.txt", "f3\n", "f3");
+        let c3 = git_ok(&root, &["rev-parse", "HEAD"]);
+        git_ok(&root, &["checkout", "-q", "main"]);
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::CherryPickMany(vec![c1.clone(), c2.clone(), c3.clone()]),
+        );
+        assert!(root.join("f1.txt").exists() && root.join("f2.txt").exists() && root.join("f3.txt").exists());
+
+        let m3 = git_ok(&root, &["rev-parse", "HEAD"]);
+        let m2 = git_ok(&root, &["rev-parse", "HEAD~1"]);
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::RevertMany(vec![m3, m2]),
+        );
+        assert!(root.join("f1.txt").exists());
+        assert!(!root.join("f2.txt").exists() && !root.join("f3.txt").exists());
+
+        // Drop commits c3 and c2 on feature branch
+        git_ok(&root, &["checkout", "-q", "feature"]);
+        run_command(&mut queue, &mut model, &mut runtime, Command::ReloadGit);
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::DropCommits {
+                hashes: vec![c3, c2],
+                force: false,
+            },
+        );
+        assert!(root.join("f1.txt").exists());
+        assert!(!root.join("f2.txt").exists() && !root.join("f3.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn worktree_switch_and_remove_work_for_unattached_linked_worktrees() {
+        let (root, remote) = temp_repo("unattached-wt-ops");
+        git_ok(&root, &["init", "-q", "-b", "pick-test"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "a.txt", "one\n", "one");
+        for name in ["wt-1", "wt-2", "wt-3"] {
+            git_ok(&root, &["branch", name]);
+            let wt_dir = root.join(".worktree").join(name);
+            git_ok(&root, &["worktree", "add", wt_dir.to_str().unwrap(), name]);
+        }
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        assert_eq!(model.projects[0].worktrees.len(), 1);
+        assert_eq!(model.projects[0].git_worktrees.len(), 4);
+
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::SwitchWorktree("wt-1".into()),
+        );
+        assert_eq!(model.projects[0].worktrees.len(), 2);
+        assert!(
+            model.projects[0].active_root().ends_with(".worktree/wt-1"),
+            "active root should be .worktree/wt-1, got {:?}",
+            model.projects[0].active_root()
+        );
+
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::RemoveWorktree {
+                name: "wt-2".into(),
+                force: false,
+            },
+        );
+        assert!(
+            !root.join(".worktree").join("wt-2").exists(),
+            "clean unattached worktree wt-2 should be removed"
+        );
+        assert_eq!(model.projects[0].git_worktrees.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn change_file_context_execution_commands_work_end_to_end() {
+        let (root, remote) = temp_repo("change-ctx-exec");
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "a.txt", "v1\n", "init a");
+        commit(&root, "b.txt", "b1\n", "init b");
+        git_ok(&root, &["branch", "target"]);
+
+        std::fs::write(root.join("a.txt"), "v2\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b2\n").unwrap();
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        run_command(&mut queue, &mut model, &mut runtime, Command::ReloadGit);
+
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::OpenIndexDiff("a.txt".into()),
+        );
+        assert!(model.projects[0].tabs.iter().any(|t| matches!(
+            &t.kind,
+            TabKind::Diff(d) if matches!(&d.source, DiffSource::Index { path } if path == "a.txt")
+        )));
+
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::OpenRepositoryVersion {
+                path: "a.txt".into(),
+            },
+        );
+        assert!(model.projects[0].tabs.iter().any(|t| matches!(
+            &t.kind,
+            TabKind::File(f) if f.doc.text() == "v1\n"
+        )));
+
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::GetFileFromRevision {
+                path: "b.txt".into(),
+                revision: "HEAD".into(),
+            },
+        );
+        assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "b1\n");
+
+        // Dirty unselected file blocks CherryPickChanges in ZH cleanly
+        std::fs::write(root.join("b.txt"), "b2\n").unwrap();
+        model.settings.language = lazecode_core::Language::Chinese;
+        model.toasts.clear();
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::CherryPickChanges {
+                paths: vec!["a.txt".into()],
+                target: "target".into(),
+            },
+        );
+        assert!(
+            model.toasts.iter().any(|t| {
+                matches!(t.kind, ToastKind::Error)
+                    && t.message.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+            }),
+            "expected ZH localized error when unselected changes exist"
+        );
+        assert_eq!(git_ok(&root, &["branch", "--show-current"]), "main");
+
+        // CommitPaths commits b.txt cleanly, leaving a.txt modified
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::CommitPaths {
+                paths: vec!["b.txt".into()],
+                message: "commit b".into(),
+            },
+        );
+        assert_eq!(git_ok(&root, &["log", "-1", "--pretty=%s"]), "commit b");
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v2\n");
+
+        // Now CherryPickChanges moves a.txt change onto target branch
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::CherryPickChanges {
+                paths: vec!["a.txt".into()],
+                target: "target".into(),
+            },
+        );
+        assert_eq!(git_ok(&root, &["branch", "--show-current"]), "target");
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v2\n");
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&remote);

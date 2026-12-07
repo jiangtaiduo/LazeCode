@@ -119,10 +119,12 @@ impl JobQueue {
         let status = self.spawn("branches", key, move || {
             let result = lazecode_git::branches(&job_root).unwrap_or_default();
             let tags = lazecode_git::tags(&job_root).unwrap_or_default();
+            let worktrees = lazecode_git::list_worktrees(&job_root).unwrap_or_default();
             JobResult::BranchesLoaded {
                 root: job_root,
                 result,
                 tags,
+                worktrees,
             }
         });
         if status == SpawnStatus::Duplicate {

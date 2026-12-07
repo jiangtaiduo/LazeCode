@@ -559,28 +559,40 @@ pub(super) fn draw_commit_menu(
                 };
             }
             10 => {
-                // `git rebase -i <onto>` lists the commits *after* onto,
-                // oldest first. The log is newest-first, so walk backwards
-                // from the clicked row to HEAD and reverse.
-                let mut todos = Vec::new();
-                if let Some(project) = model.projects.get(index) {
-                    if let Some(position) = project.log.iter().position(|row| row.id == commit.id) {
-                        for row in project.log[..position].iter().rev() {
-                            if row.parents.len() > 1 || row.in_head == Some(false) {
-                                continue;
+                if commit.in_head == Some(false) {
+                    model.toast(
+                        crate::tr!(
+                            model,
+                            "Only commits in the current branch history can be rebased from here",
+                            "只能从当前分支历史中的提交开始交互式变基"
+                        )
+                        .to_string(),
+                        ToastKind::Warning,
+                    );
+                } else {
+                    // `git rebase -i <onto>` lists the commits *after* onto,
+                    // oldest first. The log is newest-first, so walk backwards
+                    // from the clicked row to HEAD and reverse.
+                    let mut todos = Vec::new();
+                    if let Some(project) = model.projects.get(index) {
+                        if let Some(position) = project.log.iter().position(|row| row.id == commit.id) {
+                            for row in project.log[..position].iter().rev() {
+                                if row.parents.len() > 1 || row.in_head != Some(true) {
+                                    continue;
+                                }
+                                todos.push(crate::runtime::RebaseTodoRow {
+                                    action: "pick".to_string(),
+                                    commit: row.id.clone(),
+                                    message: row.message.lines().next().unwrap_or("").to_string(),
+                                });
                             }
-                            todos.push(crate::runtime::RebaseTodoRow {
-                                action: "pick".to_string(),
-                                commit: row.id.clone(),
-                                message: row.message.lines().next().unwrap_or("").to_string(),
-                            });
                         }
                     }
+                    rt.dialog = DialogState::InteractiveRebase {
+                        onto: commit.id.clone(),
+                        todos,
+                    };
                 }
-                rt.dialog = DialogState::InteractiveRebase {
-                    onto: commit.id.clone(),
-                    todos,
-                };
             }
             11 => {
                 model.queue(Command::CheckoutRevision(commit.id.clone()));
@@ -635,22 +647,18 @@ pub(super) fn draw_commit_menu(
                 };
                 match code {
                     21 => {
-                        for c in newest_first.iter().rev().cloned() {
-                            model.queue(Command::CherryPick { hash: c });
-                        }
+                        model.queue(Command::CherryPickMany(
+                            newest_first.into_iter().rev().collect(),
+                        ));
                     }
                     22 => {
-                        for c in newest_first {
-                            model.queue(Command::RevertCommit { hash: c });
-                        }
+                        model.queue(Command::RevertMany(newest_first));
                     }
                     23 => {
-                        for c in newest_first {
-                            model.queue(Command::DropCommit {
-                                hash: c,
-                                force: false,
-                            });
-                        }
+                        model.queue(Command::DropCommits {
+                            hashes: newest_first,
+                            force: false,
+                        });
                     }
                     24 if newest_first.len() == 2 => {
                         model.queue(Command::CompareOpen {
@@ -663,14 +671,16 @@ pub(super) fn draw_commit_menu(
             }
             15 => {
                 if let Some(project) = model.projects.get(index) {
-                    if let Ok(patch) = lazecode_git::commit_patch(project.active_root(), &commit.id)
-                    {
-                        ui.ctx().copy_text(patch);
-                        model.toast(
-                            crate::tr!(model, "Patch copied to clipboard", "已复制补丁到剪贴板")
-                                .to_string(),
-                            ToastKind::Info,
-                        );
+                    match lazecode_git::commit_patch(project.active_root(), &commit.id) {
+                        Ok(patch) => {
+                            ui.ctx().copy_text(patch);
+                            model.toast(
+                                crate::tr!(model, "Patch copied to clipboard", "已复制补丁到剪贴板")
+                                    .to_string(),
+                                ToastKind::Info,
+                            );
+                        }
+                        Err(err) => model.toast(err.to_string(), ToastKind::Error),
                     }
                 }
             }

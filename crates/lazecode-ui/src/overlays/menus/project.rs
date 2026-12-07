@@ -395,7 +395,47 @@ pub(super) fn draw_worktree_menu(
     let Some(index) = model.active_project else {
         return;
     };
-    let count = model.projects[index].worktrees.len();
+    struct WorktreeMenuRow {
+        name: String,
+        branch: String,
+        path: PathBuf,
+        is_main: bool,
+        is_active: bool,
+    }
+    let active_wt = model.projects[index].active_worktree_index();
+    let mut rows: Vec<WorktreeMenuRow> = Vec::new();
+    let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (wt_idx, worktree) in model.projects[index].worktrees.iter().enumerate() {
+        seen_paths.insert(worktree.path.clone());
+        seen_names.insert(worktree.name.clone());
+        rows.push(WorktreeMenuRow {
+            name: worktree.name.clone(),
+            branch: worktree.branch(),
+            path: worktree.path.clone(),
+            is_main: worktree.is_main,
+            is_active: active_wt == Some(wt_idx),
+        });
+    }
+    let detached_label = crate::tr!(model, "(detached)", "(分离头指针)").to_string();
+    for reg in &model.projects[index].git_worktrees {
+        if reg.prunable || reg.name == "main" {
+            continue;
+        }
+        if seen_paths.contains(&reg.path) || seen_names.contains(&reg.name) {
+            continue;
+        }
+        seen_paths.insert(reg.path.clone());
+        seen_names.insert(reg.name.clone());
+        rows.push(WorktreeMenuRow {
+            name: reg.name.clone(),
+            branch: reg.branch.clone().unwrap_or_else(|| detached_label.clone()),
+            path: reg.path.clone(),
+            is_main: false,
+            is_active: false,
+        });
+    }
+    let count = rows.len();
     let height = 86.0 + (count as f32 * 36.0).min(320.0) + 74.0;
     let rect = popover_rect(rt, screen, menu.anchor, 324.0, height);
     menu_frame(ui, rect, theme);
@@ -410,7 +450,7 @@ pub(super) fn draw_worktree_menu(
         Pos2::new(rect.right() - 14.0, rect.top() + 18.0),
         Align2::RIGHT_CENTER,
         if model.settings.language.is_zh() {
-            format!("{} 个已挂载", count)
+            format!("{} 个工作树", count)
         } else {
             format!("{count} attached")
         },
@@ -429,11 +469,10 @@ pub(super) fn draw_worktree_menu(
             .id_salt("worktree-menu-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for worktree in model.projects[index].worktrees.iter() {
+                for worktree in &rows {
                     let (row, response) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
-                    let is_active = model.projects[index].active_worktree_index()
-                        == Some(row_index(model, index, &worktree.name));
+                    let is_active = worktree.is_active;
                     let row_r = theme.style.control_radius.min(6);
                     if is_active {
                         ui.painter()
@@ -443,7 +482,6 @@ pub(super) fn draw_worktree_menu(
                             .rect_filled(row, egui::CornerRadius::same(row_r), p.hover);
                     }
                     // Branch chip.
-                    let branch = worktree.branch();
                     ui.painter().text(
                         Pos2::new(row.left() + 12.0, row.top() + 9.0),
                         Align2::LEFT_CENTER,
@@ -457,7 +495,7 @@ pub(super) fn draw_worktree_menu(
                             Pos2::new(row.left() + 12.0, row.top() + 17.0),
                             Pos2::new(row.right() - 30.0, row.bottom()),
                         ),
-                        &branch,
+                        &worktree.branch,
                         FontId::monospace(11.5),
                         p.text3,
                         Align2::LEFT_CENTER,
@@ -545,11 +583,7 @@ pub(super) fn draw_worktree_menu(
         close = true;
     }
     if let Some(name) = remove {
-        if let Some(worktree) = model.projects[index]
-            .worktrees
-            .iter()
-            .find(|worktree| worktree.name == name)
-        {
+        if let Some(worktree) = rows.iter().find(|worktree| worktree.name == name) {
             let changes = lazecode_git::snapshot(&worktree.path)
                 .map(|snapshot| snapshot.changes.len())
                 .unwrap_or(0);
@@ -764,14 +798,6 @@ pub(super) fn draw_project_rail_context_menu(
     if !close {
         rt.menu = Some(menu);
     }
-}
-
-fn row_index(model: &AppModel, project: usize, name: &str) -> usize {
-    model.projects[project]
-        .worktrees
-        .iter()
-        .position(|worktree| worktree.name == name)
-        .unwrap_or(0)
 }
 
 /// Default branch for the New worktree dialog. Prefer an unused local branch;

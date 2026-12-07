@@ -109,6 +109,16 @@ pub(super) fn dialog_chrome(
                 )
             }
         }
+        DialogState::ConfirmDeleteBranches { names, .. } => (
+            crate::tr!(model, "Delete selected branches", "删除选中的分支"),
+            if model.settings.language.is_zh() {
+                "将删除选中的分支或标签引用（远程分支会同时请求远端删除）。"
+            } else {
+                "Delete the selected branch/tag refs (remote branches are deleted on the remote)."
+            },
+            460.0,
+            235.0 + (names.len().min(4) as f32) * 18.0,
+        ),
         DialogState::RenameBranch { .. } => (
             crate::tr!(model, "Rename branch", "重命名分支"),
             crate::tr!(model, "The ref name of a local branch is rewritten in place.", "直接重命名本地分支的引用名。"),

@@ -490,3 +490,1078 @@ fn shelf_sidebar_right_click_isolates_cross_shelf_selection() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn find_label(texts: &[(String, Rect)], label: &str) -> Rect {
+    texts
+        .iter()
+        .rev()
+        .find(|(s, _)| s == label)
+        .map(|(_, r)| *r)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing label '{label}' in {:?}",
+                texts.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>()
+            )
+        })
+}
+
+fn run_ui_frame_output(
+    ctx: &egui::Context,
+    model: &mut lazecode_core::AppModel,
+    rt: &mut UiRuntime,
+    step: &mut u64,
+    events: Vec<Event>,
+) -> egui::FullOutput {
+    *step += 1;
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0));
+    let mut viewports = egui::ViewportIdMap::default();
+    viewports.insert(
+        egui::ViewportId::ROOT,
+        egui::ViewportInfo {
+            native_pixels_per_point: Some(1.0),
+            inner_rect: Some(rect),
+            outer_rect: Some(rect),
+            focused: Some(true),
+            ..Default::default()
+        },
+    );
+    let next_time = 1.0 + *step as f64 * 0.016;
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(rect),
+            viewports,
+            time: Some(next_time),
+            events,
+            ..Default::default()
+        },
+        |ui| lazecode_ui::app_ui::draw(ui, model, rt),
+    );
+    output.textures_delta.clear();
+    output
+}
+
+fn click_output_pos(
+    ctx: &egui::Context,
+    model: &mut lazecode_core::AppModel,
+    rt: &mut UiRuntime,
+    step: &mut u64,
+    pos: Pos2,
+) -> egui::FullOutput {
+    let _ = run_ui_frame_output(ctx, model, rt, step, vec![Event::PointerMoved(pos)]);
+    let _ = run_ui_frame_output(
+        ctx,
+        model,
+        rt,
+        step,
+        vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    run_ui_frame_output(
+        ctx,
+        model,
+        rt,
+        step,
+        vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    )
+}
+
+#[test]
+fn worktree_popup_lists_all_registered_worktrees_switches_and_removes() {
+    use lazecode_core::Command;
+    use lazecode_ui::runtime::DialogState;
+
+    let dir = init_fixture("worktree-popup-4");
+    git_ok(&dir, &["branch", "conflict-b"]);
+    git_ok(&dir, &["branch", "new-branch-test"]);
+    git_ok(&dir, &["branch", "temp-worktree"]);
+    git_ok(&dir, &["checkout", "-q", "-b", "pick-test"]);
+    for name in ["conflict-b", "new-branch-test", "temp-worktree"] {
+        let wt_dir = dir.join(".worktree").join(name);
+        git_ok(&dir, &["worktree", "add", wt_dir.to_str().unwrap(), name]);
+    }
+
+    let settings = Settings {
+        lsp_enabled: false,
+        ..Settings::default()
+    };
+    let mut model = make_model(&settings);
+    let project = ProjectState::open(dir.clone(), &settings, None).unwrap();
+    assert_eq!(project.worktrees.len(), 1);
+    assert_eq!(project.git_worktrees.len(), 4);
+    model.projects.push(project);
+    model.active_project = Some(0);
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    let mut step = 0;
+    let anchor = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(4.0));
+
+    for lang in [Language::English, Language::Chinese] {
+        model.settings.language = lang;
+        model.commands.clear();
+        rt.dialog = DialogState::None;
+
+        rt.open_menu(MenuKind::Worktree, anchor, None);
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+
+        let expected_title = if lang.is_zh() { "工作树" } else { "Worktrees" };
+        let expected_attached = if lang.is_zh() { "4 个工作树" } else { "4 attached" };
+        let expected_new = if lang.is_zh() {
+            "新建工作树…"
+        } else {
+            "New worktree…"
+        };
+        assert!(texts.iter().any(|(s, _)| s == expected_title));
+        assert!(texts.iter().any(|(s, _)| s == expected_attached));
+        assert!(texts.iter().any(|(s, _)| s == expected_new));
+        for branch in ["pick-test", "conflict-b", "new-branch-test", "temp-worktree"] {
+            assert!(
+                texts.iter().any(|(s, _)| s == branch),
+                "missing worktree branch '{branch}'"
+            );
+        }
+
+        // Clicking an unattached linked worktree switches to its checkout by name.
+        let target = find_label(&texts, "conflict-b");
+        click_pos(&ctx, &mut model, &mut rt, &mut step, target.center(), PointerButton::Primary);
+        assert!(
+            model.commands.iter().any(|cmd| matches!(
+                cmd,
+                Command::SwitchWorktree(name) if name == "conflict-b"
+            )),
+            "expected SwitchWorktree command, got {:?}",
+            model.commands
+        );
+
+        // Re-open menu and click the remove icon on an unattached linked worktree row.
+        rt.open_menu(MenuKind::Worktree, anchor, None);
+        let texts2 = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let remove_row = find_label(&texts2, "new-branch-test");
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            Pos2::new(410.0, remove_row.top() - 4.0),
+            PointerButton::Primary,
+        );
+        assert!(
+            matches!(
+                &rt.dialog,
+                DialogState::RemoveWorktree { name, worktree_path, .. }
+                    if name == "new-branch-test"
+                        && worktree_path.ends_with(".worktree/new-branch-test")
+            ),
+            "expected RemoveWorktree dialog"
+        );
+        rt.dialog = DialogState::None;
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn branch_popup_actions_and_submenus_work_in_en_and_zh() {
+    use lazecode_core::Command;
+    use lazecode_git::{BranchInfo, PullMode, RemoteInfo};
+    use lazecode_ui::runtime::DialogState;
+
+    let dir = init_fixture("branch-popup-submenus");
+    git_ok(&dir, &["checkout", "-q", "-b", "pick-test"]);
+    let settings = Settings {
+        lsp_enabled: false,
+        ..Settings::default()
+    };
+    let mut model = make_model(&settings);
+    let mut project = ProjectState::open(dir.clone(), &settings, None).unwrap();
+    project.branches = vec![
+        BranchInfo {
+            name: "pick-test".into(),
+            full_name: "refs/heads/pick-test".into(),
+            remote: false,
+            current: true,
+            target: "1111111".into(),
+            tracking: None,
+            ahead: 0,
+            behind: 0,
+        },
+        BranchInfo {
+            name: "conflict-b".into(),
+            full_name: "refs/heads/conflict-b".into(),
+            remote: false,
+            current: false,
+            target: "2222222".into(),
+            tracking: Some("origin/conflict-b".into()),
+            ahead: 0,
+            behind: 1,
+        },
+        BranchInfo {
+            name: "origin/docs-only".into(),
+            full_name: "refs/remotes/origin/docs-only".into(),
+            remote: true,
+            current: false,
+            target: "3333333".into(),
+            tracking: None,
+            ahead: 0,
+            behind: 0,
+        },
+    ];
+    project.tags = vec!["v0.1.1".into()];
+    project.remotes = vec![RemoteInfo {
+        name: "origin".into(),
+        url: "https://example.com/repo.git".into(),
+    }];
+    model.projects.push(project);
+    model.active_project = Some(0);
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    let mut step = 0;
+    let anchor = Rect::from_min_size(Pos2::new(180.0, 28.0), Vec2::new(140.0, 24.0));
+
+    for lang in [Language::English, Language::Chinese] {
+        model.settings.language = lang;
+
+        // Top actions: Update Project... -> Pull dialog, Push... -> Push dialog, New Branch... -> NewBranch
+        for (en, zh, check) in [
+            ("Update Project...", "更新项目...", "pull"),
+            ("Push...", "推送...", "push"),
+            ("New Branch...", "新建分支...", "new_branch"),
+        ] {
+            rt.dialog = DialogState::None;
+            rt.open_menu(MenuKind::Branch, anchor, None);
+            let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+            let label = if lang.is_zh() { zh } else { en };
+            let r = find_label(&texts, label);
+            click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+            match check {
+                "pull" => assert!(matches!(rt.dialog, DialogState::Pull { .. })),
+                "push" => assert!(matches!(rt.dialog, DialogState::Push { .. })),
+                "new_branch" => assert!(matches!(rt.dialog, DialogState::NewBranch { .. })),
+                _ => unreachable!(),
+            }
+        }
+        rt.dialog = DialogState::None;
+
+        // Commit... switches to Commit drawer
+        rt.commit_tab = CommitTab::Shelf;
+        model.ui.sidebar_visible = false;
+        rt.open_menu(MenuKind::Branch, anchor, None);
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let commit_lbl = if lang.is_zh() { "提交..." } else { "Commit..." };
+        let r = find_label(&texts, commit_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+        assert!(model.ui.sidebar_visible);
+        assert_eq!(rt.commit_tab, CommitTab::Commit);
+
+        // Remote branch submenu: `origin/docs-only` (expand `origin` dir if collapsed).
+        rt.open_menu(MenuKind::Branch, anchor, None);
+        let mut bm = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        if !bm.iter().any(|(s, _)| s == "docs-only") {
+            let origin_r = find_label(&bm, "origin");
+            bm = {
+                click_pos(&ctx, &mut model, &mut rt, &mut step, origin_r.center(), PointerButton::Primary);
+                step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new())
+            };
+        }
+        rt.menu = None;
+
+        for (en, zh, expect_mode) in [
+            (
+                "Pull into 'pick-test' Using Rebase",
+                "使用变基将 'origin/docs-only' 拉取到 'pick-test'",
+                PullMode::Rebase,
+            ),
+            (
+                "Pull into 'pick-test' Using Merge",
+                "使用合并将 'origin/docs-only' 拉取到 'pick-test'",
+                PullMode::Merge,
+            ),
+        ] {
+            model.commands.clear();
+            rt.open_menu(MenuKind::Branch, anchor, None);
+            let bm = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+            let row = find_label(&bm, "docs-only");
+            click_pos(&ctx, &mut model, &mut rt, &mut step, row.center(), PointerButton::Primary);
+            let sub = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+            let item_lbl = if lang.is_zh() { zh } else { en };
+            let item = find_label(&sub, item_lbl);
+            click_pos(&ctx, &mut model, &mut rt, &mut step, item.center(), PointerButton::Primary);
+            assert!(
+                model.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    Command::PullBranch { remote_branch, mode }
+                        if remote_branch == "origin/docs-only" && *mode == expect_mode
+                )),
+                "missing PullBranch for '{item_lbl}', got {:?}",
+                model.commands
+            );
+        }
+
+        // Remote submenu Checkout and Rebase
+        rt.open_menu(MenuKind::Branch, anchor, None);
+        let bm = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let row = find_label(&bm, "docs-only");
+        click_pos(&ctx, &mut model, &mut rt, &mut step, row.center(), PointerButton::Primary);
+        let sub = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let cr_lbl = if lang.is_zh() {
+            "检出并变基到 'pick-test'..."
+        } else {
+            "Checkout and Rebase onto 'pick-test'..."
+        };
+        let cr = find_label(&sub, cr_lbl);
+        model.commands.clear();
+        click_pos(&ctx, &mut model, &mut rt, &mut step, cr.center(), PointerButton::Primary);
+        assert!(model.commands.iter().any(|cmd| matches!(
+            cmd,
+            Command::CheckoutAndRebase { branch, onto }
+                if branch == "origin/docs-only" && onto == "pick-test"
+        )));
+
+        // Non-current local branch `conflict-b`: Update -> Command::UpdateBranches(["conflict-b"])
+        model.commands.clear();
+        rt.open_menu(MenuKind::Branch, anchor, None);
+        let bm = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let row = find_label(&bm, "conflict-b");
+        click_pos(&ctx, &mut model, &mut rt, &mut step, row.center(), PointerButton::Primary);
+        let sub = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let upd_lbl = if lang.is_zh() { "更新" } else { "Update" };
+        let upd = find_label(&sub, upd_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, upd.center(), PointerButton::Primary);
+        assert!(
+            model.commands.iter().any(|cmd| matches!(
+                cmd,
+                Command::UpdateBranches(branches) if branches == &vec!["conflict-b".to_string()]
+            )),
+            "expected UpdateBranches(['conflict-b']), got {:?}",
+            model.commands
+        );
+
+        // Tag submenu `v0.1.1`: Checkout, Merge, Push to origin, Delete
+        for (en, zh, check) in [
+            ("Checkout", "检出", "checkout"),
+            ("Merge 'v0.1.1' into 'pick-test'", "将 'v0.1.1' 合并到 'pick-test'", "merge"),
+            ("Push to origin", "推送到 origin", "push_tag"),
+            ("Delete", "删除", "delete_tag"),
+        ] {
+            model.commands.clear();
+            rt.open_menu(MenuKind::Branch, anchor, None);
+            let bm = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+            let row = find_label(&bm, "v0.1.1");
+            click_pos(&ctx, &mut model, &mut rt, &mut step, row.center(), PointerButton::Primary);
+            let sub = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+            let lbl = if lang.is_zh() { zh } else { en };
+            let r = find_label(&sub, lbl);
+            click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+            match check {
+                "checkout" => assert!(model.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    Command::CheckoutRevision(t) if t == "v0.1.1"
+                ))),
+                "merge" => assert!(model.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    Command::Merge { ref_name } if ref_name == "v0.1.1"
+                ))),
+                "push_tag" => assert!(model.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    Command::PushTag { remote, tag } if remote == "origin" && tag == "v0.1.1"
+                ))),
+                "delete_tag" => assert!(model.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    Command::DeleteTag(t) if t == "v0.1.1"
+                ))),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn branch_context_single_and_multi_select_consistency_and_confirmation() {
+    use lazecode_core::{Command, TabKind};
+    use lazecode_git::BranchInfo;
+    use lazecode_ui::runtime::DialogState;
+
+    let dir = init_fixture("branch-context-menus");
+    let settings = Settings {
+        lsp_enabled: false,
+        ..Settings::default()
+    };
+    let mut model = make_model(&settings);
+    let mut project = ProjectState::open(dir.clone(), &settings, None).unwrap();
+    project.branches = vec![
+        BranchInfo {
+            name: "main".into(),
+            full_name: "refs/heads/main".into(),
+            remote: false,
+            current: true,
+            target: "111".into(),
+            tracking: None,
+            ahead: 0,
+            behind: 0,
+        },
+        BranchInfo {
+            name: "b1".into(),
+            full_name: "refs/heads/b1".into(),
+            remote: false,
+            current: false,
+            target: "222".into(),
+            tracking: Some("origin/b1".into()),
+            ahead: 0,
+            behind: 1,
+        },
+        BranchInfo {
+            name: "b2".into(),
+            full_name: "refs/heads/b2".into(),
+            remote: false,
+            current: false,
+            target: "333".into(),
+            tracking: None,
+            ahead: 0,
+            behind: 0,
+        },
+    ];
+    model.projects.push(project);
+    model.active_project = Some(0);
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    let mut step = 0;
+    let _ = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+    let anchor = Rect::from_min_size(Pos2::new(260.0, 220.0), Vec2::splat(4.0));
+
+    for lang in [Language::English, Language::Chinese] {
+        model.settings.language = lang;
+
+        // Single select on `b1`
+        model.projects[0].ref_selection = vec!["b1".into()];
+        let fav_en = if lang.is_zh() { "取消收藏" } else { "Mark favorite" };
+        let fav_zh = if lang.is_zh() { "取消收藏" } else { "Mark favorite" };
+        for (en, zh, kind) in [
+            ("Checkout branch", "检出分支", "checkout"),
+            ("Show Diff with Working Tree", "与工作区比较差异", "diff_local"),
+            ("Merge into current", "合并到当前分支", "merge"),
+            ("Rebase current onto", "变基当前分支到此处", "rebase"),
+            ("Set log filter", "设为日志过滤", "filter"),
+            (fav_en, fav_zh, "fav"),
+        ] {
+            model.commands.clear();
+            rt.open_menu(
+                MenuKind::BranchContext { project: 0 },
+                anchor,
+                Some("b1\u{1}local".into()),
+            );
+            let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+            let r = find_label(&texts, if lang.is_zh() { zh } else { en });
+            click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+            match kind {
+                "checkout" => assert!(
+                    model.commands.iter().any(|c| matches!(c, Command::CheckoutBranch(b) if b == "b1")),
+                    "got commands: {:?}",
+                    model.commands
+                ),
+                "diff_local" => assert!(
+                    model.commands.iter().any(|c| matches!(c, Command::OpenCompareWithLocal { commit } if commit == "b1")),
+                    "got commands: {:?}",
+                    model.commands
+                ),
+                "merge" => assert!(
+                    model.commands.iter().any(|c| matches!(c, Command::Merge { ref_name } if ref_name == "b1")),
+                    "got commands: {:?}",
+                    model.commands
+                ),
+                "rebase" => assert!(
+                    model.commands.iter().any(|c| matches!(c, Command::Rebase { onto } if onto == "b1")),
+                    "got commands: {:?}",
+                    model.commands
+                ),
+                "filter" => {
+                    assert_eq!(model.projects[0].log_query.branch, "b1");
+                    assert!(
+                        model.commands.iter().any(|c| matches!(c, Command::LogFilterChanged)),
+                        "got commands: {:?}",
+                        model.commands
+                    );
+                }
+                "fav" => {
+                    if lang.is_zh() {
+                        assert!(!model.is_favorite_branch(&model.projects[0].root, "b1"));
+                    } else {
+                        assert!(model.is_favorite_branch(&model.projects[0].root, "b1"));
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // Multi-select `["b1", "b2"]`: Compare branches... & Show files diff... share consistent [0]/[1]
+        model.projects[0].ref_selection = vec!["b1".into(), "b2".into()];
+        rt.open_menu(
+            MenuKind::BranchContext { project: 0 },
+            anchor,
+            Some("b1\u{1}local".into()),
+        );
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let cmp_lbl = if lang.is_zh() {
+            "比较所选两个分支…"
+        } else {
+            "Compare branches…"
+        };
+        let cmp_r = find_label(&texts, cmp_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, cmp_r.center(), PointerButton::Primary);
+        assert!(model
+            .projects[0]
+            .tabs
+            .iter()
+            .any(|t| matches!(&t.kind, TabKind::Compare(cmp) if cmp.left == "b1" && cmp.right == "b2")));
+
+        model.commands.clear();
+        rt.open_menu(
+            MenuKind::BranchContext { project: 0 },
+            anchor,
+            Some("b1\u{1}local".into()),
+        );
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let files_diff_lbl = if lang.is_zh() { "显示文件差异…" } else { "Show files diff…" };
+        let fd_r = find_label(&texts, files_diff_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, fd_r.center(), PointerButton::Primary);
+        assert!(
+            model.commands.iter().any(|c| matches!(
+                c,
+                Command::CompareOpen { from, to } if from == "b1" && to == "b2"
+            )),
+            "got commands: {:?}",
+            model.commands
+        );
+
+        // Update selected
+        model.commands.clear();
+        rt.open_menu(
+            MenuKind::BranchContext { project: 0 },
+            anchor,
+            Some("b1\u{1}local".into()),
+        );
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let upd_lbl = if lang.is_zh() { "更新选中项" } else { "Update selected" };
+        let u_r = find_label(&texts, upd_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, u_r.center(), PointerButton::Primary);
+        assert!(
+            model.commands.iter().any(|c| matches!(
+                c,
+                Command::UpdateBranches(v) if v == &vec!["b1".to_string(), "b2".to_string()]
+            )),
+            "got commands: {:?}",
+            model.commands
+        );
+
+        // Delete selected branches opens confirmation dialog FIRST, then confirming emits DeleteBranches
+        model.commands.clear();
+        rt.dialog = DialogState::None;
+        rt.open_menu(
+            MenuKind::BranchContext { project: 0 },
+            anchor,
+            Some("b1\u{1}local".into()),
+        );
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let del_lbl = if lang.is_zh() {
+            "删除选中的分支"
+        } else {
+            "Delete selected branches"
+        };
+        let d_r = find_label(&texts, del_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, d_r.center(), PointerButton::Primary);
+        assert!(
+            !model.commands.iter().any(|c| matches!(c, Command::DeleteBranches { .. })),
+            "deleting selected branches must require confirmation first"
+        );
+        assert!(matches!(
+            &rt.dialog,
+            DialogState::ConfirmDeleteBranches { names, force: false }
+                if names == &vec!["b1".to_string(), "b2".to_string()]
+        ));
+
+        let dlg_texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let confirm_lbl = if lang.is_zh() { "删除" } else { "Delete" };
+        let ok_r = find_label(&dlg_texts, confirm_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, ok_r.center(), PointerButton::Primary);
+        assert!(
+            model.commands.iter().any(|c| matches!(
+                c,
+                Command::DeleteBranches { names, force: false }
+                    if names == &vec!["b1".to_string(), "b2".to_string()]
+            )),
+            "got commands: {:?}",
+            model.commands
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn change_file_context_menu_all_items_and_focus_guard_en_and_zh() {
+    use lazecode_core::Command;
+    use lazecode_ui::runtime::DialogState;
+
+    let dir = init_fixture("change-file-ctx");
+    std::fs::write(dir.join("README.md"), "second commit\n").unwrap();
+    git_ok(&dir, &["add", "README.md"]);
+    git_ok(&dir, &["commit", "-q", "-m", "second"]);
+    let parent_sha = git_ok(&dir, &["rev-parse", "HEAD^"]);
+    std::fs::write(dir.join("README.md"), "modified local\n").unwrap();
+
+    let settings = Settings {
+        lsp_enabled: false,
+        ..Settings::default()
+    };
+    let mut model = make_model(&settings);
+    let mut project = ProjectState::open(dir.clone(), &settings, None).unwrap();
+    if let Some(worktree) = project.worktrees.first_mut() {
+        worktree.git = Some(lazecode_git::snapshot(&dir).unwrap());
+    }
+    project.log = lazecode_git::log(
+        &dir,
+        lazecode_git::LogOptions {
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    model.projects.push(project);
+    model.active_project = Some(0);
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    rt.commit_tab = CommitTab::Commit;
+    let mut step = 0;
+    let anchor = Rect::from_min_size(Pos2::new(140.0, 180.0), Vec2::new(140.0, 20.0));
+
+    for lang in [Language::English, Language::Chinese] {
+        model.settings.language = lang;
+
+        // Verify duplicate "Drop Selected Changes" is removed in both EN & ZH
+        rt.open_menu(
+            MenuKind::ChangeFileContext { project: 0 },
+            anchor,
+            Some("README.md".into()),
+        );
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        assert!(!texts
+            .iter()
+            .any(|(s, _)| s == "Drop Selected Changes" || s == "丢弃选中更改"));
+        rt.menu = None;
+
+        for (en, zh, expect) in [
+            ("Commit File...", "提交文件…", "commit_dlg"),
+            ("Show Diff", "查看差异", "open_diff"),
+            ("Show Diff in a New Tab", "在新标签页查看差异", "open_diff_tab"),
+            ("Compare with Local", "与本地比较", "index_diff"),
+            ("Compare Before with Local", "与本地的前一版本比较", "before_local"),
+            ("Jump to Source", "跳转到源代码", "jump"),
+            ("Open Repository Version", "打开仓库版本", "repo_ver"),
+            ("Revert Selected Changes", "还原选中更改", "revert_dlg"),
+            ("Cherry-Pick Selected Changes", "拣选选中更改", "cp_dlg"),
+            (
+                "Extract Selected Changes to Separate Commit…",
+                "提取选中更改到独立提交…",
+                "extract_dlg",
+            ),
+            ("Create Patch from Local Changes...", "从本地更改创建补丁…", "patch"),
+            ("Get from Revision…", "从版本获取…", "get_rev_dlg"),
+            ("History Up to Here", "到此为止的历史", "history_dlg"),
+            ("Show Changes to Parents", "显示与父提交的差异", "parents"),
+            ("Shelve Changes...", "架藏更改…", "shelve_dlg"),
+            ("Refresh VCS Changes", "刷新 VCS 更改", "reload"),
+            ("New Changelist…", "新建变更列表…", "new_cl_dlg"),
+        ] {
+            model.commands.clear();
+            rt.dialog = DialogState::None;
+            rt.open_menu(
+                MenuKind::ChangeFileContext { project: 0 },
+                anchor,
+                Some("README.md".into()),
+            );
+            let menu_texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+            let lbl = if lang.is_zh() { zh } else { en };
+            let r = find_label(&menu_texts, lbl);
+            click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+
+            match expect {
+                "commit_dlg" => assert!(matches!(rt.dialog, DialogState::CommitFiles { .. })),
+                "open_diff" => assert!(matches!(
+                    model.commands.as_slice(),
+                    [Command::OpenDiff(p)] if p == "README.md"
+                )),
+                "open_diff_tab" => assert!(matches!(
+                    model.commands.as_slice(),
+                    [Command::OpenDiffNewTab(p)] if p == "README.md"
+                )),
+                "index_diff" => assert!(matches!(
+                    model.commands.as_slice(),
+                    [Command::OpenIndexDiff(p)] if p == "README.md"
+                )),
+                "before_local" => assert!(matches!(
+                    model.commands.as_slice(),
+                    [Command::OpenCompareWithLocalDiff { commit, path }]
+                        if commit == "HEAD" && path == "README.md"
+                )),
+                "jump" => assert!(!model.projects[0].tabs.is_empty()),
+                "repo_ver" => assert!(matches!(
+                    model.commands.as_slice(),
+                    [Command::OpenRepositoryVersion { path }] if path == "README.md"
+                )),
+                "revert_dlg" => assert!(matches!(rt.dialog, DialogState::ConfirmDiscard { .. })),
+                "cp_dlg" => assert!(matches!(rt.dialog, DialogState::CherryPickChanges { .. })),
+                "extract_dlg" => assert!(matches!(rt.dialog, DialogState::ExtractChanges { .. })),
+                "patch" => assert!(matches!(
+                    model.commands.as_slice(),
+                    [Command::SavePatch(ps)] if ps == &vec!["README.md".to_string()]
+                )),
+                "get_rev_dlg" => assert!(matches!(
+                    &rt.dialog,
+                    DialogState::GetFileFromRevision { path, .. } if path == "README.md"
+                )),
+                "history_dlg" => assert!(matches!(
+                    &rt.dialog,
+                    DialogState::FileHistory { path, .. } if path == "README.md"
+                )),
+                "parents" => assert!(
+                    model.commands.iter().any(|c| matches!(
+                        c,
+                        Command::OpenCompareWithLocalDiff { commit, path }
+                            if commit == &parent_sha && path == "README.md"
+                    )),
+                    "got commands: {:?}",
+                    model.commands
+                ),
+                "shelve_dlg" => assert!(matches!(rt.dialog, DialogState::NewShelf { .. })),
+                "reload" => assert!(matches!(model.commands.as_slice(), [Command::ReloadGit])),
+                "new_cl_dlg" => assert!(matches!(rt.dialog, DialogState::NewChangelist { .. })),
+                _ => unreachable!(),
+            }
+        }
+
+        // Copy as Patch to Clipboard emits CopyText output
+        model.toasts.clear();
+        rt.open_menu(
+            MenuKind::ChangeFileContext { project: 0 },
+            anchor,
+            Some("README.md".into()),
+        );
+        let menu_texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let copy_lbl = if lang.is_zh() {
+            "复制补丁到剪贴板"
+        } else {
+            "Copy as Patch to Clipboard"
+        };
+        let copy_r = find_label(&menu_texts, copy_lbl);
+        let out = click_output_pos(&ctx, &mut model, &mut rt, &mut step, copy_r.center());
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(
+                cmd,
+                egui::OutputCommand::CopyText(patch)
+                    if patch.contains("README.md") && patch.contains("modified local")
+            )),
+            "expected CopyText patch output"
+        );
+    }
+
+    // Focus guard in ExtractChanges: once focus moves away via Tab, next frame must not steal it back.
+    rt.dialog = DialogState::ExtractChanges {
+        paths: vec!["README.md".into()],
+        value: "split commit".into(),
+        error: None,
+    };
+    let _ = run_ui_frame_output(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+    let initial_focus = ctx.memory(|m| m.focused());
+    assert!(initial_focus.is_some());
+    let _ = run_ui_frame_output(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        vec![Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let after_tab_focus = ctx.memory(|m| m.focused());
+    assert_ne!(after_tab_focus, initial_focus, "Tab should move focus out of TextEdit");
+    let _ = run_ui_frame_output(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        after_tab_focus,
+        "dialogs/files must not steal focus back on next frame"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn log_commit_menu_single_and_multi_select_en_and_zh() {
+    use lazecode_core::Command;
+    use lazecode_git::CommitInfo;
+    use lazecode_ui::runtime::DialogState;
+
+    let dir = init_fixture("log-commit-menus");
+    std::fs::write(dir.join("a.txt"), "c2\n").unwrap();
+    git_ok(&dir, &["add", "a.txt"]);
+    git_ok(&dir, &["commit", "-q", "-m", "c2"]);
+    let c2 = git_ok(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("a.txt"), "c3\n").unwrap();
+    git_ok(&dir, &["add", "a.txt"]);
+    git_ok(&dir, &["commit", "-q", "-m", "c3"]);
+    let c3 = git_ok(&dir, &["rev-parse", "HEAD"]);
+    let c1 = git_ok(&dir, &["rev-parse", "HEAD~2"]);
+
+    let settings = Settings {
+        lsp_enabled: false,
+        ..Settings::default()
+    };
+    let mut model = make_model(&settings);
+    let mut project = ProjectState::open(dir.clone(), &settings, None).unwrap();
+    project.log = vec![
+        CommitInfo {
+            id: c3.clone(),
+            short: c3[..7].to_string(),
+            message: "c3".into(),
+            body: String::new(),
+            author: "T".into(),
+            email: "t@e".into(),
+            time: 3,
+            parents: vec![c2.clone()],
+            in_head: Some(true),
+            refs: Vec::new(),
+            lane: 0,
+            lane_count: 1,
+            edges: Vec::new(),
+        },
+        CommitInfo {
+            id: c2.clone(),
+            short: c2[..7].to_string(),
+            message: "c2".into(),
+            body: String::new(),
+            author: "T".into(),
+            email: "t@e".into(),
+            time: 2,
+            parents: vec![c1.clone()],
+            in_head: Some(true),
+            refs: Vec::new(),
+            lane: 0,
+            lane_count: 1,
+            edges: Vec::new(),
+        },
+        CommitInfo {
+            id: c1.clone(),
+            short: c1[..7].to_string(),
+            message: "c1".into(),
+            body: String::new(),
+            author: "T".into(),
+            email: "t@e".into(),
+            time: 1,
+            parents: Vec::new(),
+            in_head: Some(false),
+            refs: Vec::new(),
+            lane: 0,
+            lane_count: 1,
+            edges: Vec::new(),
+        },
+    ];
+    model.projects.push(project);
+    model.active_project = Some(0);
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    let mut step = 0;
+    let anchor = Rect::from_min_size(Pos2::new(320.0, 220.0), Vec2::splat(4.0));
+
+    for lang in [Language::English, Language::Chinese] {
+        model.settings.language = lang;
+
+        // Multi-select `[c2, c3]` (click order oldest->newest normalized to newest-first)
+        model.projects[0].selected_commits = vec![c2.clone(), c3.clone()];
+        model.projects[0].selected_commit = Some(c2.clone());
+        for (en, zh, kind) in [
+            ("Copy revision numbers", "复制选中的提交哈希", "copy_ids"),
+            ("Compare versions", "比较所选两个版本", "cmp"),
+            ("Squash commits…", "压缩选中的提交…", "squash"),
+            ("Cherry-pick selected", "Cherry-pick 选中项", "cp_many"),
+            ("Revert selected", "Revert 选中项", "rv_many"),
+            ("Drop selected", "Drop 选中项", "drop_many"),
+        ] {
+            model.commands.clear();
+            rt.dialog = DialogState::None;
+            rt.open_menu(
+                MenuKind::LogCommitMenu { project: 0 },
+                anchor,
+                Some(c3.clone()),
+            );
+            let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+            let r = find_label(&texts, if lang.is_zh() { zh } else { en });
+            if kind == "copy_ids" {
+                let out = click_output_pos(&ctx, &mut model, &mut rt, &mut step, r.center());
+                assert!(out.platform_output.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    egui::OutputCommand::CopyText(s) if s.contains(&c2) && s.contains(&c3)
+                )));
+            } else {
+                click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+                match kind {
+                    "cmp" => assert!(matches!(
+                        model.commands.as_slice(),
+                        [Command::CompareOpen { from, to }] if from == &c2 && to == &c3
+                    )),
+                    "squash" => assert!(matches!(
+                        &rt.dialog,
+                        DialogState::Squash { commits, .. } if commits.len() == 2
+                    )),
+                    "cp_many" => assert!(matches!(
+                        model.commands.as_slice(),
+                        [Command::CherryPickMany(hashes)]
+                            if hashes == &vec![c2.clone(), c3.clone()]
+                    )),
+                    "rv_many" => assert!(matches!(
+                        model.commands.as_slice(),
+                        [Command::RevertMany(hashes)]
+                            if hashes == &vec![c3.clone(), c2.clone()]
+                    )),
+                    "drop_many" => assert!(matches!(
+                        model.commands.as_slice(),
+                        [Command::DropCommits { hashes, force: false }]
+                            if hashes == &vec![c3.clone(), c2.clone()]
+                    )),
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        // Single-select on off-HEAD commit (`in_head == Some(false)`) shows toast on Interactive Rebase
+        model.projects[0].selected_commits = vec![c1.clone()];
+        model.projects[0].selected_commit = Some(c1.clone());
+        model.toasts.clear();
+        rt.dialog = DialogState::None;
+        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c1.clone()));
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let rebase_lbl = if lang.is_zh() {
+            "从此提交开始变基…"
+        } else {
+            "Interactive rebase from here…"
+        };
+        let rr = find_label(&texts, rebase_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, rr.center(), PointerButton::Primary);
+        assert!(matches!(rt.dialog, DialogState::None));
+        let expected_warn = if lang.is_zh() {
+            "只能从当前分支历史中的提交开始交互式变基"
+        } else {
+            "Only commits in the current branch history can be rebased from here"
+        };
+        assert!(
+            model.toasts.iter().any(|t| t.message == expected_warn),
+            "expected warning '{expected_warn}', got {:?}",
+            model.toasts.iter().map(|t| t.message.as_str()).collect::<Vec<_>>()
+        );
+
+        // Single-select on HEAD commit (`c3`): opens InteractiveRebase with empty-todos explanation
+        model.projects[0].selected_commits = vec![c3.clone()];
+        model.projects[0].selected_commit = Some(c3.clone());
+        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c3.clone()));
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let rr = find_label(&texts, rebase_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, rr.center(), PointerButton::Primary);
+        assert!(matches!(
+            &rt.dialog,
+            DialogState::InteractiveRebase { onto, todos } if onto == &c3 && todos.is_empty()
+        ));
+        let dlg_texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let empty_hint = if lang.is_zh() {
+            "该提交后没有可重排的提交（可能已是 HEAD）。"
+        } else {
+            "No subsequent commits to rebase after this commit."
+        };
+        assert!(
+            dlg_texts.iter().any(|(s, _)| s == empty_hint),
+            "missing empty interactive-rebase hint '{empty_hint}'"
+        );
+        rt.dialog = DialogState::None;
+
+        // Single-select on `c2`: Go to parent, Go to child, Reset, Drop, Copy commit patch
+        model.projects[0].selected_commits = vec![c2.clone()];
+        model.projects[0].selected_commit = Some(c2.clone());
+        model.commands.clear();
+        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c2.clone()));
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let parent_lbl = if lang.is_zh() { "跳转到父提交" } else { "Go to parent commit" };
+        let pr = find_label(&texts, parent_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, pr.center(), PointerButton::Primary);
+        assert_eq!(model.projects[0].selected_commit.as_deref(), Some(c1.as_str()));
+
+        model.projects[0].selected_commits = vec![c2.clone()];
+        model.projects[0].selected_commit = Some(c2.clone());
+        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c2.clone()));
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let child_lbl = if lang.is_zh() { "跳转到子提交" } else { "Go to child commit" };
+        let cr = find_label(&texts, child_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, cr.center(), PointerButton::Primary);
+        assert_eq!(model.projects[0].selected_commit.as_deref(), Some(c3.as_str()));
+
+        model.projects[0].selected_commits = vec![c2.clone()];
+        model.projects[0].selected_commit = Some(c2.clone());
+        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c2.clone()));
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let reset_lbl = if lang.is_zh() {
+            "重置分支到此处…"
+        } else {
+            "Reset current branch to here…"
+        };
+        let rsr = find_label(&texts, reset_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, rsr.center(), PointerButton::Primary);
+        assert!(matches!(&rt.dialog, DialogState::Reset { hash, .. } if hash == &c2));
+        rt.dialog = DialogState::None;
+
+        model.commands.clear();
+        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c2.clone()));
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let drop_lbl = if lang.is_zh() { "Drop 该提交" } else { "Drop commit" };
+        let dr = find_label(&texts, drop_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, dr.center(), PointerButton::Primary);
+        assert!(matches!(
+            model.commands.as_slice(),
+            [Command::DropCommit { hash, force: false }] if hash == &c2
+        ));
+
+        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c2.clone()));
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let patch_lbl = if lang.is_zh() {
+            "复制提交补丁"
+        } else {
+            "Copy commit patch"
+        };
+        let ptr = find_label(&texts, patch_lbl);
+        let out = click_output_pos(&ctx, &mut model, &mut rt, &mut step, ptr.center());
+        assert!(out.platform_output.commands.iter().any(|cmd| matches!(
+            cmd,
+            egui::OutputCommand::CopyText(patch) if patch.contains("c2")
+        )));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -436,6 +436,12 @@ pub(super) fn draw_dialog(
         close |= arm_close;
         confirm |= arm_confirm;
     }
+    if matches!(&dialog, DialogState::ConfirmDeleteBranches { .. }) {
+        let (arm_close, arm_confirm) =
+            branch::draw_confirm_delete_branches(ui, model, theme, rect, &mut dialog);
+        close |= arm_close;
+        confirm |= arm_confirm;
+    }
     if matches!(&dialog, DialogState::RenameBranch { .. }) {
         let (arm_close, arm_confirm) = branch::draw_rename_branch(ui, theme, rect, &mut dialog);
         close |= arm_close;
@@ -520,7 +526,8 @@ pub(super) fn draw_dialog(
         DialogState::RemoveWorktree { dirty: false, .. } => {
             crate::tr!(model, "Remove", "删除")
         }
-        DialogState::DeleteBranch { force, .. } => {
+        DialogState::DeleteBranch { force, .. }
+        | DialogState::ConfirmDeleteBranches { force, .. } => {
             if *force {
                 crate::tr!(model, "Force delete", "强制删除")
             } else {

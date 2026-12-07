@@ -747,14 +747,12 @@ pub(super) fn draw_compare_branch_commit_menu(
             }
             21 => {
                 // Cherry-pick chronologically (oldest selected commit first).
-                for hash in newest_first.iter().rev() {
-                    model.queue(Command::CherryPick { hash: hash.clone() });
-                }
+                model.queue(Command::CherryPickMany(
+                    newest_first.into_iter().rev().collect(),
+                ));
             }
             22 => {
-                for hash in &newest_first {
-                    model.queue(Command::RevertCommit { hash: hash.clone() });
-                }
+                model.queue(Command::RevertMany(newest_first));
             }
             _ => {}
         }

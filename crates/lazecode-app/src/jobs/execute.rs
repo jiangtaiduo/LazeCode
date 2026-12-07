@@ -132,6 +132,9 @@ fn localize_git_error(err: &str, zh: bool) -> String {
     if let Some(files) = trimmed.strip_prefix("stash applied with conflicts:") {
         return format!("恢复贮藏时发生冲突：{}", files.trim());
     }
+    if trimmed.contains("rebase conflict: resolve the unmerged files") {
+        return "变基冲突：请先解决未合并的文件".to_string();
+    }
     if trimmed.contains("no rebase in progress") {
         return "当前没有进行中的变基".to_string();
     }
@@ -147,7 +150,87 @@ fn localize_git_error(err: &str, zh: bool) -> String {
     if trimmed.contains("there is no merge to abort") || trimmed.contains("MERGE_HEAD missing") {
         return "当前没有进行中的合并".to_string();
     }
+    if trimmed.contains("already checked out in worktree") {
+        return format!("目标分支已在其他工作树检出：{trimmed}");
+    }
+    if trimmed.contains("checked out in worktree") {
+        return format!("该分支正在其他工作树使用，无法直接操作：{trimmed}");
+    }
+    if trimmed.contains("has staged or unstaged changes")
+        || trimmed.contains("working tree has uncommitted changes")
+    {
+        return "工作区存在未提交的更改，请先提交或贮藏后再试".to_string();
+    }
+    if trimmed.contains("unselected local change would be carried to") {
+        return format!("存在未选中的本地更改会随分支切换带走，请先提交、贮藏或一并包含：{trimmed}");
+    }
+    if trimmed.contains("cannot cherry-pick while HEAD is detached") {
+        return "分离头指针状态下无法拣选更改到其他分支".to_string();
+    }
+    if trimmed.contains("has no upstream")
+        || trimmed.contains("There is no tracking information")
+    {
+        return "当前分支未配置上游追踪分支".to_string();
+    }
+    if trimmed.contains("cannot fast-forward diverged branch") {
+        return format!("本地与上游已分叉，无法快进更新：{trimmed}");
+    }
+    if trimmed.contains("squash selection must be the newest contiguous commits") {
+        return "压缩提交必须选中当前分支顶部的连续提交".to_string();
+    }
+    if trimmed.contains("squashing the root commit is not supported") {
+        return "不支持压缩根提交".to_string();
+    }
+    if trimmed.contains("cannot delete the current branch") {
+        return "无法删除当前所在分支".to_string();
+    }
+    if trimmed.contains("not fully merged") {
+        return format!("分支尚未完全合并：{trimmed}");
+    }
     err.to_string()
+}
+
+/// Run a multi-commit git mutation sequentially in one worker so queued operations
+/// never race on `HEAD` or `.git/index.lock`; stops cleanly at the first failure.
+fn run_sequential_git_batch<T, E: std::fmt::Display>(
+    items: &[String],
+    zh: bool,
+    verb_zh: &str,
+    verb_en: &str,
+    mut op: impl FnMut(&str) -> Result<T, E>,
+) -> (bool, String) {
+    let total = items.len();
+    if total == 0 {
+        return (
+            true,
+            if zh {
+                format!("没有需要{verb_zh}的提交")
+            } else {
+                format!("No commits to {verb_en}")
+            },
+        );
+    }
+    let mut done = 0usize;
+    for item in items {
+        if let Err(err) = op(item) {
+            let localized = localize_git_error(&err.to_string(), zh);
+            let msg = if done == 0 {
+                localized
+            } else if zh {
+                format!("已完成 {done}/{total}，后续{verb_zh}失败：{localized}")
+            } else {
+                format!("{verb_en} {done}/{total} succeeded before error: {localized}")
+            };
+            return (false, msg);
+        }
+        done += 1;
+    }
+    let msg = if zh {
+        format!("已{verb_zh} {done} 个提交")
+    } else {
+        format!("{verb_en} {done} commit(s)")
+    };
+    (true, msg)
 }
 
 /// The "commit and push" intent is a one-shot request: a rejected or
@@ -742,7 +825,11 @@ impl JobQueue {
                     .any(|tab| matches!(tab.kind, TabKind::File(_)) && tab.is_dirty());
                 if dirty {
                     model.toast(
-                        "Save or discard editor changes before switching branches",
+                        if model.settings.language.is_zh() {
+                            "切换分支前请先保存或放弃编辑器中的未保存修改"
+                        } else {
+                            "Save or discard editor changes before switching branches"
+                        },
                         ToastKind::Warning,
                     );
                     return;
@@ -768,7 +855,7 @@ impl JobQueue {
                         },
                         Err(err) => JobResult::OpDone {
                             root: job_root,
-                            message: err.to_string(),
+                            message: localize_git_error(&err.to_string(), zh),
                             ok: false,
                             refresh: false,
                             reload_files: false,
@@ -787,7 +874,11 @@ impl JobQueue {
                     .any(|tab| matches!(tab.kind, TabKind::File(_)) && tab.is_dirty());
                 if dirty {
                     model.toast(
-                        "Save or discard editor changes before switching branches",
+                        if model.settings.language.is_zh() {
+                            "切换分支前请先保存或放弃编辑器中的未保存修改"
+                        } else {
+                            "Save or discard editor changes before switching branches"
+                        },
                         ToastKind::Warning,
                     );
                     return;
@@ -801,7 +892,7 @@ impl JobQueue {
                         if let Err(err) = lazecode_git::checkout_branch(&root, &branch) {
                             return JobResult::OpDone {
                                 root,
-                                message: err.to_string(),
+                                message: localize_git_error(&err.to_string(), zh),
                                 ok: false,
                                 refresh: false,
                                 reload_files: false,
@@ -819,7 +910,7 @@ impl JobQueue {
                                         format!("Checked out {branch} and rebased onto {onto}")
                                     }
                                 }
-                                Err(err) => err.to_string(),
+                                Err(err) => localize_git_error(&err.to_string(), zh),
                             },
                             ok: result.is_ok(),
                             refresh: true,
@@ -932,12 +1023,75 @@ impl JobQueue {
                         }
                         Err(err) => JobResult::OpDone {
                             root: job_root,
-                            message: err.to_string(),
+                            message: localize_git_error(&err.to_string(), zh),
                             ok: false,
                             refresh: false,
                             reload_files: false,
                             clear_commit_message: false,
                         },
+                    }
+                });
+            }
+            Command::DeleteBranches { names, force } => {
+                let zh = model.settings.language.is_zh();
+                let Some(project) = model.active_project() else {
+                    return;
+                };
+                let root = project.active_root().to_path_buf();
+                let key = format!(
+                    "delete-branches:{}:{force}:{}",
+                    root.display(),
+                    payload_hash(&names)
+                );
+                self.spawn("delete-branches", key, move || {
+                    let branches = lazecode_git::branches(&root).unwrap_or_default();
+                    let tags = lazecode_git::tags(&root).unwrap_or_default();
+                    let mut deleted = 0usize;
+                    let mut errors: Vec<String> = Vec::new();
+                    for name in &names {
+                        let res: Result<(), anyhow::Error> =
+                            if branches.iter().any(|b| b.remote && b.name == *name) {
+                                lazecode_git::delete_remote_branch(&root, name).map(drop)
+                            } else if branches.iter().any(|b| !b.remote && b.name == *name) {
+                                if force {
+                                    lazecode_git::force_delete_branch(&root, name)
+                                } else {
+                                    lazecode_git::delete_branch(&root, name)
+                                }
+                            } else if tags.iter().any(|t| t == name) {
+                                lazecode_git::delete_tag(&root, name)
+                            } else {
+                                Err(anyhow::anyhow!("ref '{name}' does not exist"))
+                            };
+                        match res {
+                            Ok(()) => deleted += 1,
+                            Err(err) => errors.push(format!(
+                                "{name}: {}",
+                                localize_git_error(&err.to_string(), zh)
+                            )),
+                        }
+                    }
+                    let ok = errors.is_empty();
+                    let message = if ok {
+                        if zh {
+                            format!("已删除 {deleted} 个引用")
+                        } else {
+                            format!("Deleted {deleted} ref(s)")
+                        }
+                    } else if deleted == 0 {
+                        errors.join("; ")
+                    } else if zh {
+                        format!("已删除 {deleted} 个，部分失败：{}", errors.join("; "))
+                    } else {
+                        format!("Deleted {deleted}; failed: {}", errors.join("; "))
+                    };
+                    JobResult::OpDone {
+                        root,
+                        message,
+                        ok,
+                        refresh: deleted > 0,
+                        reload_files: false,
+                        clear_commit_message: false,
                     }
                 });
             }
@@ -995,7 +1149,7 @@ impl JobQueue {
                         },
                         Err(err) => JobResult::OpDone {
                             root: job_root,
-                            message: err.to_string(),
+                            message: localize_git_error(&err.to_string(), zh),
                             ok: false,
                             refresh: false,
                             reload_files: false,
@@ -1034,7 +1188,7 @@ impl JobQueue {
                         },
                         Err(err) => JobResult::OpDone {
                             root: job_root,
-                            message: err.to_string(),
+                            message: localize_git_error(&err.to_string(), zh),
                             ok: false,
                             refresh: false,
                             reload_files: false,
@@ -1068,7 +1222,7 @@ impl JobQueue {
                         },
                         Err(err) => JobResult::OpDone {
                             root: job_root,
-                            message: err.to_string(),
+                            message: localize_git_error(&err.to_string(), zh),
                             ok: false,
                             refresh: false,
                             reload_files: false,
@@ -1103,7 +1257,7 @@ impl JobQueue {
                                     "Fetched all remotes".to_string()
                                 }
                             }
-                            Err(err) => err.to_string(),
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
                         refresh: result.is_ok(),
@@ -1255,12 +1409,127 @@ impl JobQueue {
                         },
                         Err(err) => JobResult::OpDone {
                             root: root.clone(),
-                            message: err.to_string(),
+                            message: localize_git_error(&err.to_string(), zh),
                             ok: false,
                             refresh: true,
                             reload_files: true,
                             clear_commit_message: false,
                         },
+                    }
+                });
+            }
+            Command::PullBranch {
+                remote_branch,
+                mode,
+            } => {
+                let zh = model.settings.language.is_zh();
+                let root = model
+                    .active_project()
+                    .map(|project| project.active_root().to_path_buf())
+                    .unwrap_or_default();
+                let rb = remote_branch.clone();
+                self.spawn(
+                    "pull-branch",
+                    format!("pull-b:{root:?}:{rb}:{mode:?}"),
+                    move || {
+                        let result = lazecode_git::pull_branch(&root, &rb, mode);
+                        JobResult::OpDone {
+                            root,
+                            message: match &result {
+                                Ok(_) => {
+                                    if zh {
+                                        format!("已将 {rb} 拉取并集成到当前分支")
+                                    } else {
+                                        format!("Pulled {rb} into current branch")
+                                    }
+                                }
+                                Err(err) => localize_git_error(&err.to_string(), zh),
+                            },
+                            ok: result.is_ok(),
+                            refresh: true,
+                            reload_files: true,
+                            clear_commit_message: false,
+                        }
+                    },
+                );
+            }
+            Command::UpdateBranches(names) => {
+                let zh = model.settings.language.is_zh();
+                let Some(project) = model.active_project() else {
+                    return;
+                };
+                let root = project.active_root().to_path_buf();
+                let key = format!("update-branches:{root:?}:{}", payload_hash(&names));
+                self.spawn("update-branches", key, move || {
+                    let branches = lazecode_git::branches(&root).unwrap_or_default();
+                    let has_remote = names
+                        .iter()
+                        .any(|n| branches.iter().any(|b| b.remote && b.name == *n));
+                    let locals: Vec<String> = names
+                        .iter()
+                        .filter(|n| branches.iter().any(|b| !b.remote && b.name == **n))
+                        .cloned()
+                        .collect();
+                    let mut notes: Vec<String> = Vec::new();
+                    let mut errors: Vec<String> = Vec::new();
+                    if has_remote {
+                        match lazecode_git::fetch_all(&root) {
+                            Ok(_) => notes.push(if zh {
+                                "已获取远程更新".to_string()
+                            } else {
+                                "Fetched remote updates".to_string()
+                            }),
+                            Err(err) => errors.push(localize_git_error(&err.to_string(), zh)),
+                        }
+                    }
+                    let mut updated = 0usize;
+                    for branch in &locals {
+                        match lazecode_git::update_branch(&root, branch) {
+                            Ok(status) => {
+                                updated += 1;
+                                if locals.len() == 1 && !has_remote {
+                                    notes.push(if status.contains("already up to date") {
+                                        if zh {
+                                            format!("{branch} 已是最新")
+                                        } else {
+                                            status
+                                        }
+                                    } else if status.contains("ahead of upstream") {
+                                        if zh {
+                                            format!("{branch} 领先于上游")
+                                        } else {
+                                            status
+                                        }
+                                    } else if zh {
+                                        format!("已更新分支 {branch}")
+                                    } else {
+                                        status
+                                    });
+                                }
+                            }
+                            Err(err) => errors.push(format!(
+                                "{branch}: {}",
+                                localize_git_error(&err.to_string(), zh)
+                            )),
+                        }
+                    }
+                    let ok = errors.is_empty();
+                    let message = if !errors.is_empty() {
+                        errors.join("; ")
+                    } else if !notes.is_empty() && locals.len() <= 1 && !has_remote {
+                        notes.join("; ")
+                    } else if zh {
+                        format!("已更新 {} 个分支", updated + usize::from(has_remote))
+                    } else {
+                        format!("Updated {} target(s)", updated + usize::from(has_remote))
+                    };
+                    JobResult::OpDone {
+                        root,
+                        message,
+                        ok,
+                        refresh: true,
+                        reload_files: updated > 0,
+                        clear_commit_message: false,
                     }
                 });
             }
@@ -1674,9 +1943,34 @@ impl JobQueue {
                                 format!("Cherry-picked {hash}")
                             }
                             .to_string(),
-                            Err(err) => err.to_string(),
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
+                        refresh: true,
+                        reload_files: true,
+                        clear_commit_message: false,
+                    }
+                });
+            }
+            Command::CherryPickMany(hashes) => {
+                let zh = model.settings.language.is_zh();
+                let root = model
+                    .active_project()
+                    .map(|project| project.active_root().to_path_buf())
+                    .unwrap_or_default();
+                let key = format!("cp-many:{root:?}:{}", payload_hash(&hashes));
+                self.spawn("cherry-pick-many", key, move || {
+                    let (ok, message) = run_sequential_git_batch(
+                        &hashes,
+                        zh,
+                        "cherry-pick",
+                        "Cherry-picked",
+                        |hash| lazecode_git::cherry_pick(&root, hash),
+                    );
+                    JobResult::OpDone {
+                        root,
+                        message,
+                        ok,
                         refresh: true,
                         reload_files: true,
                         clear_commit_message: false,
@@ -1809,9 +2103,31 @@ impl JobQueue {
                                     format!("Reverted {hash}")
                                 }
                             }
-                            Err(err) => err.to_string(),
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
+                        refresh: true,
+                        reload_files: true,
+                        clear_commit_message: false,
+                    }
+                });
+            }
+            Command::RevertMany(hashes) => {
+                let zh = model.settings.language.is_zh();
+                let root = model
+                    .active_project()
+                    .map(|project| project.active_root().to_path_buf())
+                    .unwrap_or_default();
+                let key = format!("rv-many:{root:?}:{}", payload_hash(&hashes));
+                self.spawn("revert-many", key, move || {
+                    let (ok, message) =
+                        run_sequential_git_batch(&hashes, zh, "revert", "Reverted", |hash| {
+                            lazecode_git::revert(&root, hash)
+                        });
+                    JobResult::OpDone {
+                        root,
+                        message,
+                        ok,
                         refresh: true,
                         reload_files: true,
                         clear_commit_message: false,
@@ -1836,9 +2152,31 @@ impl JobQueue {
                                     format!("Dropped commit {hash}")
                                 }
                             }
-                            Err(err) => err.to_string(),
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
+                        refresh: true,
+                        reload_files: true,
+                        clear_commit_message: false,
+                    }
+                });
+            }
+            Command::DropCommits { hashes, force } => {
+                let zh = model.settings.language.is_zh();
+                let root = model
+                    .active_project()
+                    .map(|project| project.active_root().to_path_buf())
+                    .unwrap_or_default();
+                let key = format!("drop-many:{root:?}:{}", payload_hash(&hashes));
+                self.spawn("drop-many", key, move || {
+                    let (ok, message) =
+                        run_sequential_git_batch(&hashes, zh, "删除提交", "Dropped", |hash| {
+                            lazecode_git::drop_commit(&root, hash, force)
+                        });
+                    JobResult::OpDone {
+                        root,
+                        message,
+                        ok,
                         refresh: true,
                         reload_files: true,
                         clear_commit_message: false,
@@ -1866,7 +2204,7 @@ impl JobQueue {
                                         format!("Reset to {hash}")
                                     }
                                 }
-                                Err(err) => err.to_string(),
+                                Err(err) => localize_git_error(&err.to_string(), zh),
                             },
                             ok: result.is_ok(),
                             refresh: true,
@@ -1899,7 +2237,7 @@ impl JobQueue {
                                         format!("Squash succeeded: {msg}")
                                     }
                                 }
-                                Err(err) => err.to_string(),
+                                Err(err) => localize_git_error(&err.to_string(), zh),
                             },
                             ok: result.is_ok(),
                             refresh: true,
@@ -2068,7 +2406,7 @@ impl JobQueue {
                                         format!("Checked out revision {revision}")
                                     }
                                 }
-                                Err(err) => err.to_string(),
+                                Err(err) => localize_git_error(&err.to_string(), zh),
                             },
                             ok: result.is_ok(),
                             refresh: true,
@@ -2987,7 +3325,7 @@ impl JobQueue {
                                         format!("Restored {path} from {revision}")
                                     }
                                 }
-                                Err(err) => err.to_string(),
+                                Err(err) => localize_git_error(&err.to_string(), zh),
                             },
                             ok: result.is_ok(),
                             // A failed checkout can still have touched paths
@@ -3022,7 +3360,7 @@ impl JobQueue {
                                     format!("已将选中更改移动到 {target}（未提交）")
                                 }
                                 Ok(message) => message.clone(),
-                                Err(err) => err.to_string(),
+                                Err(err) => localize_git_error(&err.to_string(), zh),
                             },
                             ok: result.is_ok(),
                             refresh: true,
@@ -3622,20 +3960,22 @@ impl JobQueue {
                     return;
                 };
                 let project_root = project.root.clone();
-                let worktree_path = project
+                let attached = project
                     .worktrees
                     .iter()
-                    .find(|worktree| worktree.name == name)
-                    .map(|worktree| worktree.path.clone());
+                    .find(|worktree| worktree.name == name);
+                let registered = project
+                    .git_worktrees
+                    .iter()
+                    .find(|worktree| worktree.name == name);
+                let is_main = attached.is_some_and(|w| w.is_main) || name == "main";
+                let worktree_path = attached
+                    .map(|w| w.path.clone())
+                    .or_else(|| registered.map(|w| w.path.clone()));
                 let Some(worktree_path) = worktree_path else {
                     return;
                 };
-                if project
-                    .worktrees
-                    .iter()
-                    .find(|worktree| worktree.name == name)
-                    .is_some_and(|worktree| worktree.is_main)
-                {
+                if is_main {
                     model.toast(
                         if model.settings.language.is_zh() {
                             "主工作树不能被删除"

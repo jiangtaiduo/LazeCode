@@ -390,16 +390,6 @@ fn change_menu_items(
         false,
         true,
     ));
-    items.push(change_menu_item(
-        if model.settings.language.is_zh() {
-            "丢弃选中更改".to_string()
-        } else {
-            "Drop Selected Changes".to_string()
-        },
-        35,
-        true,
-        true,
-    ));
     if single {
         items.push(change_menu_item(
             if zh {
@@ -650,22 +640,6 @@ fn apply_change_menu_action(
                 value: String::new(),
                 error: None,
             };
-        }
-        35 => {
-            let paths = discardable_paths(ctx);
-            if paths.is_empty() {
-                model.toast(
-                    crate::tr!(
-                        model,
-                        "Use Delete for untracked files",
-                        "未跟踪文件请使用「删除」"
-                    )
-                    .to_string(),
-                    ToastKind::Warning,
-                );
-            } else {
-                rt.dialog = DialogState::ConfirmDiscard { paths };
-            }
         }
         36 => {
             rt.dialog = DialogState::GetFileFromRevision {

@@ -122,7 +122,9 @@ pub(super) fn draw_path_input_dialogs(
             .align(egui::Align2::LEFT_CENTER)
             .font(FontId::monospace(11.0)),
     );
-    response.request_focus();
+    if ui.memory(|m| m.focused().is_none()) {
+        response.request_focus();
+    }
     if let Some(err) = error {
         ui.painter().text(
             Pos2::new(input.left(), input.bottom() + 12.0),
@@ -250,7 +252,9 @@ pub(super) fn draw_commit_files(
             .hint_text(crate::tr!(model, "Commit message", "提交信息"))
             .font(FontId::proportional(12.0)),
     );
-    response.request_focus();
+    if ui.memory(|m| m.focused().is_none()) {
+        response.request_focus();
+    }
     if let Some(err) = error {
         ui.painter().text(
             Pos2::new(input.left(), input.bottom() + 12.0),
@@ -310,7 +314,9 @@ pub(super) fn draw_get_file_from_revision(
             ))
             .font(FontId::monospace(10.5)),
     );
-    response.request_focus();
+    if ui.memory(|m| m.focused().is_none()) {
+        response.request_focus();
+    }
     if let Some(err) = error {
         ui.painter().text(
             Pos2::new(input.left(), input.bottom() + 12.0),
@@ -367,7 +373,9 @@ pub(super) fn draw_cherry_pick_changes(
             .hint_text(crate::tr!(model, "Target branch", "目标分支"))
             .font(FontId::monospace(10.5)),
     );
-    response.request_focus();
+    if ui.memory(|m| m.focused().is_none()) {
+        response.request_focus();
+    }
     if let Some(err) = error {
         ui.painter().text(
             Pos2::new(input.left(), input.bottom() + 12.0),

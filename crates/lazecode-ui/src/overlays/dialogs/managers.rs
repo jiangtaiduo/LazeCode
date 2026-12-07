@@ -1106,6 +1106,16 @@ pub(super) fn draw_interactive_rebase_dialog(
         egui::ScrollArea::vertical()
             .id_salt("rebase-scroll")
             .show(ui, |ui| {
+                if todos.is_empty() {
+                    ui.label(
+                        egui::RichText::new(if zh {
+                            "该提交后没有可重排的提交（可能已是 HEAD）。"
+                        } else {
+                            "No subsequent commits to rebase after this commit."
+                        })
+                        .color(p.text3),
+                    );
+                }
                 for item in todos.iter_mut() {
                     let (row, _) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());

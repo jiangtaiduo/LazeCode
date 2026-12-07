@@ -2315,4 +2315,116 @@ mod tests {
         assert_eq!(after.diff.deletions, 0);
         let _ = std::fs::remove_dir_all(&root_path);
     }
+
+    #[test]
+    fn compare_swap_flips_open_compare_commits_diff_tab() {
+        let (root, remote) = temp_repo("compare-swap-diff");
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "a.txt", "one\n", "c1");
+        let c1 = git_ok(&root, &["rev-parse", "HEAD"]);
+        commit(&root, "a.txt", "one\ntwo\n", "c2");
+        let c2 = git_ok(&root, &["rev-parse", "HEAD"]);
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::CompareOpen {
+                from: c1.clone(),
+                to: c2.clone(),
+            },
+        );
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::OpenCompareCommitsDiff {
+                from: c1.clone(),
+                to: c2.clone(),
+                path: "a.txt".into(),
+            },
+        );
+        run_command(&mut queue, &mut model, &mut runtime, Command::CompareSwap);
+
+        let session = model.projects[0].compare_session.as_ref().unwrap();
+        assert_eq!((session.from.as_str(), session.to.as_str()), (c2.as_str(), c1.as_str()));
+        let tab_matches = model.projects[0].tabs.iter().any(|tab| match &tab.kind {
+            TabKind::Diff(diff) => matches!(
+                &diff.source,
+                DiffSource::CompareCommits { from, to, path }
+                    if *from == c2 && *to == c1 && path == "a.txt"
+            ),
+            _ => false,
+        });
+        assert!(tab_matches, "open CompareCommits diff tab must swap with session");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn stash_shelf_and_sequencer_toasts_respect_language_setting() {
+        let (root, remote) = temp_repo("i18n-toasts");
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "a.txt", "one\n", "c1");
+
+        for lang in [lazecode_core::Language::English, lazecode_core::Language::Chinese] {
+            let zh = lang.is_zh();
+            let (mut model, mut runtime, mut queue) = open_command_model(&root);
+            model.settings.language = lang;
+
+            std::fs::write(root.join("a.txt"), "one\nstash\n").unwrap();
+            run_command(
+                &mut queue,
+                &mut model,
+                &mut runtime,
+                Command::StashPush {
+                    message: Some("s".into()),
+                    include_untracked: false,
+                },
+            );
+            std::fs::write(root.join("a.txt"), "one\nshelf\n").unwrap();
+            run_command(
+                &mut queue,
+                &mut model,
+                &mut runtime,
+                Command::ShelfSave {
+                    name: "s1".into(),
+                    paths: vec!["a.txt".into()],
+                },
+            );
+            run_command(&mut queue, &mut model, &mut runtime, Command::ShelfDelete("s1".into()));
+
+            let mut cmds = vec![
+                (Command::StashApply("stash@{0}".into()), true),
+                (Command::StashPop("stash@{0}".into()), false),
+                (Command::ShelfPurgeDeleted("s1".into()), false),
+                (Command::RebaseAbort, false),
+                (Command::AbortCherryPick, false),
+                (Command::RevertAbort, false),
+            ];
+            for (cmd, reset_after) in cmds.drain(..) {
+                model.toasts.clear();
+                run_command(&mut queue, &mut model, &mut runtime, cmd);
+                let msg = model.toasts.last().map(|t| t.message.as_str()).unwrap_or("");
+                let has_cjk = msg.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+                if zh {
+                    assert!(has_cjk, "expected Chinese toast in ZH mode, got '{msg}'");
+                } else {
+                    assert!(!has_cjk, "expected English toast in EN mode, got '{msg}'");
+                }
+                if reset_after {
+                    git_ok(&root, &["reset", "--hard", "HEAD"]);
+                }
+            }
+            git_ok(&root, &["reset", "--hard", "HEAD"]);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
 }

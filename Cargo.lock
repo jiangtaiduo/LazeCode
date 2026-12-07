@@ -3982,7 +3982,6 @@ dependencies = [
  "flate2",
  "gix",
  "gix-imara-diff",
- "ignore",
  "lazecode-fs",
  "lazecode-text",
  "log",

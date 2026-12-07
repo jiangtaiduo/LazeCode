@@ -19,6 +19,7 @@ mod managers;
 mod push;
 mod stash;
 mod sync;
+mod unversioned;
 mod worktree;
 
 use managers::{
@@ -103,8 +104,21 @@ pub(super) fn draw_dialog(
     let mut dialog = std::mem::replace(&mut rt.dialog, DialogState::None);
     // Esc 关闭对话框（稳定版行为）；冲突解决编辑器除外——里面是用户
     // 手工合并的内容，误按 Esc 直接丢弃太危险。
-    let esc_closes = !matches!(dialog, DialogState::ConflictResolve { .. } | DialogState::Push { .. });
+    let esc_closes = !matches!(
+        dialog,
+        DialogState::ConflictResolve { .. }
+            | DialogState::Push { .. }
+            | DialogState::UnversionedFiles { .. }
+    );
     if esc_closes && ui.input(|input| input.key_pressed(Key::Escape)) {
+        return;
+    }
+    if let DialogState::UnversionedFiles { ui: mut unv_ui } = dialog {
+        let mut close = false;
+        unversioned::draw_unversioned_dialog(ui, model, theme, screen, &mut unv_ui, &mut close);
+        if !close {
+            rt.dialog = DialogState::UnversionedFiles { ui: unv_ui };
+        }
         return;
     }
     if matches!(&dialog, DialogState::Push { .. }) {

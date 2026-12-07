@@ -124,13 +124,17 @@ impl JobQueue {
                     let old_fp = worktree_index
                         .and_then(|index| project.worktrees[index].git.as_ref())
                         .map(git_diff_fingerprint);
-                    let old_head = old_fp.as_ref().map(|(head, branch, _)| (head.clone(), branch.clone()));
+                    let old_head = old_fp
+                        .as_ref()
+                        .map(|(head, branch, _)| (head.clone(), branch.clone()));
                     let query = project.log_query.clone();
                     project.apply_git_snapshot(&root, result);
                     let new_fp = worktree_index
                         .and_then(|index| project.worktrees[index].git.as_ref())
                         .map(git_diff_fingerprint);
-                    let new_head = new_fp.as_ref().map(|(head, branch, _)| (head.clone(), branch.clone()));
+                    let new_head = new_fp
+                        .as_ref()
+                        .map(|(head, branch, _)| (head.clone(), branch.clone()));
                     state_changed = old_fp != new_fp;
                     if old_head != new_head {
                         self.refresh_log(root.clone(), query, 0);
@@ -493,21 +497,26 @@ impl JobQueue {
                 );
                 if !root.as_os_str().is_empty() {
                     if let Some(project) = model.project_mut_for_git_root(&root) {
-                        // Close tabs of rolled-back files (even dirty): the
+                        // Close tabs of rolled-back/deleted files (even dirty): the
                         // file is gone, a tab would be a ghost buffer.
-                        let mut closed: Vec<u64> = Vec::new();
-                        for path in &paths {
-                            let absolute = root.join(path);
-                            for tab in &project.tabs {
-                                if let TabKind::File(file) = &tab.kind {
-                                    if file.doc.path == absolute {
-                                        closed.push(tab.id);
+                        if !paths.is_empty() {
+                            let deleted_set: std::collections::HashSet<&str> =
+                                paths.iter().map(String::as_str).collect();
+                            let closed: Vec<u64> = project
+                                .tabs
+                                .iter()
+                                .filter_map(|tab| match &tab.kind {
+                                    TabKind::File(file) => {
+                                        let rel = file.doc.path.strip_prefix(&root).ok()?;
+                                        let rel_str = rel.to_string_lossy();
+                                        deleted_set.contains(rel_str.as_ref()).then_some(tab.id)
                                     }
-                                }
+                                    _ => None,
+                                })
+                                .collect();
+                            for tab_id in closed {
+                                project.close_tab(tab_id);
                             }
-                        }
-                        for tab_id in closed {
-                            project.close_tab(tab_id);
                         }
                     }
                     model.settle_single_files_workspace();

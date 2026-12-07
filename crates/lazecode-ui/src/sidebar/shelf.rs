@@ -270,30 +270,38 @@ pub(super) fn shelf_view(
                             Align2::LEFT_CENTER,
                         );
                         if *deleted {
-                            // 删除行：删除线（稳定版 line-through 近似）。
+                            // 删除行：按真实绘制字宽绘制删除线，避免 CJK 偏短。
+                            let strike_w = crate::widgets::text_width(
+                                ui.painter(),
+                                name,
+                                FontId::proportional(12.5),
+                            )
+                            .min(name_rect.width());
                             ui.painter().hline(
-                                (rect.left() + 24.0)
-                                    ..=(rect.left() + 24.0 + 7.0 * name.chars().count() as f32),
+                                (rect.left() + 24.0)..=(rect.left() + 24.0 + strike_w),
                                 rect.center().y,
                                 Stroke::new(1.0, p.text3),
                             );
                         }
+                        let meta_date = shelf_date(
+                            rt.shelf_deleted
+                                .iter()
+                                .chain(rt.shelf_entries.iter())
+                                .find(|entry| &entry.name == name)
+                                .map(|entry| entry.created)
+                                .unwrap_or(0),
+                        );
+                        let meta_text = if model.settings.language.is_zh() {
+                            format!("{count} 个文件，{meta_date}")
+                        } else if *count == 1 {
+                            format!("1 file, {meta_date}")
+                        } else {
+                            format!("{count} files, {meta_date}")
+                        };
                         ui.painter().text(
                             Pos2::new(rect.right() - 10.0, rect.center().y),
                             Align2::RIGHT_CENTER,
-                            crate::tr!(model, "{n} files, {date}", "{n} 个文件，{date}")
-                                .replace("{n}", &count.to_string())
-                                .replace(
-                                    "{date}",
-                                    &shelf_date(
-                                        rt.shelf_deleted
-                                            .iter()
-                                            .chain(rt.shelf_entries.iter())
-                                            .find(|entry| &entry.name == name)
-                                            .map(|entry| entry.created)
-                                            .unwrap_or(0),
-                                    ),
-                                ),
+                            meta_text,
                             FontId::proportional(11.0),
                             p.text3,
                         );
@@ -404,9 +412,11 @@ pub(super) fn shelf_view(
                                 model,
                                 crate::runtime::ActiveListRegion::ShelfList,
                             );
-                            let paths = if rt.shelf_file_sel.contains(path) {
+                            let paths = if shelf_file_selected(rt, shelf, path) {
                                 rt.shelf_file_sel.clone()
                             } else {
+                                rt.shelf_selected = Some(shelf.clone());
+                                rt.shelf_file_sel = vec![path.clone()];
                                 vec![path.clone()]
                             };
                             let payload = std::iter::once(shelf.clone())

@@ -224,16 +224,31 @@ pub(super) fn dialog_chrome(
             460.0,
             250.0,
         ),
-        DialogState::ConfirmDeleteShelf { .. } => (
-            crate::tr!(model, "Delete shelf", "删除架藏"),
-            crate::tr!(
-                model,
-                "Delete this shelf? The shelved patch will be removed permanently.",
-                "删除此架藏？架藏补丁将被永久移除。"
-            ),
-            440.0,
-            210.0,
-        ),
+        DialogState::ConfirmDeleteShelf { purge, .. } => {
+            if *purge {
+                (
+                    crate::tr!(model, "Purge shelf", "彻底删除架藏"),
+                    crate::tr!(
+                        model,
+                        "Permanently delete this shelf from Recently Deleted? This cannot be undone.",
+                        "从「最近删除」中彻底移除此架藏？此操作不可撤销。"
+                    ),
+                    460.0,
+                    210.0,
+                )
+            } else {
+                (
+                    crate::tr!(model, "Delete shelf", "删除架藏"),
+                    crate::tr!(
+                        model,
+                        "Move this shelf to Recently Deleted? You can restore it later.",
+                        "将此架藏移至「最近删除」？之后仍可恢复。"
+                    ),
+                    440.0,
+                    210.0,
+                )
+            }
+        }
         DialogState::ConfirmDropStash { stash } => (
             if stash.is_some() {
                 crate::tr!(model, "Drop stash", "丢弃贮藏")

@@ -108,6 +108,11 @@ static SVGS: &[(&str, &str, bool)] = &[
         false,
     ),
     (
+        "minus",
+        mono!("1.45", "<path d=\"M3.1 8h9.8\"/>"),
+        false,
+    ),
+    (
         "close_small",
         mono!("1.5", "<path d=\"M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6\"/>"),
         false,

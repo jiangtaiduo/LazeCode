@@ -275,34 +275,44 @@ pub(crate) fn collect_changes(
         }
     }
 
-    // Untracked files. Ignored files stay out of the list, matching `git status`.
-    let walker = ignore::WalkBuilder::new(workdir)
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .follow_links(false)
-        .max_depth(Some(64))
-        .filter_entry(|entry| !lazecode_fs::is_default_ignored(entry.file_name()))
-        .build();
-    for entry in walker {
-        let Ok(entry) = entry else { continue };
-        if !entry
-            .file_type()
-            .is_some_and(|ty| ty.is_file() || ty.is_symlink())
-        {
+    // Untracked files via native Git dirwalk: respects `.gitignore`,
+    // `.git/info/exclude`, `core.excludesFile`, submodules and nested git
+    // boundaries without applying IDE-only directory exclusions.
+    let walk_options = repo
+        .dirwalk_options()?
+        .emit_untracked(gix::dir::walk::EmissionMode::Matching)
+        .emit_ignored(None)
+        .emit_tracked(false)
+        .emit_pruned(false)
+        .emit_empty_directories(false)
+        .recurse_repositories(false);
+    let mut collect = gix::dir::walk::delegate::Collect::default();
+    let interrupt = std::sync::atomic::AtomicBool::new(false);
+    repo.dirwalk(
+        &index,
+        std::iter::empty::<gix::bstr::BString>(),
+        &interrupt,
+        walk_options,
+        &mut collect,
+    )?;
+    for (entry, _) in collect.into_entries_by_path() {
+        if entry.status != gix::dir::entry::Status::Untracked {
             continue;
         }
-        let Ok(rel) = entry.path().strip_prefix(workdir) else {
+        if !matches!(
+            entry.disk_kind,
+            Some(gix::dir::entry::Kind::File | gix::dir::entry::Kind::Symlink)
+        ) {
             continue;
-        };
+        }
         // On Unix a backslash is a normal filename character; translating it
         // to a separator can turn a harmless filename into a path escape.
-        let path = rel.to_string_lossy().into_owned();
+        let path = String::from_utf8_lossy(entry.rela_path.as_ref()).into_owned();
         // Paths present in HEAD are owned by the staged-deletion scan above
         // (with its net HEAD ↔ worktree check); walking them here too would
         // resurrect index-only phantoms as untracked entries.
-        if index_map.contains_key(&path)
+        if path.is_empty()
+            || index_map.contains_key(&path)
             || conflicted.contains(&path)
             || head_map.contains_key(&path)
         {
@@ -341,6 +351,9 @@ pub(crate) fn changes(repo: &gix::Repository, workdir: &Path) -> Result<Vec<Chan
     let mut filters = crate::filter::FilterContext::new(repo)?;
     let mut changes = collect_changes(repo, workdir, &head_map, &mut filters)?;
     for change in &mut changes {
+        if change.untracked {
+            continue;
+        }
         let (old, new) = file_sides(repo, workdir, &change.path, &head_map, &mut filters)?;
         let (additions, deletions, binary) = compute_stats(&old, &new);
         change.additions = additions;

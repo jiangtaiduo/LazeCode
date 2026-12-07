@@ -17,7 +17,8 @@ use shelf::*;
 use stash::*;
 use tree::*;
 
-pub use changes::{conflict_resolve_command, start_fresh_selection};
+pub(crate) use changes::{build_compressed_dirs, format_file_count, CompressedDir};
+pub use changes::{conflict_resolve_command, start_fresh_selection, UNVERSIONED_INLINE_LIMIT};
 
 const HEAD_H: f32 = 36.0;
 const FOOT_H: f32 = 25.0;

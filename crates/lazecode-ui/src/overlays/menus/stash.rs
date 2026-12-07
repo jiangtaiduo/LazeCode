@@ -480,6 +480,7 @@ pub(super) fn draw_shelf_context_menu(
             rt.dialog = crate::runtime::DialogState::ConfirmDeleteShelf {
                 name: name.clone(),
                 purge: deleted,
+                from_manager: false,
             };
             close = true;
         }

@@ -14,7 +14,6 @@ log.workspace = true
 gix.workspace = true
 similar.workspace = true
 parking_lot.workspace = true
-ignore.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 lazecode-text.workspace = true

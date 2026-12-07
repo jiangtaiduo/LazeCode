@@ -362,7 +362,15 @@ pub(super) fn draw_shelf_manager_dialog(
         // Unshelve…（对齐稳定版）：逐文件勾选 + 目标 changelist。
         let r_un =
             Rect::from_min_size(Pos2::new(r2.right() + 8.0, bottom_y), Vec2::new(90.0, 24.0));
-        if secondary_button(ui, r_un, "Unshelve…", None, theme).clicked() {
+        if secondary_button(
+            ui,
+            r_un,
+            crate::tr!(model, "Unshelve…", "恢复架藏…"),
+            None,
+            theme,
+        )
+        .clicked()
+        {
             if let Some(active) = model.active_project {
                 let root = model.projects[active].active_root().to_path_buf();
                 match lazecode_git::shelf_files(&root, shelf_name) {
@@ -392,6 +400,7 @@ pub(super) fn draw_shelf_manager_dialog(
             rt.dialog = DialogState::ConfirmDeleteShelf {
                 name: shelf_name.clone(),
                 purge: false,
+                from_manager: true,
             };
             *close = true;
         }
@@ -1063,15 +1072,11 @@ pub(super) fn draw_interactive_rebase_dialog(
     ui.painter().text(
         Pos2::new(header.left() + 16.0, header.center().y),
         Align2::LEFT_CENTER,
-        format!(
-            "{} onto {}",
-            if zh {
-                "交互式变基"
-            } else {
-                "Interactive Rebase"
-            },
-            onto
-        ),
+        if zh {
+            format!("交互式变基到 {onto}")
+        } else {
+            format!("Interactive Rebase onto {onto}")
+        },
         FontId::proportional(12.0),
         p.text,
     );

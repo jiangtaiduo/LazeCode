@@ -1,7 +1,155 @@
 //! Command dispatch: one arm per `Command`, each spawning the matching
 //! background job.
 
+use std::path::Path;
+
 use super::*;
+/// Validate that a repo-relative path has only normal segments (no `..` or root).
+fn safe_rel_path(root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() {
+        return None;
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(root.join(rel_path))
+}
+
+/// Check whether `dir_abs` on disk contains exclusively files/symlinks present
+/// in `selected` (no `.git`, no unselected files, no empty subdirectories).
+fn dir_covered_exclusively_by_selected(
+    root: &Path,
+    dir_abs: &Path,
+    selected: &HashSet<&str>,
+) -> bool {
+    let Ok(read_dir) = std::fs::read_dir(dir_abs) else {
+        return false;
+    };
+    let mut had_entry = false;
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if entry.file_name().eq_ignore_ascii_case(".git") {
+            return false;
+        }
+        let Ok(ty) = entry.file_type() else {
+            return false;
+        };
+        let path = entry.path();
+        if ty.is_dir() {
+            if !dir_covered_exclusively_by_selected(root, &path, selected) {
+                return false;
+            }
+            had_entry = true;
+        } else if ty.is_file() || ty.is_symlink() {
+            let Ok(rel) = path.strip_prefix(root) else {
+                return false;
+            };
+            let rel_str = rel.to_string_lossy();
+            if !selected.contains(rel_str.as_ref()) {
+                return false;
+            }
+            had_entry = true;
+        } else {
+            return false;
+        }
+    }
+    had_entry
+}
+
+/// Coalesce purely-untracked directory subtrees into single trash targets so
+/// deleting thousands of files (e.g. `node_modules`) never sends thousands of
+/// individual trash requests while keeping ignored/tracked siblings untouched.
+fn resolve_untracked_trash_targets(root: &Path, paths: &[String]) -> Vec<PathBuf> {
+    if paths.len() <= 16 {
+        return paths
+            .iter()
+            .filter_map(|p| safe_rel_path(root, p))
+            .collect();
+    }
+    let selected: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    #[derive(Default)]
+    struct Node<'a> {
+        dirs: std::collections::BTreeMap<&'a str, Node<'a>>,
+        files: Vec<&'a str>,
+    }
+    let mut tree = Node::default();
+    for path in paths {
+        if safe_rel_path(root, path).is_none() {
+            continue;
+        }
+        let mut cur = &mut tree;
+        let parts: Vec<&str> = path.split('/').collect();
+        for seg in &parts[..parts.len().saturating_sub(1)] {
+            cur = cur.dirs.entry(*seg).or_default();
+        }
+        cur.files.push(path.as_str());
+    }
+    fn collect_targets(
+        root: &Path,
+        prefix: &str,
+        node: &Node<'_>,
+        selected: &HashSet<&str>,
+        out: &mut Vec<PathBuf>,
+    ) {
+        for (seg, child) in &node.dirs {
+            let dir_rel = if prefix.is_empty() {
+                (*seg).to_string()
+            } else {
+                format!("{prefix}/{seg}")
+            };
+            let dir_abs = root.join(&dir_rel);
+            if dir_covered_exclusively_by_selected(root, &dir_abs, selected) {
+                out.push(dir_abs);
+            } else {
+                collect_targets(root, &dir_rel, child, selected, out);
+            }
+        }
+        for file_rel in &node.files {
+            if let Some(abs) = safe_rel_path(root, file_rel) {
+                out.push(abs);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect_targets(root, "", &tree, &selected, &mut out);
+    out
+}
+
+/// Localize well-known English diagnostics emitted by git CLI / `lazecode_git`
+/// when `zh` is enabled; unknown messages pass through untouched.
+fn localize_git_error(err: &str, zh: bool) -> String {
+    if !zh {
+        return err.to_string();
+    }
+    let trimmed = err.trim();
+    if let Some(files) = trimmed.strip_prefix("stash applied with conflicts:") {
+        return format!("恢复贮藏时发生冲突：{}", files.trim());
+    }
+    if trimmed.contains("no rebase in progress") {
+        return "当前没有进行中的变基".to_string();
+    }
+    if trimmed.contains("no cherry-pick in progress") {
+        return "当前没有进行中的 Cherry-Pick".to_string();
+    }
+    if trimmed.contains("no revert in progress") {
+        return "当前没有进行中的 Revert".to_string();
+    }
+    if trimmed.contains("merge conflict: resolve the unmerged files") {
+        return "存在合并冲突：请先解决未合并的文件".to_string();
+    }
+    if trimmed.contains("there is no merge to abort") || trimmed.contains("MERGE_HEAD missing") {
+        return "当前没有进行中的合并".to_string();
+    }
+    err.to_string()
+}
+
 /// The "commit and push" intent is a one-shot request: a rejected or
 /// unqueued commit must not leave the push dialog armed for a later commit.
 fn clear_commit_push_intent(model: &mut AppModel) {
@@ -794,6 +942,7 @@ impl JobQueue {
                 });
             }
             Command::DeleteRemoteBranch(name) => {
+                let zh = model.settings.language.is_zh();
                 let Some(project) = model.active_project() else {
                     return;
                 };
@@ -805,8 +954,14 @@ impl JobQueue {
                     JobResult::OpDone {
                         root: job_root,
                         message: match &result {
-                            Ok(message) => message.clone(),
-                            Err(err) => err.to_string(),
+                            Ok(_) => {
+                                if zh {
+                                    format!("已删除远程分支 {name}")
+                                } else {
+                                    format!("Deleted remote branch {name}")
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
                         refresh: result.is_ok(),
@@ -1003,26 +1158,27 @@ impl JobQueue {
                             None
                         };
                         let result = match (branch_result, tags_result) {
-                            (Ok(_text), Some(Err(err))) => {
-                                Err(anyhow::anyhow!("branch pushed, but tags failed: {err}"))
-                            }
+                            (Ok(_text), Some(Err(err))) => Err(anyhow::anyhow!(if zh {
+                                format!("分支已推送，但标签推送失败：{err}")
+                            } else {
+                                format!("branch pushed, but tags failed: {err}")
+                            })),
                             (Ok(text), _) => Ok(text),
                             (Err(err), _) => Err(err),
                         };
                         match result {
-                            Ok(text) => JobResult::OpDone {
+                            Ok(_text) => JobResult::OpDone {
                                 root: root.clone(),
-                                message: {
-                                    let trimmed = text.lines().last().unwrap_or("").to_string();
-                                    if trimmed.is_empty() {
-                                        if zh {
-                                            format!("已推送到 {remote}")
-                                        } else {
-                                            format!("Pushed to {remote}")
-                                        }
+                                message: if zh {
+                                    if effective_target == branch {
+                                        format!("已推送 {branch} 到 {remote}")
                                     } else {
-                                        trimmed
+                                        format!("已推送 {branch} 到 {remote}:{effective_target}")
                                     }
+                                } else if effective_target == branch {
+                                    format!("Pushed {branch} to {remote}")
+                                } else {
+                                    format!("Pushed {branch} to {remote}:{effective_target}")
                                 },
                                 ok: true,
                                 refresh: true,
@@ -1031,7 +1187,7 @@ impl JobQueue {
                             },
                             Err(err) => JobResult::OpDone {
                                 root: root.clone(),
-                                message: err.to_string(),
+                                message: localize_git_error(&err.to_string(), zh),
                                 ok: false,
                                 // A branch push may have succeeded before tag
                                 // pushing failed; refresh anyway.
@@ -1044,6 +1200,7 @@ impl JobQueue {
                 );
             }
             Command::PushTag { remote, tag } => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1056,8 +1213,14 @@ impl JobQueue {
                         JobResult::OpDone {
                             root: root.clone(),
                             message: match &result {
-                                Ok(message) => message.clone(),
-                                Err(err) => err.to_string(),
+                                Ok(_) => {
+                                    if zh {
+                                        format!("已推送标签 {tag} 到 {remote}")
+                                    } else {
+                                        format!("Pushed tag {tag} to {remote}")
+                                    }
+                                }
+                                Err(err) => localize_git_error(&err.to_string(), zh),
                             },
                             ok: result.is_ok(),
                             refresh: result.is_ok(),
@@ -1174,6 +1337,7 @@ impl JobQueue {
                 );
             }
             Command::RemoteRename { from, to } => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1184,8 +1348,14 @@ impl JobQueue {
                     move || {
                         let ok = lazecode_git::remote_rename(&root, &from, &to);
                         let message = match &ok {
-                            Ok(()) => format!("Renamed remote {from} → {to}"),
-                            Err(err) => err.to_string(),
+                            Ok(()) => {
+                                if zh {
+                                    format!("已重命名远程 {from} → {to}")
+                                } else {
+                                    format!("Renamed remote {from} → {to}")
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         };
                         JobResult::OpDone {
                             root,
@@ -1199,6 +1369,7 @@ impl JobQueue {
                 );
             }
             Command::RemoteSetUrl { name, url } => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1209,8 +1380,14 @@ impl JobQueue {
                     move || {
                         let ok = lazecode_git::remote_set_url(&root, &name, &url);
                         let message = match &ok {
-                            Ok(()) => format!("Updated remote {name}"),
-                            Err(err) => err.to_string(),
+                            Ok(()) => {
+                                if zh {
+                                    format!("已更新远程 {name}")
+                                } else {
+                                    format!("Updated remote {name}")
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         };
                         JobResult::OpDone {
                             root,
@@ -1224,6 +1401,7 @@ impl JobQueue {
                 );
             }
             Command::RemoteEdit { from, name, url } => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1242,8 +1420,14 @@ impl JobQueue {
                         JobResult::OpDone {
                             root,
                             message: match &result {
-                                Ok(()) => format!("Updated remote {name}"),
-                                Err(err) => err.to_string(),
+                                Ok(()) => {
+                                    if zh {
+                                        format!("已更新远程 {name}")
+                                    } else {
+                                        format!("Updated remote {name}")
+                                    }
+                                }
+                                Err(err) => localize_git_error(&err.to_string(), zh),
                             },
                             ok: result.is_ok(),
                             refresh: result.is_ok(),
@@ -1254,6 +1438,7 @@ impl JobQueue {
                 );
             }
             Command::Merge { ref_name } => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1263,8 +1448,14 @@ impl JobQueue {
                     JobResult::OpDone {
                         root,
                         message: match &result {
-                            Ok(_) => format!("Merged {ref_name}"),
-                            Err(err) => err.to_string(),
+                            Ok(_) => {
+                                if zh {
+                                    format!("已合并 {ref_name}")
+                                } else {
+                                    format!("Merged {ref_name}")
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
                         refresh: true,
@@ -1274,6 +1465,7 @@ impl JobQueue {
                 });
             }
             Command::MergeContinue => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1283,8 +1475,14 @@ impl JobQueue {
                     JobResult::OpDone {
                         root,
                         message: match &result {
-                            Ok(_) => "merge finished".to_string(),
-                            Err(err) => err.to_string(),
+                            Ok(_) => {
+                                if zh {
+                                    "合并已完成".to_string()
+                                } else {
+                                    "Merge finished".to_string()
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
                         refresh: true,
@@ -1294,6 +1492,7 @@ impl JobQueue {
                 });
             }
             Command::MergeAbort => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1303,8 +1502,14 @@ impl JobQueue {
                     JobResult::OpDone {
                         root,
                         message: match &result {
-                            Ok(_) => "merge aborted".to_string(),
-                            Err(err) => err.to_string(),
+                            Ok(_) => {
+                                if zh {
+                                    "已中止合并".to_string()
+                                } else {
+                                    "Merge aborted".to_string()
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
                         refresh: true,
@@ -1314,6 +1519,7 @@ impl JobQueue {
                 });
             }
             Command::Rebase { onto } => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1323,8 +1529,14 @@ impl JobQueue {
                     JobResult::OpDone {
                         root,
                         message: match &result {
-                            Ok(_) => format!("Rebased onto {onto}"),
-                            Err(err) => err.to_string(),
+                            Ok(_) => {
+                                if zh {
+                                    format!("已变基到 {onto}")
+                                } else {
+                                    format!("Rebased onto {onto}")
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
                         refresh: true,
@@ -1334,6 +1546,7 @@ impl JobQueue {
                 });
             }
             Command::InteractiveRebase { onto, steps } => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1346,8 +1559,14 @@ impl JobQueue {
                         JobResult::OpDone {
                             root,
                             message: match &result {
-                                Ok(_) => format!("Interactive rebase onto {onto} done"),
-                                Err(err) => err.to_string(),
+                                Ok(_) => {
+                                    if zh {
+                                        format!("已完成到 {onto} 的交互式变基")
+                                    } else {
+                                        format!("Interactive rebase onto {onto} done")
+                                    }
+                                }
+                                Err(err) => localize_git_error(&err.to_string(), zh),
                             },
                             ok: result.is_ok(),
                             refresh: true,
@@ -1358,6 +1577,7 @@ impl JobQueue {
                 );
             }
             Command::RebaseContinue => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1367,8 +1587,14 @@ impl JobQueue {
                     JobResult::OpDone {
                         root,
                         message: match &result {
-                            Ok(_) => "rebase continuing".to_string(),
-                            Err(err) => err.to_string(),
+                            Ok(_) => {
+                                if zh {
+                                    "已继续变基".to_string()
+                                } else {
+                                    "Rebase continuing".to_string()
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
                         refresh: true,
@@ -1378,6 +1604,7 @@ impl JobQueue {
                 });
             }
             Command::RebaseAbort => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1387,8 +1614,14 @@ impl JobQueue {
                     JobResult::OpDone {
                         root,
                         message: match &result {
-                            Ok(_) => "rebase aborted".to_string(),
-                            Err(err) => err.to_string(),
+                            Ok(_) => {
+                                if zh {
+                                    "已中止变基".to_string()
+                                } else {
+                                    "Rebase aborted".to_string()
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
                         refresh: true,
@@ -1398,6 +1631,7 @@ impl JobQueue {
                 });
             }
             Command::RebaseSkip => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1407,8 +1641,14 @@ impl JobQueue {
                     JobResult::OpDone {
                         root,
                         message: match &result {
-                            Ok(_) => "rebase skipped".to_string(),
-                            Err(err) => err.to_string(),
+                            Ok(_) => {
+                                if zh {
+                                    "已跳过当前变基提交".to_string()
+                                } else {
+                                    "Rebase skipped".to_string()
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
                         refresh: true,
@@ -1444,6 +1684,7 @@ impl JobQueue {
                 });
             }
             Command::ContinueCherryPick => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1453,8 +1694,14 @@ impl JobQueue {
                     JobResult::OpDone {
                         root,
                         message: match &result {
-                            Ok(_) => "cherry-pick 继续".to_string(),
-                            Err(err) => err.to_string(),
+                            Ok(_) => {
+                                if zh {
+                                    "cherry-pick 继续".to_string()
+                                } else {
+                                    "Cherry-pick continuing".to_string()
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
                         refresh: true,
@@ -1464,6 +1711,7 @@ impl JobQueue {
                 });
             }
             Command::AbortCherryPick => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1473,8 +1721,14 @@ impl JobQueue {
                     JobResult::OpDone {
                         root,
                         message: match &result {
-                            Ok(_) => "cherry-pick 已中止".to_string(),
-                            Err(err) => err.to_string(),
+                            Ok(_) => {
+                                if zh {
+                                    "cherry-pick 已中止".to_string()
+                                } else {
+                                    "Cherry-pick aborted".to_string()
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
                         refresh: true,
@@ -1484,6 +1738,7 @@ impl JobQueue {
                 });
             }
             Command::RevertContinue => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1493,8 +1748,14 @@ impl JobQueue {
                     JobResult::OpDone {
                         root,
                         message: match &result {
-                            Ok(_) => "revert continuing".to_string(),
-                            Err(err) => err.to_string(),
+                            Ok(_) => {
+                                if zh {
+                                    "已继续 Revert".to_string()
+                                } else {
+                                    "Revert continuing".to_string()
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
                         refresh: true,
@@ -1504,6 +1765,7 @@ impl JobQueue {
                 });
             }
             Command::RevertAbort => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -1513,8 +1775,14 @@ impl JobQueue {
                     JobResult::OpDone {
                         root,
                         message: match &result {
-                            Ok(_) => "revert aborted".to_string(),
-                            Err(err) => err.to_string(),
+                            Ok(_) => {
+                                if zh {
+                                    "已中止 Revert".to_string()
+                                } else {
+                                    "Revert aborted".to_string()
+                                }
+                            }
+                            Err(err) => localize_git_error(&err.to_string(), zh),
                         },
                         ok: result.is_ok(),
                         refresh: true,
@@ -1648,7 +1916,8 @@ impl JobQueue {
                     .map(|project| project.active_root().to_path_buf())
                     .unwrap_or_default();
                 let paths = paths.clone();
-                self.spawn("vcs-add", format!("vcsa:{root:?}:{paths:?}"), move || {
+                let job_key = format!("vcsa:{root:?}:{}", payload_hash(&paths));
+                self.spawn("vcs-add", job_key, move || {
                     // 对齐稳定版 handleAddToVcs：git add 后刷新快照，
                     // 文件随之移出 Unversioned 组；toast 文案也逐字对齐。
                     let result = lazecode_git::ops::stage(&root, &paths);
@@ -1684,6 +1953,52 @@ impl JobQueue {
                         refresh: true,
                         reload_files: false,
                         clear_commit_message: false,
+                    }
+                });
+            }
+            Command::DeleteUntrackedPaths(paths) => {
+                let zh = model.settings.language.is_zh();
+                let root = model
+                    .active_project()
+                    .map(|project| project.active_root().to_path_buf())
+                    .unwrap_or_default();
+                let paths = paths.clone();
+                let job_key = format!("vcstrash:{root:?}:{}", payload_hash(&paths));
+                self.spawn("vcs-trash", job_key, move || {
+                    let targets = resolve_untracked_trash_targets(&root, &paths);
+                    let count = paths.len();
+                    let result = lazecode_fs::move_all_to_trash(&targets);
+                    let (deleted_paths, failed, message) = match result {
+                        Ok(()) => {
+                            let msg = if count == 1 {
+                                let name = paths[0].rsplit('/').next().unwrap_or(&paths[0]);
+                                if zh {
+                                    format!("已删除 {name}（已移入废纸篓）")
+                                } else {
+                                    format!("Deleted {name} (moved to the trash)")
+                                }
+                            } else if zh {
+                                format!("已删除 {count} 个文件（已移入废纸篓）")
+                            } else {
+                                format!("Deleted {count} files (moved to the trash)")
+                            };
+                            (paths, Vec::new(), msg)
+                        }
+                        Err(err) => (
+                            Vec::new(),
+                            vec![err.to_string()],
+                            if zh {
+                                format!("删除失败：{err}")
+                            } else {
+                                format!("Delete failed: {err}")
+                            },
+                        ),
+                    };
+                    JobResult::Discarded {
+                        root,
+                        paths: deleted_paths,
+                        failed,
+                        message,
                     }
                 });
             }
@@ -2050,6 +2365,7 @@ impl JobQueue {
                 });
             }
             Command::StashApply(stash) => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -2063,8 +2379,14 @@ impl JobQueue {
                         JobResult::OpDone {
                             root,
                             message: match &result {
-                                Ok(_) => format!("已恢复 {stash}"),
-                                Err(err) => err.to_string(),
+                                Ok(_) => {
+                                    if zh {
+                                        format!("已恢复 {stash}")
+                                    } else {
+                                        format!("Applied {stash}")
+                                    }
+                                }
+                                Err(err) => localize_git_error(&err.to_string(), zh),
                             },
                             ok: result.is_ok(),
                             refresh: true,
@@ -2075,6 +2397,7 @@ impl JobQueue {
                 );
             }
             Command::StashDrop(stash) => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -2088,8 +2411,14 @@ impl JobQueue {
                         JobResult::OpDone {
                             root,
                             message: match &result {
-                                Ok(_) => format!("已删除 {stash}"),
-                                Err(err) => err.to_string(),
+                                Ok(_) => {
+                                    if zh {
+                                        format!("已删除 {stash}")
+                                    } else {
+                                        format!("Dropped {stash}")
+                                    }
+                                }
+                                Err(err) => localize_git_error(&err.to_string(), zh),
                             },
                             ok: result.is_ok(),
                             refresh: true,
@@ -2100,6 +2429,7 @@ impl JobQueue {
                 );
             }
             Command::StashPop(stash) => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -2113,8 +2443,14 @@ impl JobQueue {
                         JobResult::OpDone {
                             root,
                             message: match &result {
-                                Ok(_) => format!("已弹出 {stash}"),
-                                Err(err) => err.to_string(),
+                                Ok(_) => {
+                                    if zh {
+                                        format!("已弹出 {stash}")
+                                    } else {
+                                        format!("Popped {stash}")
+                                    }
+                                }
+                                Err(err) => localize_git_error(&err.to_string(), zh),
                             },
                             ok: result.is_ok(),
                             refresh: true,
@@ -2294,6 +2630,7 @@ impl JobQueue {
                 );
             }
             Command::ShelfPurgeDeleted(name) => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -2307,7 +2644,7 @@ impl JobQueue {
                         JobResult::OpDone {
                             root,
                             message: match &result {
-                                Ok(_) => "Purged".to_string(),
+                                Ok(_) => if zh { "已彻底清除".to_string() } else { "Purged".to_string() },
                                 Err(err) => err.to_string(),
                             },
                             ok: result.is_ok(),
@@ -2324,6 +2661,7 @@ impl JobQueue {
                 target_list,
                 delete_after,
             } => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -2350,7 +2688,13 @@ impl JobQueue {
                         JobResult::OpDone {
                             root,
                             message: match &result {
-                                Ok(_) => format!("已恢复 shelf {name}"),
+                                Ok(_) => {
+                                    if zh {
+                                        format!("已恢复架藏 {name}")
+                                    } else {
+                                        format!("Unshelved {name}")
+                                    }
+                                }
                                 Err(err) => err.to_string(),
                             },
                             ok: result.is_ok(),
@@ -2496,8 +2840,8 @@ impl JobQueue {
                 });
                 if let Some(path) = open_diff {
                     let source = DiffSource::CompareCommits {
-                        from: to.clone(),
-                        to: from.clone(),
+                        from: from.clone(),
+                        to: to.clone(),
                         path,
                     };
                     if let Some(project) = model.active_project_mut() {
@@ -2788,6 +3132,7 @@ impl JobQueue {
                 );
             }
             Command::CherryPickStashPaths { stash, paths } => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -2803,13 +3148,19 @@ impl JobQueue {
                             root,
                             message: match &result {
                                 Ok(_) => {
-                                    if paths.len() == 1 {
-                                        format!("已拣选 {}", paths[0])
+                                    if zh {
+                                        if paths.len() == 1 {
+                                            format!("已拣选 {}", paths[0])
+                                        } else {
+                                            format!("已拣选 {} 个文件", paths.len())
+                                        }
+                                    } else if paths.len() == 1 {
+                                        format!("Cherry-picked {}", paths[0])
                                     } else {
-                                        format!("已拣选 {} 个文件", paths.len())
+                                        format!("Cherry-picked {} files", paths.len())
                                     }
                                 }
-                                Err(err) => err.to_string(),
+                                Err(err) => localize_git_error(&err.to_string(), zh),
                             },
                             ok: result.is_ok(),
                             refresh: true,
@@ -2825,6 +3176,7 @@ impl JobQueue {
                 pop,
                 reinstate_index,
             } => {
+                let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
@@ -2854,14 +3206,26 @@ impl JobQueue {
                                     .map_err(|err| err.to_string())?;
                             }
                             Ok(match branch {
-                                Some(branch) => format!("已在 {branch} 上恢复 {stash}"),
-                                None => format!("已恢复 {stash}"),
+                                Some(branch) => {
+                                    if zh {
+                                        format!("已在 {branch} 上恢复 {stash}")
+                                    } else {
+                                        format!("Unstashed {stash} onto {branch}")
+                                    }
+                                }
+                                None => {
+                                    if zh {
+                                        format!("已恢复 {stash}")
+                                    } else {
+                                        format!("Unstashed {stash}")
+                                    }
+                                }
                             })
                         })();
                         let ok = result.is_ok();
                         let message = match result {
                             Ok(message) => message,
-                            Err(err) => err,
+                            Err(err) => localize_git_error(&err, zh),
                         };
                         JobResult::OpDone {
                             root,
@@ -3370,5 +3734,38 @@ impl JobQueue {
                 result,
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_untracked_trash_targets_coalesces_only_pure_untracked_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("expert-agent/node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("expert-agent/packages/src/types")).unwrap();
+        std::fs::write(root.join("expert-agent/.env"), "SECRET=1\n").unwrap();
+
+        let mut selected = Vec::new();
+        for i in 0..20 {
+            let rel = format!("expert-agent/node_modules/pkg/f{i}.js");
+            std::fs::write(root.join(&rel), "x").unwrap();
+            selected.push(rel);
+        }
+        let loose = "expert-agent/packages/loose.ts".to_string();
+        std::fs::write(root.join(&loose), "y").unwrap();
+        selected.push(loose.clone());
+
+        let targets = resolve_untracked_trash_targets(root, &selected);
+        assert_eq!(
+            targets,
+            vec![
+                root.join("expert-agent/node_modules"),
+                root.join("expert-agent/packages/loose.ts"),
+            ]
+        );
     }
 }

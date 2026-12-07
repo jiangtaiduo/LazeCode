@@ -554,7 +554,39 @@ pub(super) fn draw_tree_context_menu(
                 }
             }
             210 => {
-                model.queue(Command::Stage(vec![rel_path.to_string()]));
+                if is_dir {
+                    let prefix = format!("{rel_path}/");
+                    let paths: Vec<String> = model.projects[project_idx]
+                        .active_git()
+                        .map(|git| {
+                            git.changes
+                                .iter()
+                                .filter(|c| {
+                                    (c.unstaged.is_some() || c.untracked || c.conflicted)
+                                        && (rel_path.is_empty()
+                                            || c.path == rel_path
+                                            || c.path.starts_with(&prefix))
+                                })
+                                .map(|c| c.path.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if paths.is_empty() {
+                        model.toast(
+                            crate::tr!(
+                                model,
+                                "No unstaged or untracked changes under this folder",
+                                "该目录下没有未暂存或未跟踪的更改"
+                            )
+                            .to_string(),
+                            ToastKind::Warning,
+                        );
+                    } else {
+                        model.queue(Command::Stage(paths));
+                    }
+                } else {
+                    model.queue(Command::Stage(vec![rel_path.to_string()]));
+                }
             }
             211 => {
                 if let Ok(id) = model.open_file_in(project_idx, abs_path.clone()) {

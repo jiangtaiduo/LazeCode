@@ -345,7 +345,9 @@ pub fn compare_drawer(
                                 FontId::proportional(12.0),
                                 p.text,
                             );
-                            let count = if session.files.len() == 1 {
+                            let count = if model.settings.language.is_zh() {
+                                format!("{} 个文件", session.files.len())
+                            } else if session.files.len() == 1 {
                                 "1 file".to_string()
                             } else {
                                 format!("{} files", session.files.len())

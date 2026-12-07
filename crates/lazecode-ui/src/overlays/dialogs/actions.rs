@@ -506,9 +506,13 @@ pub(super) fn finish_dialog(
                 delete_paths_to_trash(model, paths);
                 close = true;
             }
-            DialogState::ConfirmDeleteShelf { name, purge } => {
+            DialogState::ConfirmDeleteShelf {
+                name,
+                purge,
+                from_manager,
+            } => {
                 // 稳定版删除架藏前有确认；删除进入「最近删除」（可恢复），
-                // purge = 彻底删除。确认后重新加载架藏数据。
+                // purge = 彻底删除。确认后仅在从管理器触发时回到管理器。
                 if let Some(project) = model.active_project() {
                     let root = project.active_root().to_path_buf();
                     let result = if *purge {
@@ -526,7 +530,11 @@ pub(super) fn finish_dialog(
                                     format!("Deleted shelf {name} (restorable)")
                                 }
                             }
-                            Ok(_) => "Purged".to_string(),
+                            Ok(_) => if zh {
+                                "已彻底清除".to_string()
+                            } else {
+                                "Purged".to_string()
+                            },
                             Err(err) => err.to_string(),
                         },
                         if result.is_ok() {
@@ -537,7 +545,9 @@ pub(super) fn finish_dialog(
                     );
                     rt.shelf_loaded = None;
                 }
-                if *purge {
+                rt.shelf_selected = None;
+                rt.shelf_file_sel.clear();
+                if *purge || !*from_manager {
                     rt.dialog = DialogState::None;
                 } else {
                     rt.dialog = DialogState::ShelfManager {

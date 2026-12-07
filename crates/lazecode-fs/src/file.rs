@@ -466,6 +466,28 @@ pub fn move_to_trash(path: &Path) -> Result<()> {
     })
 }
 
+/// Move many files or directories to the system trash in one batch.
+/// On macOS, multi-item batches use `NSFileManager` directly so large
+/// selections never trip Finder AppleScript argument limits.
+pub fn move_all_to_trash(paths: &[std::path::PathBuf]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    if paths.len() == 1 {
+        return move_to_trash(&paths[0]);
+    }
+    let mut ctx = trash::TrashContext::default();
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+    }
+    ctx.delete_all(paths).map_err(|err| FsError::Write {
+        path: paths[0].clone(),
+        source: std::io::Error::other(err.to_string()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

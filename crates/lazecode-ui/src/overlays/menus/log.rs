@@ -612,31 +612,54 @@ pub(super) fn draw_commit_menu(
                     error: None,
                 };
             }
-            21 => {
-                for c in selected_commits.iter().rev().cloned() {
-                    model.queue(Command::CherryPick { hash: c });
+            21..=24 => {
+                // Normalize selection to log display order (newest-first) so
+                // multi-commit Cherry-Pick/Revert/Drop/Compare behave identically
+                // regardless of click order.
+                let newest_first: Vec<String> = if let Some(proj) = model.projects.get(index) {
+                    let mut indexed: Vec<(usize, String)> = selected_commits
+                        .iter()
+                        .map(|hash| {
+                            let pos = proj
+                                .log
+                                .iter()
+                                .position(|c| c.id == *hash)
+                                .unwrap_or(usize::MAX);
+                            (pos, hash.clone())
+                        })
+                        .collect();
+                    indexed.sort_by_key(|(pos, _)| *pos);
+                    indexed.into_iter().map(|(_, h)| h).collect()
+                } else {
+                    selected_commits.clone()
+                };
+                match code {
+                    21 => {
+                        for c in newest_first.iter().rev().cloned() {
+                            model.queue(Command::CherryPick { hash: c });
+                        }
+                    }
+                    22 => {
+                        for c in newest_first {
+                            model.queue(Command::RevertCommit { hash: c });
+                        }
+                    }
+                    23 => {
+                        for c in newest_first {
+                            model.queue(Command::DropCommit {
+                                hash: c,
+                                force: false,
+                            });
+                        }
+                    }
+                    24 if newest_first.len() == 2 => {
+                        model.queue(Command::CompareOpen {
+                            from: newest_first[1].clone(),
+                            to: newest_first[0].clone(),
+                        });
+                    }
+                    _ => {}
                 }
-            }
-            22 => {
-                for c in selected_commits {
-                    model.queue(Command::RevertCommit { hash: c });
-                }
-            }
-            23 => {
-                for c in selected_commits {
-                    model.queue(Command::DropCommit {
-                        hash: c,
-                        force: false,
-                    });
-                }
-            }
-            24 if selected_commits.len() == 2 => {
-                // 稳定版 handleCompareVersions：from=后选的（旧），to=先选的（新），
-                // 打开 CompareDrawer 会话而非直接开 diff。
-                model.queue(Command::CompareOpen {
-                    from: selected_commits[1].clone(),
-                    to: selected_commits[0].clone(),
-                });
             }
             15 => {
                 if let Some(project) = model.projects.get(index) {

@@ -1,8 +1,131 @@
 //! Source-control sidebar: changes list, changelist groups, clean state and
 //! the commit dock.
 
+use std::collections::BTreeMap;
+
 use super::prelude::*;
 use super::{active, active_mut};
+
+/// Matches PyCharm's `vcs.unversioned.files.max.intree` threshold: above this
+/// count, the Changes list shows a single `Unversioned Files  N files  browse`
+/// summary row and delegates tree browsing to the modal dialog.
+pub const UNVERSIONED_INLINE_LIMIT: usize = 1000;
+
+/// Format an integer count with thousands separators (`30566` -> `"30,566"`).
+pub(crate) fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    if len <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Format `"1 file"` / `"30,566 files"` (or `"30,566 个文件"` in zh).
+pub(crate) fn format_file_count(n: usize, zh: bool) -> String {
+    let formatted = format_count(n);
+    if zh {
+        format!("{formatted} 个文件")
+    } else if n == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{formatted} files")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CompressedDir {
+    pub seg: String,
+    pub path: String,
+    pub sub: Vec<CompressedDir>,
+    pub files: Vec<usize>,
+    pub total_file_count: usize,
+}
+
+/// Build a sorted, single-child-compacted directory tree in O(N log N) time.
+pub(crate) fn build_compressed_dirs<'a>(
+    file_indices: &[usize],
+    path_of: impl Fn(usize) -> &'a str,
+) -> Vec<CompressedDir> {
+    if file_indices.is_empty() {
+        return Vec::new();
+    }
+    #[derive(Default)]
+    struct TempDir<'a> {
+        children: BTreeMap<&'a str, TempDir<'a>>,
+        files: Vec<usize>,
+    }
+    let mut root = TempDir::default();
+    for &file_idx in file_indices {
+        let path = path_of(file_idx);
+        let Some((dir_part, _)) = path.rsplit_once('/') else {
+            root.files.push(file_idx);
+            continue;
+        };
+        let mut cur = &mut root;
+        for seg in dir_part.split('/') {
+            if !seg.is_empty() {
+                cur = cur.children.entry(seg).or_default();
+            }
+        }
+        cur.files.push(file_idx);
+    }
+
+    fn finish<'a>(
+        seg: String,
+        path: String,
+        mut node: TempDir<'a>,
+        path_of: &impl Fn(usize) -> &'a str,
+    ) -> CompressedDir {
+        node.files.sort_by(|a, b| path_of(*a).cmp(path_of(*b)));
+        let mut sub: Vec<CompressedDir> = node
+            .children
+            .into_iter()
+            .map(|(child_seg, child_node)| {
+                let child_path = if path.is_empty() {
+                    child_seg.to_string()
+                } else {
+                    format!("{path}/{child_seg}")
+                };
+                finish(child_seg.to_string(), child_path, child_node, path_of)
+            })
+            .collect();
+        let mut files = node.files;
+        let total_file_count = files.len()
+            + sub
+                .iter()
+                .map(|child| child.total_file_count)
+                .sum::<usize>();
+        let mut cur_seg = seg;
+        let mut cur_path = path;
+        while files.is_empty() && sub.len() == 1 {
+            let only = sub.remove(0);
+            cur_seg = format!("{cur_seg}/{}", only.seg);
+            cur_path = only.path;
+            sub = only.sub;
+            files = only.files;
+        }
+        CompressedDir {
+            seg: cur_seg,
+            path: cur_path,
+            sub,
+            files,
+            total_file_count,
+        }
+    }
+
+    root.children
+        .into_iter()
+        .map(|(seg, child)| finish(seg.to_string(), seg.to_string(), child, &path_of))
+        .collect()
+}
 
 /// Position of a file-only index among all rendered rows. Group headers and
 /// directory rows have no change index and are skipped by the position count.
@@ -171,6 +294,7 @@ struct ScGroup {
     files: Vec<usize>,
     conflicts: Vec<usize>,
     unversioned: bool,
+    unversioned_summary_count: usize,
     is_ignored: bool,
 }
 
@@ -343,18 +467,26 @@ pub(super) fn source_control(
     let mut collapse_all = false;
     if tab == CommitTab::Commit {
         let project_now = active(model);
-        let tracked_selected_paths: Vec<String> = project_now
-            .changes()
-            .iter()
-            .filter(|c| !c.untracked && project_now.change_selection.contains(&c.path))
-            .map(|c| c.path.clone())
-            .collect();
-        let checked_paths: Vec<String> = project_now
-            .changes()
-            .iter()
-            .filter(|change| checked.contains(&change.path))
-            .map(|change| change.path.clone())
-            .collect();
+        let tracked_selected_paths: Vec<String> = if project_now.change_selection.is_empty() {
+            Vec::new()
+        } else {
+            project_now
+                .changes()
+                .iter()
+                .filter(|c| !c.untracked && project_now.change_selection.contains(&c.path))
+                .map(|c| c.path.clone())
+                .collect()
+        };
+        let checked_paths: Vec<String> = if checked.is_empty() {
+            Vec::new()
+        } else {
+            project_now
+                .changes()
+                .iter()
+                .filter(|change| checked.contains(&change.path))
+                .map(|change| change.path.clone())
+                .collect()
+        };
         let has_tracked_selection = !tracked_selected_paths.is_empty();
         let has_checked = !checked_paths.is_empty();
         let refresh = tool_btn(ui, 0, Icon::Refresh, true, theme);
@@ -405,7 +537,13 @@ pub(super) fn source_control(
         let unshelve_silent = tool_btn(ui, 0, Icon::Undo, rt.shelf_selected.is_some(), theme);
         let eye = tool_btn(ui, 1, Icon::ViewOptions, true, theme);
         expand_all |= tool_btn(ui, 2, Icon::ExpandAll, !rt.shelf_entries.is_empty(), theme);
-        collapse_all |= tool_btn(ui, 3, Icon::CollapseAll, !rt.shelf_entries.is_empty(), theme);
+        collapse_all |= tool_btn(
+            ui,
+            3,
+            Icon::CollapseAll,
+            !rt.shelf_entries.is_empty(),
+            theme,
+        );
         if unshelve_silent {
             // ⌥⌘U：恢复到首个变更列表，不弹对话框（稳定版 Unshelve Silently）。
             if let Some(name) = rt.shelf_selected.clone() {
@@ -468,6 +606,7 @@ pub(super) fn source_control(
 
     let project = active(model);
     let mut changes = project.changes().to_vec();
+    let non_ignored_len = changes.len();
     let mut ignored_indices: Vec<usize> = Vec::new();
     if rt.commit_show_ignored {
         for path in project.ignored_files() {
@@ -498,7 +637,11 @@ pub(super) fn source_control(
         .collect();
     let selection: HashSet<String> = project.change_selection.clone();
 
-    let dock_height = if changes.is_empty() && !amend { 0.0 } else { 168.0 };
+    let dock_height = if changes.is_empty() && !amend {
+        0.0
+    } else {
+        168.0
+    };
     let dock = Rect::from_min_max(
         Pos2::new(rect.left(), rect.bottom() - dock_height),
         rect.max,
@@ -656,6 +799,7 @@ pub(super) fn source_control(
                 files: Vec::new(),
                 conflicts: Vec::new(),
                 unversioned: false,
+                unversioned_summary_count: 0,
                 is_ignored: false,
             });
         }
@@ -667,6 +811,7 @@ pub(super) fn source_control(
             files: Vec::new(),
             conflicts: Vec::new(),
             unversioned: false,
+            unversioned_summary_count: 0,
             is_ignored: false,
         });
     }
@@ -674,7 +819,7 @@ pub(super) fn source_control(
     for (index, change) in changes.iter().enumerate() {
         // Ignored paths live only in the Ignored Files group; never let the
         // synthetic entries fall through into a changelist/Changes group.
-        if ignored_indices.contains(&index) {
+        if index >= non_ignored_len {
             continue;
         }
         if change.untracked {
@@ -708,15 +853,31 @@ pub(super) fn source_control(
         }
     }
     // 保留全部组（包括空组，对齐稳定版与 PyCharm 语义：新创建的空列表必须可见）
+    let mut unversioned_summary_indices: Vec<usize> = Vec::new();
     if !unversioned.is_empty() {
-        groups.push(ScGroup {
-            name: crate::tr!(model, "Unversioned Files", "未版本控制的文件").to_string(),
-            key: "__unversioned__".to_string(),
-            files: unversioned,
-            conflicts: Vec::new(),
-            unversioned: true,
-            is_ignored: false,
-        });
+        if unversioned.len() > UNVERSIONED_INLINE_LIMIT {
+            let count = unversioned.len();
+            unversioned_summary_indices = unversioned;
+            groups.push(ScGroup {
+                name: crate::tr!(model, "Unversioned Files", "未版本控制的文件").to_string(),
+                key: "__unversioned__".to_string(),
+                files: Vec::new(),
+                conflicts: Vec::new(),
+                unversioned: true,
+                unversioned_summary_count: count,
+                is_ignored: false,
+            });
+        } else {
+            groups.push(ScGroup {
+                name: crate::tr!(model, "Unversioned Files", "未版本控制的文件").to_string(),
+                key: "__unversioned__".to_string(),
+                files: unversioned,
+                conflicts: Vec::new(),
+                unversioned: true,
+                unversioned_summary_count: 0,
+                is_ignored: false,
+            });
+        }
     }
     if rt.commit_show_ignored && !ignored_indices.is_empty() {
         groups.push(ScGroup {
@@ -725,98 +886,19 @@ pub(super) fn source_control(
             files: ignored_indices,
             conflicts: Vec::new(),
             unversioned: false,
+            unversioned_summary_count: 0,
             is_ignored: true,
         });
     }
     // ----- 折叠/展开全部（在构造 rows 之前处理，保证同帧即时反映） -----
-    #[derive(Clone, Debug)]
-    struct DirNode {
-        seg: String,
-        path: String,
-        sub: Vec<DirNode>,
-        files: Vec<usize>,
-        total_file_count: usize,
-    }
-
     fn build_project_dir_tree(
         file_indices: &[usize],
         changes: &[lazecode_git::Change],
-    ) -> Vec<DirNode> {
-        if file_indices.is_empty() {
-            return Vec::new();
-        }
-        let mut root = DirNode {
-            seg: String::new(),
-            path: String::new(),
-            sub: Vec::new(),
-            files: Vec::new(),
-            total_file_count: 0,
-        };
-        for &file_idx in file_indices {
-            let path = &changes[file_idx].path;
-            let mut segs: Vec<&str> = path.split('/').collect();
-            segs.pop();
-            if segs.is_empty() {
-                root.files.push(file_idx);
-                continue;
-            }
-            let mut cur = &mut root;
-            let mut acc = String::new();
-            for s in segs {
-                if !acc.is_empty() {
-                    acc.push('/');
-                }
-                acc.push_str(s);
-                let pos = if let Some(i) = cur.sub.iter().position(|child| child.seg == s) {
-                    i
-                } else {
-                    cur.sub.push(DirNode {
-                        seg: s.to_string(),
-                        path: acc.clone(),
-                        sub: Vec::new(),
-                        files: Vec::new(),
-                        total_file_count: 0,
-                    });
-                    cur.sub.len() - 1
-                };
-                cur = &mut cur.sub[pos];
-            }
-            cur.files.push(file_idx);
-        }
-
-        fn calc_and_sort(node: &mut DirNode, changes: &[lazecode_git::Change]) -> usize {
-            let mut count = node.files.len();
-            for s in &mut node.sub {
-                count += calc_and_sort(s, changes);
-            }
-            node.total_file_count = count;
-            node.sub.sort_by(|a, b| a.seg.cmp(&b.seg));
-            node.files
-                .sort_by(|a, b| changes[*a].path.cmp(&changes[*b].path));
-            count
-        }
-        calc_and_sort(&mut root, changes);
-
-        fn compact_dir_nodes(mut nodes: Vec<DirNode>) -> Vec<DirNode> {
-            for node in &mut nodes {
-                let compacted = compact_dir_nodes(std::mem::take(&mut node.sub));
-                node.sub = compacted;
-                while node.files.is_empty() && node.sub.len() == 1 {
-                    let only = node.sub.remove(0);
-                    node.seg = format!("{}/{}", node.seg, only.seg);
-                    node.path = only.path;
-                    node.sub = only.sub;
-                    node.files = only.files;
-                    node.total_file_count = only.total_file_count;
-                }
-            }
-            nodes
-        }
-
-        compact_dir_nodes(root.sub)
+    ) -> Vec<CompressedDir> {
+        build_compressed_dirs(file_indices, |idx| changes[idx].path.as_str())
     }
 
-    fn collect_all_dir_keys(nodes: &[DirNode], group_key: &str, acc: &mut HashSet<String>) {
+    fn collect_all_dir_keys(nodes: &[CompressedDir], group_key: &str, acc: &mut HashSet<String>) {
         for n in nodes {
             acc.insert(format!("{}::{}", group_key, n.path));
             collect_all_dir_keys(&n.sub, group_key, acc);
@@ -876,7 +958,8 @@ pub(super) fn source_control(
             dir_file_paths: None,
             dir_count: 0,
         });
-        let collapsed_group = collapsed_lists.contains(&group.key);
+        let collapsed_group =
+            group.unversioned_summary_count > 0 || collapsed_lists.contains(&group.key);
         if collapsed_group {
             continue;
         }
@@ -928,7 +1011,7 @@ pub(super) fn source_control(
             let dir_nodes = build_project_dir_tree(&group.files, &changes);
             #[allow(clippy::too_many_arguments)]
             fn flatten_dir_node(
-                node: &DirNode,
+                node: &CompressedDir,
                 group_index: usize,
                 group_key: &str,
                 depth: usize,
@@ -940,7 +1023,7 @@ pub(super) fn source_control(
                 let dir_key = format!("{}::{}", group_key, node.path);
                 let mut all_paths = Vec::new();
                 fn collect_paths(
-                    n: &DirNode,
+                    n: &CompressedDir,
                     changes: &[lazecode_git::Change],
                     acc: &mut Vec<String>,
                 ) {
@@ -1027,6 +1110,7 @@ pub(super) fn source_control(
     let mut open_diff: Option<String> = None;
     let mut menu_open: Option<(crate::runtime::MenuKind, Rect, String)> = None;
     let mut confirm_discard: Option<Vec<String>> = None;
+    let mut open_unversioned_dialog = false;
     let modifiers = ui.input(|input| input.modifiers);
 
     // Keyboard: ↑/↓/Home/End move the single file selection while the pointer
@@ -1116,6 +1200,138 @@ pub(super) fn source_control(
                             Pos2::new(rect.left() + 4.0, rect.top()),
                             Pos2::new(rect.right() - 4.0, rect.bottom()),
                         );
+                        if group.unversioned_summary_count > 0 {
+                            // PyCharm parity: above UNVERSIONED_INLINE_LIMIT, show
+                            // `Unversioned Files  N files  browse` without a checkbox or
+                            // inline tree; clicking `browse` opens the modal browser.
+                            let response = ui.interact(
+                                rect,
+                                ui.scope_id().with(("sc_header_row", row_index)),
+                                Sense::click(),
+                            );
+                            if response.hovered() {
+                                ui.painter().rect_filled(
+                                    draw_rect,
+                                    egui::CornerRadius::same(3),
+                                    p.hover,
+                                );
+                            }
+                            if response.secondary_clicked() {
+                                focus_changes = true;
+                                menu_open = Some((
+                                    crate::runtime::MenuKind::ChangelistHeaderContext {
+                                        project: model.active_project.unwrap_or(0),
+                                    },
+                                    rect,
+                                    std::iter::once(group.name.clone())
+                                        .chain(
+                                            unversioned_summary_indices
+                                                .iter()
+                                                .map(|index| changes[*index].path.clone()),
+                                        )
+                                        .collect::<Vec<_>>()
+                                        .join("\u{1}"),
+                                ));
+                            }
+
+                            let zh = model.settings.language.is_zh();
+                            let browse_label = crate::tr!(model, "browse", "浏览");
+                            let count_label =
+                                format_file_count(group.unversioned_summary_count, zh);
+                            let name_font = FontId::proportional(12.5);
+                            let meta_font = FontId::proportional(11.5);
+                            let name_w = text_width(ui.painter(), &group.name, name_font.clone());
+                            let count_w = text_width(ui.painter(), &count_label, meta_font.clone());
+                            let browse_w =
+                                text_width(ui.painter(), browse_label, meta_font.clone());
+
+                            let start_x = rect.left() + 26.0;
+                            let max_x = rect.right() - 8.0;
+                            let browse_x =
+                                if start_x + name_w + 8.0 + count_w + 8.0 + browse_w <= max_x {
+                                    start_x + name_w + 8.0 + count_w + 8.0
+                                } else {
+                                    (max_x - browse_w).max(start_x)
+                                };
+                            let text_limit = (browse_x - 8.0).max(start_x);
+                            if start_x + name_w <= text_limit {
+                                ui.painter().text(
+                                    Pos2::new(start_x, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &group.name,
+                                    name_font,
+                                    p.orange,
+                                );
+                                let count_x = start_x + name_w + 8.0;
+                                if count_x + 20.0 <= text_limit {
+                                    text_clipped(
+                                        ui.painter(),
+                                        Rect::from_min_max(
+                                            Pos2::new(count_x, rect.top()),
+                                            Pos2::new(text_limit, rect.bottom()),
+                                        ),
+                                        &count_label,
+                                        meta_font.clone(),
+                                        p.text3,
+                                        Align2::LEFT_CENTER,
+                                    );
+                                }
+                            } else {
+                                text_clipped(
+                                    ui.painter(),
+                                    Rect::from_min_max(
+                                        Pos2::new(start_x, rect.top()),
+                                        Pos2::new(text_limit, rect.bottom()),
+                                    ),
+                                    &group.name,
+                                    name_font,
+                                    p.orange,
+                                    Align2::LEFT_CENTER,
+                                );
+                            }
+
+                            let browse_rect = Rect::from_min_max(
+                                Pos2::new(browse_x - 2.0, rect.top()),
+                                Pos2::new(
+                                    (browse_x + browse_w + 2.0).min(rect.right()),
+                                    rect.bottom(),
+                                ),
+                            );
+                            let browse_resp = ui
+                                .interact(
+                                    browse_rect,
+                                    ui.scope_id().with(("sc_unversioned_browse", row_index)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let link_color = if browse_resp.hovered() {
+                                p.accent_line
+                            } else {
+                                p.accent
+                            };
+                            ui.painter().text(
+                                Pos2::new(browse_x, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                browse_label,
+                                meta_font,
+                                link_color,
+                            );
+                            let underline_y = rect.center().y + 6.5;
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(browse_x, underline_y),
+                                    Pos2::new(browse_x + browse_w, underline_y),
+                                ],
+                                Stroke::new(1.0, link_color),
+                            );
+                            if browse_resp.clicked()
+                                || (response.double_clicked() && !browse_resp.clicked())
+                            {
+                                focus_changes = true;
+                                open_unversioned_dialog = true;
+                            }
+                            continue;
+                        }
                         let group_paths: Vec<String> = group
                             .files
                             .iter()
@@ -1419,13 +1635,7 @@ pub(super) fn source_control(
                                 ui.painter().text(
                                     Pos2::new(rect.right() - 12.0, rect.center().y),
                                     Align2::RIGHT_CENTER,
-                                    if model.settings.language.is_zh() {
-                                        format!("{count} 个文件")
-                                    } else if count == 1 {
-                                        "1 file".to_string()
-                                    } else {
-                                        format!("{count} files")
-                                    },
+                                    format_file_count(count, model.settings.language.is_zh()),
                                     FontId::proportional(11.0),
                                     p.text3,
                                 );
@@ -1613,6 +1823,9 @@ pub(super) fn source_control(
     if let Some(paths) = confirm_discard {
         rt.dialog = crate::runtime::DialogState::ConfirmDiscard { paths };
     }
+    if open_unversioned_dialog {
+        rt.dialog = crate::runtime::DialogState::UnversionedFiles { ui: Box::default() };
+    }
     if focus_changes {
         rt.focus_list_region(model, crate::runtime::ActiveListRegion::ChangesList);
     }
@@ -1794,7 +2007,10 @@ pub(super) fn draw_commit_dock(
         Vec2::splat(20.0),
     );
     let amend_row = Rect::from_min_max(
-        Pos2::new((history_rect.left() - 88.0).max(options_row.left() + 72.0), options_row.top()),
+        Pos2::new(
+            (history_rect.left() - 88.0).max(options_row.left() + 72.0),
+            options_row.top(),
+        ),
         Pos2::new(history_rect.left() - 6.0, options_row.bottom()),
     );
     if amend_row.width() >= 58.0 {
@@ -1804,7 +2020,11 @@ pub(super) fn draw_commit_dock(
         );
         let box_clicked = checkbox(ui, amend_box, amend, theme).clicked();
         let row_clicked = ui
-            .interact(amend_row, ui.scope_id().with("dock-amend-row"), Sense::click())
+            .interact(
+                amend_row,
+                ui.scope_id().with("dock-amend-row"),
+                Sense::click(),
+            )
             .clicked();
         if box_clicked || row_clicked {
             active_mut(model).amend = !amend;

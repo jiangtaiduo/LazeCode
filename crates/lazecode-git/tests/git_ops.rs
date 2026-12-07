@@ -1053,3 +1053,42 @@ fn rollback_without_an_index_does_not_leave_a_stale_lock() {
         "keep me\n"
     );
 }
+
+#[test]
+fn untracked_scan_matches_git_status_and_skips_nested_repos() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join(".gitignore"), "ignored.log\n").unwrap();
+    lazecode_git::stage(root, &[".gitignore".into()]).unwrap();
+    lazecode_git::commit(root, "base", false).unwrap();
+
+    // Unignored IDE/dependency/OS entries must appear as untracked just like `git status`.
+    std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    std::fs::write(root.join("node_modules/pkg/index.js"), "export {};\n").unwrap();
+    std::fs::create_dir_all(root.join(".idea")).unwrap();
+    std::fs::write(root.join(".idea/misc.xml"), "<project/>\n").unwrap();
+    std::fs::write(root.join(".DS_Store"), "ds").unwrap();
+    std::fs::write(root.join("ignored.log"), "skip\n").unwrap();
+
+    // Nested git repositories must not leak their inner files as untracked.
+    let nested = root.join("vendor/nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-q", "-b", "main"]);
+    std::fs::write(nested.join("inner.txt"), "nested\n").unwrap();
+
+    let snap = lazecode_git::snapshot(root).unwrap();
+    let paths: Vec<&str> = snap.changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![".DS_Store", ".idea/misc.xml", "node_modules/pkg/index.js"]
+    );
+    assert!(snap.changes.iter().all(|c| c.untracked));
+
+    // Ignoring `node_modules/` in `.gitignore` suppresses it just like Git.
+    std::fs::write(root.join(".gitignore"), "ignored.log\nnode_modules/\n").unwrap();
+    lazecode_git::invalidate_ignored_cache(root);
+    let snap = lazecode_git::snapshot(root).unwrap();
+    let paths: Vec<&str> = snap.changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, vec![".DS_Store", ".gitignore", ".idea/misc.xml"]);
+    assert!(snap.ignored_dirs.iter().any(|d| d == "node_modules"));
+}

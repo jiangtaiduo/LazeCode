@@ -91,6 +91,55 @@ impl Default for PushDialogUi {
     }
 }
 
+/// Flattened visible row in the `Unversioned Files` browse modal.
+#[derive(Clone, Debug)]
+pub struct UnversionedRow {
+    pub key: String,
+    pub label: String,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub count: usize,
+    pub dir_hint: String,
+}
+
+/// Cached state for the PyCharm-style `Unversioned Files` browse dialog so
+/// tens of thousands of untracked entries stay responsive at 60 FPS.
+pub struct UnversionedDialogUi {
+    pub tree_view: bool,
+    pub view_menu_open: bool,
+    pub collapsed_dirs: std::collections::HashSet<String>,
+    pub selected_keys: std::collections::HashSet<String>,
+    pub anchor_key: Option<String>,
+    pub pending_delete: Option<Vec<String>>,
+    pub context_menu: Option<egui::Pos2>,
+    pub(crate) cached_fingerprint: u64,
+    pub(crate) untracked_paths: Vec<String>,
+    pub(crate) roots: Vec<crate::sidebar::CompressedDir>,
+    pub(crate) all_dir_keys: Vec<String>,
+    pub(crate) rows_dirty: bool,
+    pub(crate) rows: Vec<UnversionedRow>,
+}
+
+impl Default for UnversionedDialogUi {
+    fn default() -> Self {
+        Self {
+            tree_view: true,
+            view_menu_open: false,
+            collapsed_dirs: std::collections::HashSet::new(),
+            selected_keys: std::collections::HashSet::new(),
+            anchor_key: None,
+            pending_delete: None,
+            context_menu: None,
+            cached_fingerprint: 0,
+            untracked_paths: Vec::new(),
+            roots: Vec::new(),
+            all_dir_keys: Vec::new(),
+            rows_dirty: true,
+            rows: Vec::new(),
+        }
+    }
+}
+
 pub enum DialogState {
     None,
     NewBranch {
@@ -198,6 +247,8 @@ pub enum DialogState {
         name: String,
         /// true = 「最近删除」中的彻底删除（不可恢复）。
         purge: bool,
+        /// true when opened from ShelfManager so confirming returns there.
+        from_manager: bool,
     },
     /// 丢弃单个或全部 Git Stash 前确认。
     ConfirmDropStash {
@@ -349,6 +400,10 @@ pub enum DialogState {
         error: Option<String>,
         /// 首帧已加载过（空列表≠未加载，避免每帧重复 spawn git）。
         loaded: bool,
+    },
+    /// PyCharm-style modal browser for large unversioned file sets (`browse`).
+    UnversionedFiles {
+        ui: Box<UnversionedDialogUi>,
     },
     Quit {
         commands: Vec<String>,

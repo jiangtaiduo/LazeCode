@@ -7,8 +7,8 @@ pub mod tree;
 pub mod watch;
 
 pub use file::{
-    move_to_trash, rename_no_overwrite, Eol, RenameError, TextFile, MAX_FILE_BYTES,
-    MAX_FORCE_FILE_BYTES,
+    move_all_to_trash, move_to_trash, rename_no_overwrite, Eol, RenameError, TextFile,
+    MAX_FILE_BYTES, MAX_FORCE_FILE_BYTES,
 };
 pub use search::{compile_regex, replace_in_files, search_in_files, SearchHit, SearchOptions};
 pub use tree::{

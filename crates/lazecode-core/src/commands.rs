@@ -145,6 +145,8 @@ pub enum Command {
     /// Stage untracked paths into the index（对齐 PyCharm/stable 的
     /// Add to VCS；成功后刷新快照让文件移出 Unversioned 组）.
     AddToVcs(Vec<String>),
+    /// Move selected untracked relative paths to the system trash in the background.
+    DeleteUntrackedPaths(Vec<String>),
     /// Create Patch from Local Changes：先弹系统保存对话框（execute 里
     /// 处理），选中目标文件后再由后台任务计算并写出补丁。
     SavePatch(Vec<String>),

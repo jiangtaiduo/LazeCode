@@ -471,7 +471,7 @@ fn change_menu_items(
     }
     items.push(change_menu_item(
         if zh {
-            "贮藏更改…".to_string()
+            "架藏更改…".to_string()
         } else {
             "Shelve Changes...".to_string()
         },

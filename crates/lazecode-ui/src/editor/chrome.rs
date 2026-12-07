@@ -436,7 +436,15 @@ pub(super) fn draw_crumbs(
         Icon::Blame
     };
     let mut toggle_blame = false;
-    if secondary_button(ui, blame_rect, "Blame", Some(b_icon), theme).clicked() {
+    if secondary_button(
+        ui,
+        blame_rect,
+        crate::tr!(model, "Blame", "追溯"),
+        Some(b_icon),
+        theme,
+    )
+    .clicked()
+    {
         toggle_blame = true;
     }
 

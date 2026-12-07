@@ -1875,14 +1875,20 @@ pub(super) fn draw_branch_menu(
                                     "检出并变基到"
                                 )
                             ),
-                            13 => format!(
-                                "{} '{current_branch}' onto '{bname}'...",
-                                crate::tr!(model, "Rebase", "变基")
-                            ),
-                            14 => format!(
-                                "{} '{bname}' into '{current_branch}'",
-                                crate::tr!(model, "Merge", "合并")
-                            ),
+                            13 => {
+                                if model.settings.language.is_zh() {
+                                    format!("将 '{current_branch}' 变基到 '{bname}'...")
+                                } else {
+                                    format!("Rebase '{current_branch}' onto '{bname}'...")
+                                }
+                            }
+                            14 => {
+                                if model.settings.language.is_zh() {
+                                    format!("将 '{bname}' 合并到 '{current_branch}'")
+                                } else {
+                                    format!("Merge '{bname}' into '{current_branch}'")
+                                }
+                            }
                             15 => format!(
                                 "{} '{}' {}",
                                 crate::tr!(model, "Pull into", "拉取到"),

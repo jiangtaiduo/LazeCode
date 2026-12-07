@@ -1437,9 +1437,11 @@ mod tests {
             Command::Push {
                 remote: "origin".into(),
                 branch: "main".into(),
+                target_branch: "main".into(),
                 set_upstream: true,
                 force: false,
                 push_tags: true,
+                tags_mode: lazecode_core::PushTagsMode::All,
             },
         );
         assert!(git_ok(&root, &["ls-remote", "--heads", "origin"]).contains("refs/heads/main"));
@@ -1459,6 +1461,73 @@ mod tests {
             git_ok(&root, &["remote", "get-url", "upstream"]),
             remote.to_str().unwrap()
         );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn push_custom_target_branch_and_current_branch_tags_mode_work() {
+        let (root, remote) = temp_repo("push-target-tags");
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "base.txt", "base\n", "base");
+        git_ok(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git_ok(&root, &["push", "-u", "origin", "main"]);
+
+        // Create an unrelated branch with its own tag that must NOT be pushed
+        // when pushing `main` with `PushTagsMode::CurrentBranch`.
+        git_ok(&root, &["checkout", "-b", "side"]);
+        commit(&root, "side.txt", "side\n", "side commit");
+        git_ok(&root, &["tag", "v-side"]);
+
+        git_ok(&root, &["checkout", "main"]);
+        git_ok(&root, &["checkout", "-b", "feat-local"]);
+        commit(&root, "feat.txt", "feat\n", "feat commit");
+        git_ok(&root, &["tag", "v-feat"]);
+
+        // Pending discovery for an unpushed local branch must exclude commits
+        // already on `origin`.
+        let pending = lazecode_git::pending_commits_for_target(
+            &root,
+            "origin",
+            "feat-local",
+            "feat-remote",
+            50,
+        )
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].message, "feat commit");
+
+        let files =
+            lazecode_git::commits_files(&root, std::slice::from_ref(&pending[0].id)).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "feat.txt");
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::Push {
+                remote: "origin".into(),
+                branch: "feat-local".into(),
+                target_branch: "feat-remote".into(),
+                set_upstream: true,
+                force: false,
+                push_tags: true,
+                tags_mode: lazecode_core::PushTagsMode::CurrentBranch,
+            },
+        );
+        let remote_heads = git_ok(&root, &["ls-remote", "--heads", "origin"]);
+        assert!(remote_heads.contains("refs/heads/feat-remote"));
+        let remote_tags = git_ok(&root, &["ls-remote", "--tags", "origin"]);
+        assert!(remote_tags.contains("refs/tags/v-feat"));
+        assert!(!remote_tags.contains("refs/tags/v-side"));
+
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&remote);
     }

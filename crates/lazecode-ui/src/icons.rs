@@ -79,6 +79,8 @@ pub enum Icon {
     Zen,
     Palette,
     Bolt,
+    Eye,
+    Pencil,
 }
 
 /// Maps every [`Icon`] variant to its unified SVG source name.
@@ -155,6 +157,8 @@ fn svg_name(icon: Icon) -> &'static str {
         Icon::Zen => "zen",
         Icon::Palette => "palette",
         Icon::Bolt => "bolt",
+        Icon::Eye => "eye",
+        Icon::Pencil => "pencil",
     }
 }
 

@@ -115,12 +115,6 @@ pub(super) fn dialog_chrome(
             460.0,
             220.0,
         ),
-        DialogState::Push { .. } => (
-            crate::tr!(model, "Push", "推送"),
-            crate::tr!(model, "Publish the branch and review commits before pushing. Force uses force-with-lease semantics.", "推送分支并在推送前检查提交；Force 使用 force-with-lease 语义。"),
-            570.0,
-            500.0,
-        ),
         DialogState::Pull { .. } => (
             crate::tr!(model, "Pull", "拉取"),
             crate::tr!(model, "Fetch and integrate upstream changes (merge/rebase/ff-only).", "拉取并集成上游变更（merge/rebase/仅快进）。"),

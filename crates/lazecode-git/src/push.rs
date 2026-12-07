@@ -70,16 +70,33 @@ pub fn push(
     set_upstream: bool,
     force: bool,
 ) -> Result<String> {
+    push_to(root, remote_name, branch, branch, set_upstream, force)
+}
+
+/// Push `local_branch` to `target_branch` on `remote_name`.
+pub fn push_to(
+    root: &Path,
+    remote_name: &str,
+    local_branch: &str,
+    target_branch: &str,
+    set_upstream: bool,
+    force: bool,
+) -> Result<String> {
     validate_remote_name(remote_name)?;
+    let target = target_branch.trim();
+    if target.is_empty() {
+        bail!("target branch is empty");
+    }
+    validate_remote_name(target)?;
     let repo = discover(root)?;
     let new: ObjectId = repo
-        .find_reference(format!("refs/heads/{branch}").as_str())
-        .map_err(|_| anyhow!("branch '{branch}' does not exist"))?
+        .find_reference(format!("refs/heads/{local_branch}").as_str())
+        .map_err(|_| anyhow!("branch '{local_branch}' does not exist"))?
         .target()
         .try_id()
         .map(|id| id.to_owned())
-        .ok_or_else(|| anyhow!("branch '{branch}' has no target"))?;
-    let tracking = format!("refs/remotes/{remote_name}/{branch}");
+        .ok_or_else(|| anyhow!("branch '{local_branch}' has no target"))?;
+    let tracking = format!("refs/remotes/{remote_name}/{target}");
     let old = repo
         .find_reference(tracking.as_str())
         .ok()
@@ -104,8 +121,12 @@ pub fn push(
     }
     args.push("--".into());
     args.push(remote_name.to_string());
-    args.push(format!("refs/heads/{branch}:refs/heads/{branch}"));
+    args.push(format!("refs/heads/{local_branch}:refs/heads/{target}"));
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     crate::sync::run_git(root, &argv)?;
-    Ok(format!("pushed {branch} to {remote_name}"))
+    if target == local_branch {
+        Ok(format!("pushed {local_branch} to {remote_name}"))
+    } else {
+        Ok(format!("pushed {local_branch} to {remote_name}:{target}"))
+    }
 }

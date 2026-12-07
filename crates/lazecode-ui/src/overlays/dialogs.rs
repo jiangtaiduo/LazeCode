@@ -16,6 +16,7 @@ mod branch;
 mod chrome;
 mod files;
 mod managers;
+mod push;
 mod stash;
 mod sync;
 mod worktree;
@@ -102,8 +103,23 @@ pub(super) fn draw_dialog(
     let mut dialog = std::mem::replace(&mut rt.dialog, DialogState::None);
     // Esc 关闭对话框（稳定版行为）；冲突解决编辑器除外——里面是用户
     // 手工合并的内容，误按 Esc 直接丢弃太危险。
-    let esc_closes = !matches!(dialog, DialogState::ConflictResolve { .. });
+    let esc_closes = !matches!(dialog, DialogState::ConflictResolve { .. } | DialogState::Push { .. });
     if esc_closes && ui.input(|input| input.key_pressed(Key::Escape)) {
+        return;
+    }
+    if matches!(&dialog, DialogState::Push { .. }) {
+        let mut close = false;
+        let mut confirm = false;
+        push::draw_push_dialog(
+            ui,
+            model,
+            theme,
+            screen,
+            &mut dialog,
+            &mut close,
+            &mut confirm,
+        );
+        actions::finish_dialog(model, rt, dialog, confirm, false, close);
         return;
     }
     if let DialogState::ConflictResolve {
@@ -340,11 +356,6 @@ pub(super) fn draw_dialog(
         close |= arm_close;
         confirm |= arm_confirm;
     }
-    if matches!(&dialog, DialogState::Push { .. }) {
-        let (arm_close, arm_confirm) = sync::draw_push(ui, model, theme, rect, &mut dialog);
-        close |= arm_close;
-        confirm |= arm_confirm;
-    }
     if matches!(&dialog, DialogState::Pull { .. }) {
         let (arm_close, arm_confirm) = sync::draw_pull(ui, model, theme, rect, &mut dialog);
         close |= arm_close;
@@ -503,13 +514,6 @@ pub(super) fn draw_dialog(
             }
         }
         DialogState::RenameBranch { .. } => crate::tr!(model, "Rename", "重命名"),
-        DialogState::Push { force, .. } => {
-            if *force {
-                crate::tr!(model, "Force push", "强制推送")
-            } else {
-                crate::tr!(model, "Push", "推送")
-            }
-        }
         DialogState::Pull { .. } => crate::tr!(model, "Pull", "拉取"),
         DialogState::Remotes { .. } => crate::tr!(model, "Done", "完成"),
         DialogState::Reset { .. } => crate::tr!(model, "Reset", "重置"),

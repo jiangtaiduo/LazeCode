@@ -50,6 +50,26 @@ pub fn log(root: &Path, mut options: LogOptions) -> Result<Vec<CommitInfo>> {
     log_from_tips(&repo, &tips, options)
 }
 
+/// Walk commits reachable from `tip` while hiding everything reachable from
+/// `hidden` boundaries (used by Push dialog pending-commit discovery).
+pub(crate) fn log_with_hidden(
+    repo: &gix::Repository,
+    tip: ObjectId,
+    hidden: Vec<ObjectId>,
+    limit: usize,
+) -> Result<Vec<CommitInfo>> {
+    log_walk(
+        repo,
+        &[tip],
+        &hidden,
+        LogOptions {
+            limit,
+            topo_order: false,
+            ..Default::default()
+        },
+    )
+}
+
 /// Log starting at an arbitrary revision (branch, tag, commit).
 pub fn log_ref(root: &Path, spec: &str, options: LogOptions) -> Result<Vec<CommitInfo>> {
     let repo = discover(root)?;
@@ -111,6 +131,20 @@ fn log_from_tips(
     tips: &[ObjectId],
     options: LogOptions,
 ) -> Result<Vec<CommitInfo>> {
+    // When the caller passed a `left..right` range, tips[1] is the excluded
+    // side: never emit it or its ancestors (git: `right --not left`).
+    if tips.len() == 2 && options.range_walk {
+        return log_walk(repo, &[tips[0]], &[tips[1]], options);
+    }
+    log_walk(repo, tips, &[], options)
+}
+
+fn log_walk(
+    repo: &gix::Repository,
+    tips: &[ObjectId],
+    hidden: &[ObjectId],
+    options: LogOptions,
+) -> Result<Vec<CommitInfo>> {
     if tips.is_empty() {
         return Ok(Vec::new());
     }
@@ -138,11 +172,8 @@ fn log_from_tips(
     if options.first_parent {
         walk = walk.first_parent_only();
     }
-    // When the caller passed a `left..right` range, tips[1] is the excluded
-    // side: never emit it or its ancestors (git: `right --not left`).
-    if tips.len() == 2 && options.range_walk {
-        let excluded = tips[1];
-        walk = walk.with_hidden([excluded]);
+    if !hidden.is_empty() {
+        walk = walk.with_hidden(hidden.iter().copied());
     }
     let walk = walk.all()?;
     let path_needle = options

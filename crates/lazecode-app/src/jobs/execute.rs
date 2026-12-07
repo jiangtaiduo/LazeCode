@@ -960,23 +960,45 @@ impl JobQueue {
             Command::Push {
                 remote,
                 branch,
+                target_branch,
                 set_upstream,
                 force,
                 push_tags,
+                tags_mode,
             } => {
                 let zh = model.settings.language.is_zh();
                 let root = model
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
                     .unwrap_or_default();
+                let effective_target = if target_branch.trim().is_empty() {
+                    branch.clone()
+                } else {
+                    target_branch
+                };
                 self.spawn(
                     "push",
-                    format!("push:{root:?}:{remote}:{branch}:{set_upstream}:{force}:{push_tags}"),
+                    format!(
+                        "push:{root:?}:{remote}:{branch}:{effective_target}:{set_upstream}:{force}:{push_tags}:{tags_mode:?}"
+                    ),
                     move || {
-                        let branch_result =
-                            lazecode_git::push(&root, &remote, &branch, set_upstream, force);
+                        let branch_result = lazecode_git::push_to(
+                            &root,
+                            &remote,
+                            &branch,
+                            &effective_target,
+                            set_upstream,
+                            force,
+                        );
                         let tags_result = if branch_result.is_ok() && push_tags {
-                            Some(lazecode_git::push_tags(&root, &remote))
+                            Some(match tags_mode {
+                                lazecode_core::PushTagsMode::All => {
+                                    lazecode_git::push_tags(&root, &remote)
+                                }
+                                lazecode_core::PushTagsMode::CurrentBranch => {
+                                    lazecode_git::push_branch_tags(&root, &remote, &branch)
+                                }
+                            })
                         } else {
                             None
                         };

@@ -54,9 +54,10 @@ pub use history::{
     undo_commit_head, ConflictEntry, MergeFile3Way, RebaseStep, ResetMode, SequencerState,
 };
 pub use introspect::{
-    blame, commit_files, compare_branches, compare_commit_to_worktree, compare_commits,
-    file_history, lfs_pull, lfs_status, lfs_track, submodule_list, BlameLine, CompareBranches,
-    CompareFile, CompareSide, HistoryEntry, LfsStatus, SubmoduleEntry,
+    blame, commit_base_spec, commit_files, commits_files, compare_branches,
+    compare_commit_to_worktree, compare_commits, file_history, lfs_pull, lfs_status, lfs_track,
+    submodule_list, BlameLine, CompareBranches, CompareFile, CompareSide, HistoryEntry, LfsStatus,
+    SubmoduleEntry,
 };
 pub use log::{branches, head_ancestors, log, log_ref, tags};
 pub use model::*;
@@ -75,9 +76,9 @@ pub use shelf::{
 };
 pub use status::{ignored_entries, ignored_files, invalidate_ignored_cache, snapshot};
 pub use sync::{
-    clone, delete_remote_branch, fetch_all, pending_commits, pending_count, pull, push, push_tag,
-    push_tags, remote_add, remote_list, remote_remove, remote_rename, remote_set_url, PullMode,
-    RemoteInfo,
+    clone, delete_remote_branch, fetch_all, pending_commits, pending_commits_for_target,
+    pending_count, pull, push, push_branch_tags, push_tag, push_tags, push_to, remote_add,
+    remote_list, remote_remove, remote_rename, remote_set_url, PullMode, RemoteInfo,
 };
 pub use worktree::{
     add_worktree, add_worktree_detached_at_head, is_linked_worktree, list_worktrees, main_worktree,

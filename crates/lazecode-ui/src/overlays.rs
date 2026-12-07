@@ -15,15 +15,6 @@ use menus::draw_menu;
 
 pub use menus::shelf_rename_enabled;
 
-fn remotes_width(remotes: &[lazecode_git::RemoteInfo], available: f32) -> f32 {
-    let longest = remotes
-        .iter()
-        .map(|remote| remote.name.chars().count())
-        .max()
-        .unwrap_or(8);
-    (longest as f32 * 7.5 + 34.0).clamp(90.0, available)
-}
-
 /// Shared constructor for the Push dialog so every entry point sees the
 /// project's remotes and pending commits.
 pub fn push_dialog_state(
@@ -36,9 +27,20 @@ pub fn push_dialog_state(
         .iter()
         .find(|candidate| candidate.name == branch)
         .and_then(|candidate| candidate.tracking.clone());
-    let pending =
-        lazecode_git::pending_commits(project.active_root(), tracking.as_deref(), &branch, 200)
-            .unwrap_or_default();
+    let target_branch = tracking
+        .as_deref()
+        .and_then(|track| track.strip_prefix(&format!("{remote}/")))
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| branch.clone());
+    let pending = lazecode_git::pending_commits_for_target(
+        project.active_root(),
+        &remote,
+        &branch,
+        &target_branch,
+        200,
+    )
+    .unwrap_or_default();
     DialogState::Push {
         remote,
         branch,
@@ -48,6 +50,7 @@ pub fn push_dialog_state(
         remotes: project.remotes.clone(),
         pending,
         status: None,
+        ui: Box::new(crate::runtime::PushDialogUi::with_target(target_branch)),
     }
 }
 

@@ -1,3 +1,11 @@
+/// Tag selection scope when `push_tags` is enabled in the Push dialog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PushTagsMode {
+    #[default]
+    All,
+    CurrentBranch,
+}
+
 /// Commands that require I/O, Git work or process control. The UI pushes
 /// these into `AppModel::commands`; the application shell executes them.
 #[derive(Clone, Debug)]
@@ -163,9 +171,11 @@ pub enum Command {
     Push {
         remote: String,
         branch: String,
+        target_branch: String,
         set_upstream: bool,
         force: bool,
         push_tags: bool,
+        tags_mode: PushTagsMode,
     },
     Pull {
         mode: lazecode_git::PullMode,

@@ -218,6 +218,18 @@ pub fn push(
     crate::push::push(root, remote, branch, set_upstream, force)
 }
 
+/// Push `local_branch` to `target_branch` on `remote`.
+pub fn push_to(
+    root: &Path,
+    remote: &str,
+    local_branch: &str,
+    target_branch: &str,
+    set_upstream: bool,
+    force: bool,
+) -> Result<String> {
+    crate::push::push_to(root, remote, local_branch, target_branch, set_upstream, force)
+}
+
 /// Commits on `branch` after `upstream` (or the newest commits when no
 /// upstream is configured), used by the Push dialog.
 pub fn pending_commits(
@@ -240,6 +252,51 @@ pub fn pending_commits(
             ..Default::default()
         },
     )
+}
+
+/// Commits on `local_branch` not yet on `remote/target_branch`. When the exact
+/// remote-tracking ref does not exist yet (e.g. pushing a brand-new branch),
+/// hides all existing remote refs on `remote` so shared history is excluded.
+pub fn pending_commits_for_target(
+    root: &Path,
+    remote: &str,
+    local_branch: &str,
+    target_branch: &str,
+    limit: usize,
+) -> Result<Vec<crate::CommitInfo>> {
+    let repo = discover(root)?;
+    let local_ref = format!("refs/heads/{local_branch}");
+    let tip = repo
+        .find_reference(local_ref.as_str())
+        .ok()
+        .and_then(|r| r.target().try_id().map(|id| id.to_owned()))
+        .or_else(|| crate::resolve_commit(&repo, local_branch).ok());
+    let Some(tip) = tip else {
+        return Ok(Vec::new());
+    };
+    let target_tracking = format!("refs/remotes/{remote}/{target_branch}");
+    if let Some(target_id) = repo
+        .find_reference(target_tracking.as_str())
+        .ok()
+        .and_then(|r| r.target().try_id().map(|id| id.to_owned()))
+    {
+        return crate::log::log_with_hidden(&repo, tip, vec![target_id], limit);
+    }
+    let prefix = format!("refs/remotes/{remote}/");
+    let mut hidden = Vec::new();
+    if let Ok(refs) = repo.references() {
+        if let Ok(all) = refs.all() {
+            for reference in all.flatten() {
+                let name = reference.name().to_string();
+                if name.starts_with(&prefix) && !name.ends_with("/HEAD") {
+                    if let Some(id) = reference.target().try_id() {
+                        hidden.push(id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    crate::log::log_with_hidden(&repo, tip, hidden, limit)
 }
 
 /// Delete a remote branch (`full_name` is e.g. `origin/docs-only`) and its
@@ -270,6 +327,29 @@ pub fn delete_remote_branch(root: &Path, full_name: &str) -> Result<String> {
 pub fn push_tags(root: &Path, remote: &str) -> Result<String> {
     let remote = validated_remote_name(remote)?;
     run_git(root, &["push", remote, "--tags"])
+}
+
+/// Push tags reachable from `branch` to `remote` (matches PyCharm's
+/// `Push tags: Current Branch`).
+pub fn push_branch_tags(root: &Path, remote: &str, branch: &str) -> Result<String> {
+    let remote = validated_remote_name(remote)?;
+    let branch = validated_remote_name(branch)?;
+    let rev = format!("refs/heads/{branch}");
+    let out = run_git(root, &["tag", "--merged", &rev])?;
+    let tags: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if tags.is_empty() {
+        return Ok(String::new());
+    }
+    let mut args: Vec<String> = vec!["push".into(), remote.to_string(), "--".into()];
+    for tag in tags {
+        args.push(format!("refs/tags/{tag}"));
+    }
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_git(root, &argv)
 }
 
 /// Push one local tag to `remote`.

@@ -8,7 +8,7 @@ pub mod model;
 pub mod settings;
 pub mod updater;
 
-pub use commands::Command;
+pub use commands::{Command, PushTagsMode};
 pub use gitref::{FlatRefRow, RefTreeEntry, RefTreeNode};
 pub use lsp::{
     language_id_for_path, Diagnostic, DiagnosticSeverity, DocumentSymbol, LspManager, LspPosition,

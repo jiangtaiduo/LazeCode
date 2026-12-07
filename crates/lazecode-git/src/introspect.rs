@@ -517,3 +517,74 @@ fn count_worktree_lines(path: &Path) -> u32 {
 pub fn compare_commits(root: &Path, base: &str, tip: &str) -> Result<Vec<CompareFile>> {
     Ok(diff_range_files(root, &format!("{base}..{tip}"), None))
 }
+
+/// Return the first parent commit OID for `commit_id`, or Git's empty tree
+/// hash when `commit_id` is a root commit.
+pub fn commit_base_spec(root: &Path, commit_id: &str) -> String {
+    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let Ok(repo) = crate::discover(root) else {
+        return EMPTY_TREE.to_string();
+    };
+    let Ok(id) = crate::resolve_commit(&repo, commit_id) else {
+        return EMPTY_TREE.to_string();
+    };
+    let Ok(commit) = repo.find_commit(id) else {
+        return EMPTY_TREE.to_string();
+    };
+    let parent = commit.parent_ids().next().map(|p| p.detach().to_string());
+    parent.unwrap_or_else(|| EMPTY_TREE.to_string())
+}
+
+/// Changed files aggregated across `commits` (expected newest-first). Uses
+/// an exact two-point range diff when `commits` forms a linear chain, falling
+/// back to merging per-commit file lists for arbitrary multi-selections.
+pub fn commits_files(root: &Path, commits: &[String]) -> Result<Vec<CompareFile>> {
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    if commits.len() == 1 {
+        return commit_files(root, &commits[0]);
+    }
+    let repo = crate::discover(root)?;
+    let mut contiguous = true;
+    for pair in commits.windows(2) {
+        let Ok(id) = crate::resolve_commit(&repo, &pair[0]) else {
+            contiguous = false;
+            break;
+        };
+        let Ok(commit) = repo.find_commit(id) else {
+            contiguous = false;
+            break;
+        };
+        let first_parent = commit.parent_ids().next().map(|p| p.detach().to_string());
+        if first_parent.as_deref() != Some(pair[1].as_str()) {
+            contiguous = false;
+            break;
+        }
+    }
+    if contiguous {
+        let oldest = commits.last().expect("non-empty");
+        let base = commit_base_spec(root, oldest);
+        return compare_commits(root, &base, &commits[0]);
+    }
+
+    let mut merged: std::collections::BTreeMap<String, CompareFile> =
+        std::collections::BTreeMap::new();
+    for id in commits.iter().rev() {
+        for file in commit_files(root, id)? {
+            merged
+                .entry(file.path.clone())
+                .and_modify(|existing| {
+                    existing.additions = existing.additions.saturating_add(file.additions);
+                    existing.deletions = existing.deletions.saturating_add(file.deletions);
+                    existing.status = match (existing.status, file.status) {
+                        ('A', 'D') => 'M',
+                        ('D', 'A') => 'M',
+                        (_, s) => s,
+                    };
+                })
+                .or_insert(file);
+        }
+    }
+    Ok(merged.into_values().collect())
+}

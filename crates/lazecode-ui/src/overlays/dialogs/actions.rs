@@ -241,14 +241,21 @@ pub(super) fn finish_dialog(
                 set_upstream,
                 force,
                 push_tags,
+                ui: push_ui,
                 ..
             } => {
                 model.queue(Command::Push {
                     remote: remote.clone(),
                     branch: branch.clone(),
+                    target_branch: if push_ui.target_branch.trim().is_empty() {
+                        branch.clone()
+                    } else {
+                        push_ui.target_branch.clone()
+                    },
                     set_upstream: *set_upstream,
                     force: *force,
                     push_tags: *push_tags,
+                    tags_mode: push_ui.tags_mode,
                 });
                 close = true;
             }

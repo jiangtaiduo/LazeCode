@@ -3,6 +3,94 @@
 use super::menu::{GitToolsTab, RebaseTodoRow};
 use super::terminal::TerminalCloseAction;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PushFocusPane {
+    #[default]
+    Commits,
+    Files,
+}
+
+pub enum PushAsyncEvent {
+    Files {
+        key: String,
+        result: Result<Vec<lazecode_git::CompareFile>, String>,
+    },
+    Preview {
+        key: String,
+        path: String,
+        result: Result<lazecode_git::FileDiff, String>,
+    },
+}
+
+pub struct PushDialogUi {
+    pub target_branch: String,
+    pub editing_target: bool,
+    pub target_draft: String,
+    pub tags_mode: lazecode_core::PushTagsMode,
+    pub remote_menu_open: bool,
+    pub tags_menu_open: bool,
+    pub push_menu_open: bool,
+    pub help_open: bool,
+    pub split_ratio: f32,
+    pub details_ratio: f32,
+    pub header_selected: bool,
+    pub selected_commits: Vec<String>,
+    pub anchor_commit: Option<String>,
+    pub selected_file: Option<String>,
+    pub collapsed_dirs: std::collections::HashSet<String>,
+    pub show_details: bool,
+    pub show_preview: bool,
+    pub focus_pane: PushFocusPane,
+    pub files_cache: std::collections::HashMap<String, Vec<lazecode_git::CompareFile>>,
+    pub files_error: Option<String>,
+    pub preview_cache: std::collections::HashMap<(String, String), lazecode_git::FileDiff>,
+    pub preview_error: Option<String>,
+    pub in_flight: std::collections::HashSet<String>,
+    pub tx: Option<std::sync::mpsc::Sender<PushAsyncEvent>>,
+    pub rx: Option<std::sync::mpsc::Receiver<PushAsyncEvent>>,
+}
+
+impl PushDialogUi {
+    pub fn with_target(target_branch: String) -> Self {
+        Self {
+            target_branch,
+            ..Default::default()
+        }
+    }
+}
+
+impl Default for PushDialogUi {
+    fn default() -> Self {
+        Self {
+            target_branch: String::new(),
+            editing_target: false,
+            target_draft: String::new(),
+            tags_mode: lazecode_core::PushTagsMode::All,
+            remote_menu_open: false,
+            tags_menu_open: false,
+            push_menu_open: false,
+            help_open: false,
+            split_ratio: 0.48,
+            details_ratio: 0.32,
+            header_selected: true,
+            selected_commits: Vec::new(),
+            anchor_commit: None,
+            selected_file: None,
+            collapsed_dirs: std::collections::HashSet::new(),
+            show_details: true,
+            show_preview: false,
+            focus_pane: PushFocusPane::Commits,
+            files_cache: std::collections::HashMap::new(),
+            files_error: None,
+            preview_cache: std::collections::HashMap::new(),
+            preview_error: None,
+            in_flight: std::collections::HashSet::new(),
+            tx: None,
+            rx: None,
+        }
+    }
+}
+
 pub enum DialogState {
     None,
     NewBranch {
@@ -31,6 +119,7 @@ pub enum DialogState {
         remotes: Vec<lazecode_git::RemoteInfo>,
         pending: Vec<lazecode_git::CommitInfo>,
         status: Option<String>,
+        ui: Box<PushDialogUi>,
     },
     Pull {
         mode: lazecode_git::PullMode,

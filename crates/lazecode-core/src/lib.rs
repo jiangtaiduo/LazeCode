@@ -13,8 +13,8 @@ pub mod updater;
 pub use commands::{Command, PushTagsMode};
 pub use gitref::{FlatRefRow, RefTreeEntry, RefTreeNode};
 pub use local_history::{
-    FileChangeRecord, HistoryActionKind, LocalHistoryEntry, LocalHistoryStore, SnapshotSide,
-    SnapshotState,
+    FileChangeRecord, HistoryActionKind, LocalHistoryEntry, LocalHistoryStore, RestoredPath,
+    SnapshotSide, SnapshotState,
 };
 pub use lsp::{
     language_id_for_path, Diagnostic, DiagnosticSeverity, DocumentSymbol, LspManager, LspPosition,

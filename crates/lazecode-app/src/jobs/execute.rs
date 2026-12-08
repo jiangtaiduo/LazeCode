@@ -4340,9 +4340,14 @@ impl JobQueue {
                     lazecode_core::SnapshotSide::After
                 };
                 match store.restore_change(entry_id, &rel_path, side) {
-                    Ok(abs_path) => {
+                    Ok(lazecode_core::RestoredPath { path: abs_path, moved_from }) => {
                         let canon = lazecode_core::settings::canonical(&abs_path);
                         let zh = model.settings.language.is_zh();
+                        // A rename/move revert lands on the other path; move open
+                        // tabs along so the editor does not keep a dead name.
+                        if let Some(from) = moved_from {
+                            model.retarget_path(&from, &abs_path);
+                        }
                         if abs_path.is_file() {
                             for project in &mut model.projects {
                                 for tab in &mut project.tabs {

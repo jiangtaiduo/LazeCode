@@ -348,7 +348,14 @@ fn draw_timeline_body(
         if primary_button(
             ui,
             Rect::from_min_size(Pos2::new(right_rect.left(), bottom_y), Vec2::new(146.0, 26.0)),
-            if matches!(change.before, SnapshotState::Missing) {
+            if change.old_rel_path.is_some() {
+                // Rename/move entries revert by moving the path, not by removing it.
+                if zh {
+                    "移回原路径"
+                } else {
+                    "Move Back"
+                }
+            } else if matches!(change.before, SnapshotState::Missing) {
                 if zh {
                     "恢复前态（删除）"
                 } else {
@@ -375,7 +382,8 @@ fn draw_timeline_body(
             *close = true;
         }
 
-        let has_after = !matches!(change.after, SnapshotState::Missing | SnapshotState::TooLarge { .. });
+        let has_after = change.old_rel_path.is_some()
+            || !matches!(change.after, SnapshotState::Missing | SnapshotState::TooLarge { .. });
         if has_after
             && secondary_button(
                 ui,
@@ -607,9 +615,16 @@ fn resolve_diff_texts(
 ) -> (String, String, Option<String>) {
     let state_desc = |state: &SnapshotState| -> (String, Option<String>) {
         match state {
+            // For a rename/move the "missing" side is simply the other name, so
+            // name it instead of implying the content was deleted.
             SnapshotState::Missing => (
                 String::new(),
-                Some(if zh { "（文件不存在）" } else { "(missing)" }.to_string()),
+                Some(match (&change.old_rel_path, zh) {
+                    (Some(old), true) => format!("（当时位于 {old}）"),
+                    (Some(old), false) => format!("(was at {old})"),
+                    (None, true) => "（文件不存在）".to_string(),
+                    (None, false) => "(missing)".to_string(),
+                }),
             ),
             SnapshotState::Dir => (
                 String::new(),

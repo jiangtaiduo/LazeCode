@@ -201,6 +201,16 @@ pub struct LocalHistoryStore {
     store_dir: PathBuf,
 }
 
+/// Result of [`LocalHistoryStore::restore_change`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredPath {
+    /// Absolute path that now holds the restored state.
+    pub path: PathBuf,
+    /// Absolute path the state came from, when the change was a path move
+    /// (rename/move). `None` for in-place content reverts.
+    pub moved_from: Option<PathBuf>,
+}
+
 impl LocalHistoryStore {
     /// Open (lazily) the Local History store for `project_root` under the active
     /// `Settings::config_dir()/local-history/<hash>`.
@@ -466,6 +476,13 @@ impl LocalHistoryStore {
         label: impl Into<String>,
         pending: Vec<PendingHistoryChange>,
     ) -> anyhow::Result<Option<u64>> {
+        // `rel_path` is the store's addressing key; an empty one cannot be
+        // restored (`safe_join_rel` rejects it), so drop it here rather than
+        // persisting an unusable entry.
+        let pending: Vec<PendingHistoryChange> = pending
+            .into_iter()
+            .filter(|item| !item.rel_path.is_empty())
+            .collect();
         if pending.is_empty() {
             return Ok(None);
         }
@@ -523,6 +540,27 @@ impl LocalHistoryStore {
         let mut entries = self.load_index_locked().entries;
         entries.reverse();
         entries
+    }
+
+    /// Return one entry by id without cloning the whole index.
+    pub fn entry_by_id(&self, entry_id: u64) -> Option<LocalHistoryEntry> {
+        let lock = lock_for_store(&self.store_dir);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_index_locked()
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == entry_id)
+    }
+
+    /// Bytes of the `before` snapshot for `rel_path` inside `entry_id`, if stored.
+    ///
+    /// Callers restoring many files from one entry should fetch the entry once
+    /// (`entry_by_id`) and read each blob, instead of calling this per file: each
+    /// call parses the index.
+    pub fn before_blob_bytes(&self, entry_id: u64, rel_path: &str) -> Option<Vec<u8>> {
+        let entry = self.entry_by_id(entry_id)?;
+        let change = entry.changes.iter().find(|c| c.rel_path == rel_path)?;
+        self.read_blob_bytes(&change.before)
     }
 
     /// Return entries affecting `rel_path` (newest-first), following renames and
@@ -614,13 +652,18 @@ impl LocalHistoryStore {
 
     /// Restore a specific file change snapshot (`Before` or `After`) onto disk and
     /// record a `RevertHistory` audit entry. Returns the restored absolute path.
+    ///
+    /// A change carrying `old_rel_path` describes a path move (rename/move): its
+    /// `before` state belongs to the old path and its `after` state to the new one.
+    /// Reverting such a change moves the entry back instead of writing bytes to a
+    /// single path, which would leave both names behind or duplicate a directory.
     pub fn restore_change(
         &self,
         entry_id: u64,
         rel_path: &str,
         side: SnapshotSide,
-    ) -> anyhow::Result<PathBuf> {
-        let target_state = {
+    ) -> anyhow::Result<RestoredPath> {
+        let (target_state, old_rel_path) = {
             let lock = lock_for_store(&self.store_dir);
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let index = self.load_index_locked();
@@ -634,11 +677,20 @@ impl LocalHistoryStore {
                 .iter()
                 .find(|c| c.rel_path == rel_path)
                 .ok_or_else(|| anyhow::anyhow!("Path {rel_path} not in history entry #{entry_id}"))?;
-            match side {
+            let state = match side {
                 SnapshotSide::Before => change.before.clone(),
                 SnapshotSide::After => change.after.clone(),
-            }
+            };
+            (state, change.old_rel_path.clone())
         };
+
+        if let Some(old_rel) = old_rel_path {
+            let (from_rel, to_rel) = match side {
+                SnapshotSide::Before => (rel_path, old_rel.as_str()),
+                SnapshotSide::After => (old_rel.as_str(), rel_path),
+            };
+            return self.move_entry_back(entry_id, from_rel, to_rel);
+        }
 
         let abs = safe_join_rel(&self.root, rel_path)?;
         // Describe the *current* file honestly: if it is oversized the bytes are
@@ -706,7 +758,60 @@ impl LocalHistoryStore {
                 after_state: Some(target_state),
             }],
         );
-        Ok(abs)
+        Ok(RestoredPath {
+            path: abs,
+            moved_from: None,
+        })
+    }
+
+    /// Move a path back (or forward) for a rename/move history entry, recording the
+    /// inverse change so the revert is itself undoable.
+    fn move_entry_back(
+        &self,
+        entry_id: u64,
+        from_rel: &str,
+        to_rel: &str,
+    ) -> anyhow::Result<RestoredPath> {
+        let from_abs = safe_join_rel(&self.root, from_rel)?;
+        let to_abs = safe_join_rel(&self.root, to_rel)?;
+        if !from_abs.exists() {
+            anyhow::bail!(
+                "Cannot restore; path does not exist: {}",
+                from_abs.display()
+            );
+        }
+        if to_abs.exists() {
+            anyhow::bail!(
+                "Cannot restore; path already exists: {}",
+                to_abs.display()
+            );
+        }
+        if let Some(parent) = to_abs.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        lazecode_fs::rename_no_overwrite(&from_abs, &to_abs).map_err(|err| match err {
+            lazecode_fs::RenameError::TargetExists { .. } => {
+                anyhow::anyhow!("Path already exists: {}", to_abs.display())
+            }
+            lazecode_fs::RenameError::Io(io) => anyhow::anyhow!(io),
+        })?;
+
+        let _ = self.record(
+            HistoryActionKind::RevertHistory,
+            format!("#{entry_id} -> {to_rel}"),
+            vec![PendingHistoryChange {
+                rel_path: to_rel.to_string(),
+                old_rel_path: Some(from_rel.to_string()),
+                before_bytes: None,
+                before_state: Some(SnapshotState::Missing),
+                after_bytes: None,
+                after_state: Some(SnapshotState::Missing),
+            }],
+        );
+        Ok(RestoredPath {
+            path: to_abs,
+            moved_from: Some(from_abs),
+        })
     }
 
     fn store_blob(&self, bytes: &[u8]) -> anyhow::Result<SnapshotState> {
@@ -953,7 +1058,8 @@ mod tests {
         let restored = store
             .restore_change(id1, "alpha.rs", SnapshotSide::Before)
             .unwrap();
-        assert_eq!(std::fs::read_to_string(&restored).unwrap(), "v0\n");
+        assert_eq!(restored.moved_from, None);
+        assert_eq!(std::fs::read_to_string(&restored.path).unwrap(), "v0\n");
     }
 
     #[test]
@@ -991,5 +1097,80 @@ mod tests {
             .restore_change(id, "pkg/mod.rs", SnapshotSide::Before)
             .unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "unsaved memory\n");
+    }
+
+    #[test]
+    fn rename_entry_revert_moves_the_path_back_instead_of_rewriting_bytes() {
+        let base = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        let store = LocalHistoryStore::open_at(base.path().to_path_buf(), proj.path());
+        // The store canonicalizes its root; derive expectations from it.
+        let old = store.project_root().join("old.txt");
+        let new = store.project_root().join("new.txt");
+        std::fs::create_dir_all(store.project_root()).unwrap();
+        std::fs::write(&old, "content\n").unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        let id = store
+            .record(
+                HistoryActionKind::Rename,
+                "old.txt -> new.txt",
+                vec![PendingHistoryChange {
+                    rel_path: "new.txt".to_string(),
+                    old_rel_path: Some("old.txt".to_string()),
+                    before_bytes: None,
+                    before_state: Some(SnapshotState::Missing),
+                    after_bytes: Some(b"content\n".to_vec()),
+                    after_state: None,
+                }],
+            )
+            .unwrap()
+            .expect("rename recorded");
+
+        // Before -> the file is back at the old name, the new one is gone.
+        let restored = store
+            .restore_change(id, "new.txt", SnapshotSide::Before)
+            .unwrap();
+        assert_eq!(restored.path, old);
+        assert_eq!(restored.moved_from.as_deref(), Some(new.as_path()));
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "content\n");
+        assert!(!new.exists());
+
+        // After -> forward again, so the revert is itself reversible.
+        let again = store
+            .restore_change(id, "new.txt", SnapshotSide::After)
+            .unwrap();
+        assert_eq!(again.path, new);
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "content\n");
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn record_drops_changes_whose_rel_path_is_outside_the_store_root() {
+        let base = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let abs = outside.path().join("elsewhere.txt");
+        std::fs::write(&abs, "x\n").unwrap();
+
+        let store = LocalHistoryStore::open_at(base.path().to_path_buf(), proj.path());
+        // Paths outside the store root have no addressable key.
+        assert_eq!(store.rel_path(&abs), "");
+
+        let recorded = store
+            .record(
+                HistoryActionKind::Save,
+                "elsewhere.txt",
+                vec![PendingHistoryChange {
+                    rel_path: store.rel_path(&abs),
+                    old_rel_path: None,
+                    before_bytes: Some(b"old\n".to_vec()),
+                    after_bytes: Some(b"new\n".to_vec()),
+                    before_state: None,
+                    after_state: None,
+                }],
+            )
+            .unwrap();
+        assert_eq!(recorded, None, "unaddressable change must not be persisted");
+        assert!(store.list_entries_for_project().is_empty());
     }
 }

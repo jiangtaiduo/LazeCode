@@ -253,6 +253,9 @@ impl AppModel {
             let new_rel = store.rel_path(&new_canon);
             let (_, bytes) = LocalHistoryStore::capture_disk_path(&new_canon);
             let is_dir = new_canon.is_dir();
+            // A rename changes the *path*, not the content: the old name did not
+            // exist before and does not exist after. `restore_change` uses
+            // `old_rel_path` to move the entry back rather than rewrite bytes.
             self.record_local_history_changes(
                 &root,
                 HistoryActionKind::Rename,
@@ -260,14 +263,8 @@ impl AppModel {
                 vec![PendingHistoryChange {
                     rel_path: new_rel,
                     old_rel_path: Some(old_rel),
-                    before_bytes: bytes.clone(),
-                    before_state: if is_dir {
-                        Some(SnapshotState::Dir)
-                    } else if bytes.is_none() {
-                        Some(SnapshotState::Missing)
-                    } else {
-                        None
-                    },
+                    before_bytes: None,
+                    before_state: Some(SnapshotState::Missing),
                     after_bytes: bytes,
                     after_state: if is_dir {
                         Some(SnapshotState::Dir)
@@ -361,15 +358,12 @@ impl AppModel {
                 let new_rel = store.rel_path(&dst_canon);
                 let is_dir = dst_canon.is_dir();
                 let (_, bytes) = LocalHistoryStore::capture_disk_path(&dst_canon);
+                // Same path-move semantics as `rename_path_recorded`.
                 history_changes.push(PendingHistoryChange {
                     rel_path: new_rel,
                     old_rel_path: Some(old_rel),
-                    before_bytes: bytes.clone(),
-                    before_state: if is_dir {
-                        Some(SnapshotState::Dir)
-                    } else {
-                        None
-                    },
+                    before_bytes: None,
+                    before_state: Some(SnapshotState::Missing),
                     after_bytes: bytes,
                     after_state: if is_dir {
                         Some(SnapshotState::Dir)
@@ -832,16 +826,26 @@ impl AppModel {
                 // 2 MiB history limit, past the inline budget, or pruned) cannot
                 // be restored. Failing here keeps the operation on the stack and
                 // tells the user instead of silently restoring a partial tree.
+                // The entry is fetched once: reading it per file would re-parse
+                // the index for every path.
+                let record = entry
+                    .local_history_id
+                    .zip(store.as_ref())
+                    .and_then(|(lh_id, st)| st.entry_by_id(lh_id));
                 let mut unrecoverable: Vec<&Path> = Vec::new();
                 for item in items.iter() {
                     for sub in &item.entries {
                         if sub.is_dir || sub.bytes.is_some() {
                             continue;
                         }
-                        let has_blob = entry.local_history_id.is_some_and(|lh_id| {
-                            store.as_ref().is_some_and(|st| {
-                                read_before_blob_from_history(st, lh_id, &sub.rel_path).is_some()
-                            })
+                        let has_blob = record.as_ref().is_some_and(|record| {
+                            record
+                                .changes
+                                .iter()
+                                .find(|c| c.rel_path == sub.rel_path)
+                                .is_some_and(|c| store.as_ref().is_some_and(|st| {
+                                    st.read_blob_bytes(&c.before).is_some()
+                                }))
                         });
                         if !has_blob {
                             unrecoverable.push(&sub.abs_path);
@@ -891,11 +895,12 @@ impl AppModel {
                             continue;
                         }
                         let bytes = sub.bytes.clone().or_else(|| {
-                            entry.local_history_id.and_then(|lh_id| {
-                                store.as_ref().and_then(|st| {
-                                    read_before_blob_from_history(st, lh_id, &sub.rel_path)
-                                })
-                            })
+                            let change = record
+                                .as_ref()?
+                                .changes
+                                .iter()
+                                .find(|c| c.rel_path == sub.rel_path)?;
+                            store.as_ref()?.read_blob_bytes(&change.before)
                         });
                         if let Some(bytes) = bytes {
                             if let Some(parent) = sub.abs_path.parent() {
@@ -1143,10 +1148,16 @@ impl AppModel {
 
             if !updated_open {
                 // Same guard for files with no open tab: refuse to overwrite disk
-                // content the recorded operation never produced.
+                // content the recorded operation never produced. Snapshot text is
+                // LF-normalized, so compare against the normalized disk text.
                 if snap.wrote_disk {
                     if let Ok(current) = std::fs::read_to_string(&snap.path) {
-                        if current != *prev_text && current != *target_text {
+                        let current_lf = if current.contains("\r\n") {
+                            current.replace("\r\n", "\n")
+                        } else {
+                            current
+                        };
+                        if current_lf != *prev_text && current_lf != *target_text {
                             return Err(if self.settings.language.is_zh() {
                                 format!(
                                     "文件已在撤销后修改，已取消撤销：{}",
@@ -1161,6 +1172,7 @@ impl AppModel {
                         }
                     }
                 }
+
                 lazecode_fs::file::write_text_file(
                     &snap.path,
                     target_text,
@@ -1365,19 +1377,6 @@ fn capture_deleted_entries(
         }
     }
     out
-}
-
-fn read_before_blob_from_history(
-    store: &LocalHistoryStore,
-    entry_id: u64,
-    rel_path: &str,
-) -> Option<Vec<u8>> {
-    let entry = store
-        .list_entries_for_project()
-        .into_iter()
-        .find(|e| e.id == entry_id)?;
-    let change = entry.changes.iter().find(|c| c.rel_path == rel_path)?;
-    store.read_blob_bytes(&change.before)
 }
 
 fn unique_copy_target(source: &Path, dest_dir: &Path) -> PathBuf {
@@ -1611,6 +1610,42 @@ mod tests {
         // Nothing was partially restored and the entry is still available.
         assert!(!dir.exists());
         assert_eq!(model.projects[0].op_history.undo.len(), 1);
+    }
+
+    #[test]
+    fn undo_handles_crlf_files_without_false_staleness() {
+        let (_cfg, proj, mut model) = test_model("undo-crlf");
+        let root = canonical(proj.path());
+        let closed = root.join("crlf.txt");
+        // Disk holds CRLF; the snapshot stores LF text plus `Eol::CrLf`.
+        std::fs::write(&closed, "beta one\r\nbeta two\r\n").unwrap();
+        model.record_multi_file_edit(
+            &root,
+            HistoryActionKind::ReplaceInFiles,
+            "Replace alpha -> beta".into(),
+            vec![MultiFileEditSnapshot {
+                path: closed.clone(),
+                before_text: "alpha one\nalpha two\n".into(),
+                after_text: "beta one\nbeta two\n".into(),
+                wrote_disk: true,
+                encoding: None,
+                eol: lazecode_fs::Eol::CrLf,
+                had_bom: false,
+            }],
+        );
+
+        // The guard must recognize CRLF disk text as the operation's own output.
+        model.undo_workspace_operation().unwrap();
+        assert_eq!(
+            std::fs::read(&closed).unwrap(),
+            b"alpha one\r\nalpha two\r\n".to_vec()
+        );
+
+        model.redo_workspace_operation().unwrap();
+        assert_eq!(
+            std::fs::read(&closed).unwrap(),
+            b"beta one\r\nbeta two\r\n".to_vec()
+        );
     }
 
     #[test]

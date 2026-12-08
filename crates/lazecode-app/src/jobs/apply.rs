@@ -936,6 +936,9 @@ impl JobQueue {
                         project.log_loading = true;
                     }
                     self.refresh_git(path.clone(), None);
+                    if path != project_root {
+                        self.refresh_git(project_root.clone(), None);
+                    }
                     let query = model
                         .projects
                         .iter()

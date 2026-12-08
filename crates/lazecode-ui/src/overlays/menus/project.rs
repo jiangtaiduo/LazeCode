@@ -568,7 +568,11 @@ pub(super) fn draw_worktree_menu(
             (
                 branch,
                 create_new,
-                format!("{}/.worktree", project.root.display()),
+                format!(
+                    "{}/{}",
+                    project.root.display(),
+                    lazecode_git::DEFAULT_WORKTREES_DIR
+                ),
             )
         } else {
             (String::new(), true, String::new())

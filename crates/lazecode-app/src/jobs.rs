@@ -1196,6 +1196,87 @@ mod tests {
     }
 
     #[test]
+    fn create_worktree_auto_ignores_default_dir_and_skips_on_failure() {
+        let (root, _remote) = temp_repo("worktree-gitignore-create");
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "a.txt", "one\n", "one");
+        assert!(!root.join(".gitignore").exists());
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        // Failing creation (already-checked-out branch `main`) must not create `.gitignore`.
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::CreateWorktree {
+                name: "wt-fail".into(),
+                branch: "main".into(),
+                location: std::path::PathBuf::new(),
+            },
+        );
+        assert!(!root.join(".gitignore").exists());
+        assert!(!root.join(".worktrees").join("wt-fail").exists());
+
+        // First successful creation with empty location uses `.worktrees/<name>` and creates `.gitignore`.
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::CreateWorktree {
+                name: "wt-first".into(),
+                branch: "feat-first".into(),
+                location: std::path::PathBuf::new(),
+            },
+        );
+        assert!(root.join(".worktrees").join("wt-first").is_dir());
+        let first_ignore = std::fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert_eq!(first_ignore, "# worktree\n.worktrees/\n");
+
+        // Second worktree inside `.worktrees` must not duplicate the `.gitignore` entry.
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::CreateWorktree {
+                name: "wt-second".into(),
+                branch: "feat-second".into(),
+                location: root.join(".worktrees").join("wt-second"),
+            },
+        );
+        assert!(root.join(".worktrees").join("wt-second").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+            first_ignore
+        );
+
+        // Existing `.gitignore` without trailing newline gets `.worktrees/` appended cleanly.
+        let (root_existing, _remote2) = temp_repo("worktree-gitignore-append");
+        git_ok(&root_existing, &["init", "-q", "-b", "main"]);
+        git_ok(&root_existing, &["config", "user.name", "T"]);
+        git_ok(&root_existing, &["config", "user.email", "t@e"]);
+        commit(&root_existing, "a.txt", "one\n", "one");
+        std::fs::write(root_existing.join(".gitignore"), "target/").unwrap();
+        let (mut model2, mut runtime2, mut queue2) = open_command_model(&root_existing);
+        run_command(
+            &mut queue2,
+            &mut model2,
+            &mut runtime2,
+            Command::CreateWorktree {
+                name: "wt-append".into(),
+                branch: "feat-append".into(),
+                location: std::path::PathBuf::new(),
+            },
+        );
+        assert!(root_existing.join(".worktrees").join("wt-append").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(root_existing.join(".gitignore")).unwrap(),
+            "target/\n\n# worktree\n.worktrees/\n"
+        );
+    }
+
+    #[test]
     fn create_worktrees_with_distinct_branches_and_reject_reuse() {
         let (root, remote) = temp_repo("worktree-create");
         git_ok(&root, &["init", "-q", "-b", "main"]);
@@ -1212,19 +1293,23 @@ mod tests {
                 Command::CreateWorktree {
                     name: name.into(),
                     branch: format!("feature-{name}"),
-                    location: root.join(".worktree").join(name),
+                    location: root.join(".worktrees").join(name),
                 },
             );
             assert!(
-                root.join(".worktree").join(name).is_dir(),
+                root.join(".worktrees").join(name).is_dir(),
                 "{name} checkout missing"
             );
         }
+        assert_eq!(
+            std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+            "# worktree\n.worktrees/\n"
+        );
         assert_eq!(model.projects[0].worktrees.len(), 3);
         assert_eq!(model.projects[0].branch(), "feature-wt-b");
         assert_eq!(
             model.projects[0].active_root(),
-            root.join(".worktree")
+            root.join(".worktrees")
                 .join("wt-b")
                 .canonicalize()
                 .unwrap()
@@ -1238,12 +1323,12 @@ mod tests {
             Command::CreateWorktree {
                 name: "wt-reuse".into(),
                 branch: "feature-wt-a".into(),
-                location: root.join(".worktree").join("wt-reuse"),
+                location: root.join(".worktrees").join("wt-reuse"),
             },
         );
         assert_eq!(model.projects[0].worktrees.len(), 3);
         assert_eq!(lazecode_git::list_worktrees(&root).unwrap().len(), 3);
-        assert!(!root.join(".worktree").join("wt-reuse").exists());
+        assert!(!root.join(".worktrees").join("wt-reuse").exists());
         assert!(
             model
                 .toasts
@@ -2523,7 +2608,7 @@ mod tests {
         git_ok(&root, &["checkout", "-q", "-b", "feature/wt", "--track", "origin/feature/wt"]);
         git_ok(&root, &["checkout", "-q", "-b", "feature/del-local", "origin/feature/del-local"]);
         git_ok(&root, &["checkout", "-q", "-b", "pick-test", "main"]);
-        let wt_dir = root.join(".worktree").join("wt-b");
+        let wt_dir = root.join(".worktrees").join("wt-b");
         git_ok(&root, &["worktree", "add", wt_dir.to_str().unwrap(), "feature/wt"]);
 
         // Seed advances docs-only, feature/b1, feature/wt
@@ -2720,7 +2805,7 @@ mod tests {
         commit(&root, "a.txt", "one\n", "one");
         for name in ["wt-1", "wt-2", "wt-3"] {
             git_ok(&root, &["branch", name]);
-            let wt_dir = root.join(".worktree").join(name);
+            let wt_dir = root.join(".worktrees").join(name);
             git_ok(&root, &["worktree", "add", wt_dir.to_str().unwrap(), name]);
         }
 
@@ -2736,8 +2821,8 @@ mod tests {
         );
         assert_eq!(model.projects[0].worktrees.len(), 2);
         assert!(
-            model.projects[0].active_root().ends_with(".worktree/wt-1"),
-            "active root should be .worktree/wt-1, got {:?}",
+            model.projects[0].active_root().ends_with(".worktrees/wt-1"),
+            "active root should be .worktrees/wt-1, got {:?}",
             model.projects[0].active_root()
         );
 
@@ -2751,7 +2836,7 @@ mod tests {
             },
         );
         assert!(
-            !root.join(".worktree").join("wt-2").exists(),
+            !root.join(".worktrees").join("wt-2").exists(),
             "clean unattached worktree wt-2 should be removed"
         );
         assert_eq!(model.projects[0].git_worktrees.len(), 3);

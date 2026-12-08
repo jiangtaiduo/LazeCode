@@ -744,7 +744,7 @@ fn worktree_remove_button_does_not_switch_worktree() {
     );
     app.projects[0].worktrees.push(WorktreeState {
         name: "feature".to_string(),
-        path: root.join(".worktree/feature"),
+        path: root.join(".worktrees/feature"),
         is_main: false,
         tree: lazecode_fs::tree::FileTree::default(),
         git: None,

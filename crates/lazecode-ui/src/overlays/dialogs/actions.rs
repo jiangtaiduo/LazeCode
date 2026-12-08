@@ -118,12 +118,15 @@ pub(super) fn finish_dialog(
                         }),
                     };
                 } else {
-                    let loc_path = if location_str.is_empty() {
-                        let root = model
-                            .active_project()
-                            .map(|p| p.root.clone())
-                            .unwrap_or_default();
-                        root.join(".worktree").join(&name)
+                    let root = model
+                        .active_project()
+                        .map(|p| p.root.clone())
+                        .unwrap_or_default();
+                    let default_base = root.join(lazecode_git::DEFAULT_WORKTREES_DIR);
+                    let loc_path = if location_str.is_empty()
+                        || std::path::Path::new(&location_str) == default_base
+                    {
+                        default_base.join(&name)
                     } else {
                         std::path::PathBuf::from(location_str)
                     };

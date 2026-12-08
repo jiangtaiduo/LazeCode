@@ -392,7 +392,7 @@ fn update_branch_fast_forwards_non_current_and_blocks_linked_worktree() {
         &["checkout", "-q", "-b", "feature/wt", "--track", "origin/feature/wt"],
     );
     git(&local_root, &["checkout", "-q", "-b", "pick-test"]);
-    let wt_dir = local_root.join(".worktree").join("wt");
+    let wt_dir = local_root.join(".worktrees").join("wt");
     git(
         &local_root,
         &["worktree", "add", wt_dir.to_str().unwrap(), "feature/wt"],

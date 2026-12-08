@@ -9,9 +9,129 @@ use anyhow::anyhow;
 use crate::model::WorktreeInfo;
 use crate::{discover, Result};
 
+/// Default directory inside a project checkout where linked worktrees live.
+pub const DEFAULT_WORKTREES_DIR: &str = ".worktrees";
+
 /// Real path resolved through symlinks (falls back to the input).
 fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn normalize_for_prefix(path: &Path) -> PathBuf {
+    if path.exists() {
+        return canonical(path);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return path.to_path_buf();
+        };
+        cur = parent;
+    }
+    let mut resolved = canonical(cur);
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    resolved
+}
+
+/// Ensure `destination` (when located inside `project_root`) is ignored by
+/// `<project_root>/.gitignore`, creating `.gitignore` automatically if absent.
+/// Returns `Ok(true)` when `.gitignore` was created or modified.
+pub fn ensure_worktree_gitignored(project_root: &Path, destination: &Path) -> Result<bool> {
+    let root_norm = canonical(project_root);
+    let dest_abs = if destination.is_relative() {
+        root_norm.join(destination)
+    } else {
+        destination.to_path_buf()
+    };
+    let dest_norm = normalize_for_prefix(&dest_abs);
+    let Ok(rel) = dest_norm.strip_prefix(&root_norm) else {
+        return Ok(false);
+    };
+    let rel_segs: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if rel_segs.is_empty() {
+        return Ok(false);
+    }
+
+    let (entry, match_candidates): (String, Vec<String>) = if rel_segs[0] == DEFAULT_WORKTREES_DIR {
+        let dir = DEFAULT_WORKTREES_DIR;
+        (
+            format!("{dir}/"),
+            vec![
+                dir.to_string(),
+                format!("{dir}/"),
+                format!("/{dir}"),
+                format!("/{dir}/"),
+                format!("{dir}/*"),
+                format!("/{dir}/*"),
+            ],
+        )
+    } else {
+        let rel_joined = rel_segs.join("/");
+        let mut candidates = Vec::new();
+        let mut prefix = String::new();
+        for seg in &rel_segs {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            candidates.push(prefix.clone());
+            candidates.push(format!("{prefix}/"));
+            candidates.push(format!("/{prefix}"));
+            candidates.push(format!("/{prefix}/"));
+        }
+        (format!("/{rel_joined}/"), candidates)
+    };
+
+    let gitignore_path = root_norm.join(".gitignore");
+    let existing = match std::fs::read_to_string(&gitignore_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.into()),
+    };
+    let already_ignored = existing.lines().any(|line| {
+        let t = line.trim();
+        !t.is_empty() && !t.starts_with('#') && match_candidates.iter().any(|cand| cand == t)
+    });
+    if already_ignored {
+        return Ok(false);
+    }
+
+    let nl = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut updated = existing;
+    if !updated.trim().is_empty() {
+        if !updated.ends_with('\n') {
+            updated.push_str(nl);
+        }
+        if !updated.ends_with("\n\n") && !updated.ends_with("\r\n\r\n") {
+            updated.push_str(nl);
+        }
+    } else {
+        updated.clear();
+    }
+    updated.push_str("# worktree");
+    updated.push_str(nl);
+    updated.push_str(&entry);
+    updated.push_str(nl);
+    lazecode_fs::file::write_atomic(&gitignore_path, updated.as_bytes())?;
+    crate::status::invalidate_ignored_cache(&root_norm);
+    Ok(true)
 }
 
 fn branch_of_worktree(base: &Path) -> Option<String> {
@@ -327,5 +447,41 @@ mod tests {
         let listed = list_worktrees(dir.path()).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "main");
+    }
+
+    #[test]
+    fn ensure_worktree_gitignored_creates_and_appends_idempotently() {
+        let dir = init();
+        let root = dir.path();
+        let wt1 = root.join(DEFAULT_WORKTREES_DIR).join("wt-1");
+        let wt2 = root.join(DEFAULT_WORKTREES_DIR).join("wt-2");
+
+        // Missing `.gitignore` is created cleanly without leading blank lines.
+        assert!(!root.join(".gitignore").exists());
+        assert!(ensure_worktree_gitignored(root, &wt1).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+            "# worktree\n.worktrees/\n"
+        );
+
+        // Second worktree under `.worktrees/` is already covered.
+        assert!(!ensure_worktree_gitignored(root, &wt2).unwrap());
+
+        // Existing `.gitignore` without trailing newline gets a clean separator.
+        std::fs::write(root.join(".gitignore"), "target/").unwrap();
+        assert!(ensure_worktree_gitignored(root, &wt1).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+            "target/\n\n# worktree\n.worktrees/\n"
+        );
+
+        // Worktrees outside the project root never touch `.gitignore`.
+        let outside_dir = tempfile::tempdir().unwrap();
+        let before = std::fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert!(!ensure_worktree_gitignored(root, &outside_dir.path().join("ext")).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".gitignore")).unwrap(),
+            before
+        );
     }
 }

@@ -66,7 +66,11 @@ pub(super) fn draw_new_worktree(
     );
     if resp_name.changed() {
         if let Some(proj) = model.active_project() {
-            let base_wt = format!("{}/.worktree", proj.root.display());
+            let base_wt = format!(
+                "{}/{}",
+                proj.root.display(),
+                lazecode_git::DEFAULT_WORKTREES_DIR
+            );
             let old_def = if prev_name.is_empty() {
                 base_wt.clone()
             } else {
@@ -154,7 +158,11 @@ pub(super) fn draw_new_worktree(
                                 *branch = b.name.clone();
                                 if name.is_empty() {
                                     *name = b.name.clone();
-                                    let base_wt = format!("{}/.worktree", proj.root.display());
+                                    let base_wt = format!(
+                                        "{}/{}",
+                                        proj.root.display(),
+                                        lazecode_git::DEFAULT_WORKTREES_DIR
+                                    );
                                     *location = format!("{}/{}", base_wt, name);
                                 }
                             }
@@ -199,8 +207,8 @@ pub(super) fn draw_new_worktree(
         Align2::LEFT_TOP,
         crate::tr!(
             model,
-            "Location (default in .worktree/ and git-ignored):",
-            "保存位置 (默认在 .worktree 且 Git 忽略):"
+            "Location (default in .worktrees/ and git-ignored):",
+            "保存位置 (默认在 .worktrees/ 且 Git 忽略):"
         ),
         FontId::proportional(11.5),
         p.text2,
@@ -228,7 +236,14 @@ pub(super) fn draw_new_worktree(
     {
         let default_dir = model
             .active_project()
-            .map(|p| p.root.join(".worktree"))
+            .map(|p| {
+                let worktrees_dir = p.root.join(lazecode_git::DEFAULT_WORKTREES_DIR);
+                if worktrees_dir.is_dir() {
+                    worktrees_dir
+                } else {
+                    p.root.clone()
+                }
+            })
             .unwrap_or_default();
         if let Some(folder) = rfd::FileDialog::new()
             .set_directory(default_dir)

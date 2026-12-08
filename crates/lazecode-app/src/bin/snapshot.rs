@@ -505,7 +505,9 @@ fn main() -> anyhow::Result<()> {
         "remove_worktree_dialog" => {
             runtime.dialog = lazecode_ui::runtime::DialogState::RemoveWorktree {
                 name: "feature-login".to_string(),
-                worktree_path: project_root.join(".worktree").join("feature-login"),
+                worktree_path: project_root
+                    .join(lazecode_git::DEFAULT_WORKTREES_DIR)
+                    .join("feature-login"),
                 dirty: true,
                 changes: 2,
             };
@@ -516,7 +518,7 @@ fn main() -> anyhow::Result<()> {
                 branch: String::new(),
                 create_new: true,
                 location: project_root
-                    .join(".worktree")
+                    .join(lazecode_git::DEFAULT_WORKTREES_DIR)
                     .join("feature-login")
                     .display()
                     .to_string(),

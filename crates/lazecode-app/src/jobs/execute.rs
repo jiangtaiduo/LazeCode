@@ -4147,7 +4147,9 @@ impl JobQueue {
                 };
                 let project_root = project.root.clone();
                 let destination = if location.as_os_str().is_empty() {
-                    project_root.join(".worktree").join(&name)
+                    project_root
+                        .join(lazecode_git::DEFAULT_WORKTREES_DIR)
+                        .join(&name)
                 } else {
                     location
                 };
@@ -4162,41 +4164,10 @@ impl JobQueue {
                     );
                     return;
                 }
-                let append_gitignore = destination.starts_with(&project_root);
                 let key = format!("worktree-add:{}:{name}", project_root.display());
                 let job_name = name.clone();
                 let branch_clone = branch.clone();
                 self.spawn("worktree-add", key, move || {
-                    // 默认在当前项目的 .worktree 下，并且自动添加到 .gitignore
-                    if append_gitignore {
-                        let gitignore_path = project_root.join(".gitignore");
-                        let gitignore_entry = ".worktree/";
-                        let already_ignored = if gitignore_path.exists() {
-                            std::fs::read_to_string(&gitignore_path)
-                                .map(|c| {
-                                    c.lines().any(|l| {
-                                        let t = l.trim();
-                                        t == ".worktree"
-                                            || t == ".worktree/"
-                                            || t == "/.worktree"
-                                            || t == "/.worktree/"
-                                    })
-                                })
-                                .unwrap_or(false)
-                        } else {
-                            false
-                        };
-                        if !already_ignored {
-                            use std::io::Write;
-                            if let Ok(mut f) = std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&gitignore_path)
-                            {
-                                let _ = writeln!(f, "\n# worktree\n{}", gitignore_entry);
-                            }
-                        }
-                    }
                     let result = if branch_clone.trim().is_empty() {
                         lazecode_git::add_worktree_detached_at_head(&project_root, &destination)
                             .map_err(|err| err.to_string())
@@ -4206,6 +4177,17 @@ impl JobQueue {
                         lazecode_git::add_worktree(&project_root, &destination, b)
                             .map_err(|err| err.to_string())
                     };
+                    if result.is_ok() {
+                        // 默认在当前项目的 .worktrees 下，创建成功后自动确保写入 .gitignore（无则自动创建）。
+                        if let Err(err) =
+                            lazecode_git::ensure_worktree_gitignored(&project_root, &destination)
+                        {
+                            log::warn!(
+                                "failed to update .gitignore for worktree {}: {err}",
+                                destination.display()
+                            );
+                        }
+                    }
                     JobResult::WorktreeAdded {
                         project_root,
                         name: job_name,

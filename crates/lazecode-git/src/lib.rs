@@ -82,8 +82,8 @@ pub use sync::{
     PullMode, RemoteInfo,
 };
 pub use worktree::{
-    add_worktree, add_worktree_detached_at_head, is_linked_worktree, list_worktrees, main_worktree,
-    prune_worktrees, remove_worktree,
+    add_worktree, add_worktree_detached_at_head, ensure_worktree_gitignored, is_linked_worktree,
+    list_worktrees, main_worktree, prune_worktrees, remove_worktree, DEFAULT_WORKTREES_DIR,
 };
 
 use std::path::{Path, PathBuf};

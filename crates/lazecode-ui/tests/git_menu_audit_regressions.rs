@@ -585,7 +585,7 @@ fn worktree_popup_lists_all_registered_worktrees_switches_and_removes() {
     git_ok(&dir, &["branch", "temp-worktree"]);
     git_ok(&dir, &["checkout", "-q", "-b", "pick-test"]);
     for name in ["conflict-b", "new-branch-test", "temp-worktree"] {
-        let wt_dir = dir.join(".worktree").join(name);
+        let wt_dir = dir.join(".worktrees").join(name);
         git_ok(&dir, &["worktree", "add", wt_dir.to_str().unwrap(), name]);
     }
 
@@ -660,7 +660,7 @@ fn worktree_popup_lists_all_registered_worktrees_switches_and_removes() {
                 &rt.dialog,
                 DialogState::RemoveWorktree { name, worktree_path, .. }
                     if name == "new-branch-test"
-                        && worktree_path.ends_with(".worktree/new-branch-test")
+                        && worktree_path.ends_with(".worktrees/new-branch-test")
             ),
             "expected RemoveWorktree dialog"
         );

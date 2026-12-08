@@ -6,6 +6,31 @@ All notable changes to LazeCode are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-08
+
+### Added
+
+- **Local History & workspace undo/redo** (`⌘Z` / `⌘⇧Z` outside text surfaces, tree context menu, command palette, operation-stack dialog): every save, discard, conflict resolution, external reload and destructive edit is snapshotted into a per-project, content-addressed store with age, entry-count and blob-budget retention. A new modal browser shows per-file diffs and reverts either side of any recorded change.
+- Workspace operation stack covering create, rename, move, copy, trash-delete, Replace in Files and multi-file LSP renames, plus reopened closed tabs (`⌥⌘T`).
+- PyCharm-style **Unversioned Files** browser: untracked detection now uses gix `dirwalk`, so it matches `git status` exactly (`.gitignore`, `info/exclude`, `core.excludesFile`, submodules). Large sets collapse into one summary row with a `browse` link opening a cached tree/flat browser with multi-select, *Add to VCS* and trash deletion.
+- Batch ref operations — `DeleteBranches`, `CherryPickMany`, `RevertMany`, `DropCommits`, `PullBranch`, `UpdateBranches` — run sequentially inside one job instead of racing on `HEAD` / `index.lock`. The branch popup gains update-selected, pull-into-current, compare-with-selection-order and confirmed force delete.
+- Every git-registered worktree is cached, so the worktree popup lists unattached checkouts and can switch to or remove them.
+
+### Changed
+
+- Linked worktrees now default to `.worktrees/` and are added to the root `.gitignore` automatically, only after `git worktree add` succeeds. Equivalent existing patterns are detected and the file's line endings are preserved.
+- Project-tree *Git Add* on a folder stages every changed and untracked path beneath it; multi-commit Cherry-Pick/Revert/Drop/Compare follow log display order rather than click order.
+- EN/ZH parity completed for git toasts, menus, shelf delete/purge copy, interactive-rebase titles and the new history dialogs.
+
+### Fixed
+
+- Undo of a multi-file edit no longer overwrites content that changed after the operation, and a delete undo now refuses up front when any file was never snapshotted instead of silently restoring a partial tree.
+- Replace in Files keeps CRLF files intact on undo and on the next save, and no longer discards unsaved buffer edits.
+- Reverting a rename/move from Local History moves the path back instead of rewriting identical bytes at the new name.
+- Multi-path move/copy pre-flight every destination, so a collision can no longer leave part of the batch applied without an undo entry.
+- `CompareOpen` opens diffs with session orientation (`from`..`to`); shelf delete confirmation returns to the correct screen; cross-shelf selection stays isolated; dialogs no longer re-steal input focus every frame.
+- Test runs are isolated from the developer's real configuration: the Local History and UI regression suites no longer rewrite `workspace.toml`.
+
 ## [0.4.18] - 2026-12-07
 
 ### Added

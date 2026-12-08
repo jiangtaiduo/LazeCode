@@ -198,17 +198,41 @@ pub(super) fn draw_tree_context_menu(
                 ("File Name", "文件名", 202),
             ],
             "git" => {
-                if is_dir {
-                    vec![("Add", "添加到暂存区", 210), ("Rollback…", "回滚…", 11)]
-                } else {
-                    vec![
-                        ("Add", "添加到暂存区", 210),
+                let staged = matching_tree_paths(
+                    &model.projects[project_idx],
+                    rel_path,
+                    is_dir,
+                    |c| c.staged.is_some(),
+                );
+                let all_added = !staged.is_empty()
+                    && model.projects[project_idx].active_git().is_some_and(|git| {
+                        staged.iter().all(|p| {
+                            git.changes.iter().any(|c| {
+                                &c.path == p && c.staged == Some(lazecode_git::ChangeKind::Added)
+                            })
+                        })
+                    });
+                let mut list = vec![("Add", "添加到暂存区", 210)];
+                if !staged.is_empty() {
+                    if all_added {
+                        list.push((
+                            "Remove from VCS (Unstage)",
+                            "移出暂存区（恢复为未跟踪）",
+                            212,
+                        ));
+                    } else {
+                        list.push(("Unstage", "取消暂存", 212));
+                    }
+                }
+                if !is_dir {
+                    list.extend([
                         ("Show Diff", "显示差异", 8),
                         ("Show History", "显示历史", 10),
                         ("Annotate with Git Blame", "显示代码追溯 (Blame)", 211),
-                        ("Rollback…", "回滚…", 11),
-                    ]
+                    ]);
                 }
+                list.push(("Rollback…", "回滚…", 11));
+                list
             }
             "open-in" => vec![
                 ("Finder", "访达 (Finder)", 6),
@@ -555,22 +579,12 @@ pub(super) fn draw_tree_context_menu(
             }
             210 => {
                 if is_dir {
-                    let prefix = format!("{rel_path}/");
-                    let paths: Vec<String> = model.projects[project_idx]
-                        .active_git()
-                        .map(|git| {
-                            git.changes
-                                .iter()
-                                .filter(|c| {
-                                    (c.unstaged.is_some() || c.untracked || c.conflicted)
-                                        && (rel_path.is_empty()
-                                            || c.path == rel_path
-                                            || c.path.starts_with(&prefix))
-                                })
-                                .map(|c| c.path.clone())
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let paths = matching_tree_paths(
+                        &model.projects[project_idx],
+                        rel_path,
+                        true,
+                        |c| c.unstaged.is_some() || c.untracked || c.conflicted,
+                    );
                     if paths.is_empty() {
                         model.toast(
                             crate::tr!(
@@ -586,6 +600,17 @@ pub(super) fn draw_tree_context_menu(
                     }
                 } else {
                     model.queue(Command::Stage(vec![rel_path.to_string()]));
+                }
+            }
+            212 => {
+                let paths = matching_tree_paths(
+                    &model.projects[project_idx],
+                    rel_path,
+                    is_dir,
+                    |c| c.staged.is_some(),
+                );
+                if !paths.is_empty() {
+                    model.queue(Command::Unstage(paths));
                 }
             }
             211 => {
@@ -624,6 +649,32 @@ pub(super) fn draw_tree_context_menu(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn matching_tree_paths(
+    project: &lazecode_core::ProjectState,
+    rel_path: &str,
+    is_dir: bool,
+    predicate: impl Fn(&lazecode_git::Change) -> bool,
+) -> Vec<String> {
+    let prefix = format!("{rel_path}/");
+    project
+        .active_git()
+        .map(|git| {
+            git.changes
+                .iter()
+                .filter(|c| {
+                    predicate(c)
+                        && if is_dir {
+                            rel_path.is_empty() || c.path == rel_path || c.path.starts_with(&prefix)
+                        } else {
+                            c.path == rel_path
+                        }
+                })
+                .map(|c| c.path.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(super) fn draw_editor_tab_context_menu(
     ui: &mut Ui,
     model: &mut AppModel,

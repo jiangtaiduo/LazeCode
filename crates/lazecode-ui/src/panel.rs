@@ -389,7 +389,7 @@ pub fn draw_terminal_dock(
         .on_hover_text(close_tooltip)
         .clicked()
     {
-        model.ui.terminal_visible = false;
+        rt.hide_terminal_dock(model);
     }
     rx -= 24.0;
     let max_icon = if model.ui.terminal_maximised {

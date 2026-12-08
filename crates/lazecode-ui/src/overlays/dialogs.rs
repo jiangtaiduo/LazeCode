@@ -403,7 +403,8 @@ pub(super) fn draw_dialog(
         confirm |= arm_confirm;
     }
     if matches!(&dialog, DialogState::ConfirmDiscard { .. }) {
-        let (arm_close, arm_confirm) = stash::draw_confirm_discard(ui, theme, rect, &mut dialog);
+        let (arm_close, arm_confirm) =
+            stash::draw_confirm_discard(ui, model, theme, rect, &mut dialog);
         close |= arm_close;
         confirm |= arm_confirm;
     }

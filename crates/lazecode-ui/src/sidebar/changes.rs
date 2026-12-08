@@ -174,6 +174,7 @@ pub(super) fn change_row(
     depth: usize,
     show_dir_hint: bool,
     is_ignored: bool,
+    rollback_tooltip: &str,
 ) -> (bool, bool, bool, bool, bool) {
     let p = theme.palette;
     let response = ui.interact(
@@ -181,9 +182,10 @@ pub(super) fn change_row(
         ui.scope_id().with(("change", change.path.clone())),
         Sense::click(),
     );
+    let hovered = crate::widgets::row_hovered(ui, rect, &response);
     if selected {
         ui.painter().rect_filled(rect, radius, selected_bg);
-    } else if response.hovered() {
+    } else if hovered {
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(3), p.hover);
     }
@@ -270,10 +272,12 @@ pub(super) fn change_row(
         Vec2::splat(16.0),
     );
     let mut discard_clicked = false;
-    if response.hovered()
+    if hovered
         && !change.untracked
         && !is_ignored
-        && icon_button(ui, rollback_rect, Icon::Undo, false, theme).clicked()
+        && icon_button(ui, rollback_rect, Icon::Undo, false, theme)
+            .on_hover_text(rollback_tooltip)
+            .clicked()
     {
         discard_clicked = true;
     }
@@ -1351,7 +1355,7 @@ pub(super) fn source_control(
                                 egui::CornerRadius::same(3),
                                 selected_bg,
                             );
-                        } else if response.hovered() {
+                        } else if crate::widgets::row_hovered(ui, rect, &response) {
                             ui.painter().rect_filled(
                                 draw_rect,
                                 egui::CornerRadius::same(3),
@@ -1547,7 +1551,7 @@ pub(super) fn source_control(
                                 Vec2::new(ui.available_width(), 21.0),
                                 Sense::click(),
                             );
-                            if response.hovered() {
+                            if crate::widgets::row_hovered(ui, rect, &response) {
                                 ui.painter().rect_filled(
                                     rect.shrink2(Vec2::new(4.0, 0.0)),
                                     egui::CornerRadius::same(4),
@@ -1694,6 +1698,7 @@ pub(super) fn source_control(
                             (false, false) => egui::CornerRadius::same(3),
                         };
                         let is_ignored = groups.get(row.group).is_some_and(|g| g.is_ignored);
+                        let rollback_tooltip = crate::tr!(model, "Rollback…", "回滚…");
                         let (new_checked, clicked, double_clicked, secondary, discard) = change_row(
                             ui,
                             theme,
@@ -1706,6 +1711,7 @@ pub(super) fn source_control(
                             row.depth,
                             show_dir_hint,
                             is_ignored,
+                            rollback_tooltip,
                         );
                         if secondary {
                             focus_changes = true;

@@ -213,6 +213,7 @@ pub(super) fn draw_unstash(
 /// Draw the body of `DialogState::ConfirmDiscard`. Returns `(close, confirm)`.
 pub(super) fn draw_confirm_discard(
     ui: &mut Ui,
+    model: &AppModel,
     theme: &Theme,
     rect: Rect,
     dialog: &mut DialogState,
@@ -249,6 +250,33 @@ pub(super) fn draw_confirm_discard(
             format!("… +{}", paths.len() - show),
             FontId::monospace(10.5),
             p.text3,
+        );
+    }
+    let has_added = model.active_project().is_some_and(|project| {
+        project.changes().iter().any(|change| {
+            change.staged == Some(lazecode_git::ChangeKind::Added)
+                && paths.iter().any(|path| path == &change.path)
+        })
+    });
+    if has_added {
+        let warn_y = rect.top() + 96.0 + (show + usize::from(paths.len() > show)) as f32 * 18.0 + 6.0;
+        let warn = crate::tr!(
+            model,
+            "Added files with no committed version will be deleted from disk. Use 'Remove from VCS (Unstage)' to keep them untracked.",
+            "注意：尚未提交的新增文件回滚后将从磁盘删除；若仅需停止跟踪并移出当前分组，请使用右键“移出暂存区（恢复为未跟踪）”。"
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(Rect::from_min_max(
+                Pos2::new(rect.left() + 22.0, warn_y),
+                Pos2::new(rect.right() - 22.0, rect.bottom() - 56.0),
+            )),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(warn)
+                        .font(FontId::proportional(11.0))
+                        .color(p.rose),
+                );
+            },
         );
     }
 

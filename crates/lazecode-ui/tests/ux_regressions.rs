@@ -1304,3 +1304,209 @@ fn background_project_attention_cleared_on_project_switch() {
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
+
+fn press_and_release(
+    ctx: &egui::Context,
+    model: &mut AppModel,
+    rt: &mut UiRuntime,
+    pos: Pos2,
+    t: &mut f64,
+) -> egui::FullOutput {
+    let mut click = |pressed| {
+        *t += 0.05;
+        draw_frame(
+            ctx,
+            model,
+            rt,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            *t,
+            true,
+        )
+        .1
+    };
+    let _ = click(true);
+    click(false)
+}
+
+fn dirty_git_fixture(tag: &str) -> (Settings, PathBuf, AppModel) {
+    let (settings, dir, mut model) = temp_repo(tag, &[("a.rs", "fn main() {}\n")]);
+    model.projects[0].active_worktree_mut().git = Some(RepoSnapshot {
+        root: dir.clone(),
+        branch: Some("main".to_string()),
+        detached: false,
+        unborn: false,
+        ahead: 0,
+        behind: 0,
+        changes: vec![Change {
+            path: "a.rs".to_string(),
+            staged: None,
+            unstaged: Some(ChangeKind::Modified),
+            untracked: false,
+            conflicted: false,
+            additions: 1,
+            deletions: 0,
+            binary: false,
+        }],
+        ignored_files: Vec::new(),
+        ignored_dirs: Vec::new(),
+        head: None,
+    });
+    model.ui.sidebar_visible = true;
+    model.ui.sidebar_view = SidebarView::Git;
+    model.ui.terminal_visible = false;
+    (settings, dir, model)
+}
+
+#[test]
+fn titlebar_terminal_button_focuses_terminal_and_surrenders_other_focus() {
+    let (settings, dir, mut model) = dirty_git_fixture("title-term-focus");
+    let tab_id = model.projects[0]
+        .open_file(dir.join("a.rs"), &settings)
+        .expect("open file tab");
+    let pane_id = model.projects[0]
+        .active_worktree()
+        .active_tab()
+        .expect("initial shell tab")
+        .active_pane;
+
+    let mut rt = UiRuntime::default();
+    rt.set_editor_focus(tab_id);
+    rt.focus_list_region(&mut model, ActiveListRegion::Editor);
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut t = 0.5;
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
+    t += 0.05;
+    let (_, init_out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
+    assert!(
+        rt.titlebar_controls.len() > 4,
+        "titlebar tool group controls must be populated"
+    );
+    let term_btn = rt.titlebar_controls[4].center();
+
+    // First give focus to a real TextEdit (the Commit Message box) AND set
+    // editor focus so both focus holders are active before clicking Terminal.
+    let (commit_box_pos, _) = find_text_containing(&init_out, "Commit Message")
+        .expect("find Commit Message placeholder in Changes drawer");
+    let _ = press_and_release(&ctx, &mut model, &mut rt, commit_box_pos, &mut t);
+    assert!(
+        ctx.text_edit_focused(),
+        "Commit Message TextEdit must hold egui focus before opening terminal"
+    );
+    rt.set_editor_focus(tab_id);
+
+    let release_out = press_and_release(&ctx, &mut model, &mut rt, term_btn, &mut t);
+    assert!(model.ui.terminal_visible);
+    assert!(!model.ui.panel_visible);
+    assert_eq!(rt.terminal_focus, Some(pane_id));
+    assert_eq!(rt.editor_focus, None);
+    assert_eq!(rt.active_list_region, Some(ActiveListRegion::Terminal));
+    assert!(
+        !ctx.text_edit_focused(),
+        "TextEdit focus must be surrendered when opening terminal from titlebar"
+    );
+    assert!(
+        ctx.memory(|m| m.focused()).is_none(),
+        "no egui chrome widget should retain focus after opening terminal"
+    );
+    assert!(rt.typing_surface_owns_keys(&model, &ctx));
+    assert_eq!(
+        release_out
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|v| v.repaint_delay),
+        Some(Duration::ZERO),
+        "opening terminal from titlebar must schedule an immediate repaint"
+    );
+
+    // On the repainted frame the terminal dock draws with live focus + IME.
+    t += 0.05;
+    let (_, dock_out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
+    assert_eq!(rt.terminal_focus, Some(pane_id));
+    assert!(rt.typing_surface_owns_keys(&model, &ctx));
+    assert!(
+        dock_out.platform_output.ime.is_some(),
+        "opened terminal pane must register IME output immediately without a second click"
+    );
+
+    // Clicking the titlebar button again hides the dock and drops focus.
+    let _ = press_and_release(&ctx, &mut model, &mut rt, term_btn, &mut t);
+    assert!(!model.ui.terminal_visible);
+    assert_eq!(rt.terminal_focus, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cmd3_shortcut_focuses_terminal_and_empty_worktree_queues_new_terminal() {
+    let (settings, dir, mut model) = dirty_git_fixture("cmd3-term-focus");
+    let pane_id = model.projects[0]
+        .active_worktree()
+        .active_tab()
+        .expect("initial shell tab")
+        .active_pane;
+
+    let mut rt = UiRuntime::default();
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut t = 0.5;
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
+    t += 0.05;
+    let (_, init_out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
+    let term_btn = rt.titlebar_controls[4].center();
+
+    let (commit_box_pos, _) = find_text_containing(&init_out, "Commit Message")
+        .expect("find Commit Message placeholder");
+    let _ = press_and_release(&ctx, &mut model, &mut rt, commit_box_pos, &mut t);
+    assert!(ctx.text_edit_focused());
+
+    t += 0.05;
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::Key {
+            key: egui::Key::Num3,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }],
+        t,
+        true,
+    );
+    assert!(model.ui.terminal_visible);
+    assert_eq!(rt.terminal_focus, Some(pane_id));
+    assert_eq!(rt.active_list_region, Some(ActiveListRegion::Terminal));
+    assert!(!ctx.text_edit_focused());
+    assert!(rt.typing_surface_owns_keys(&model, &ctx));
+
+    // When a worktree has no open terminals left, clicking the titlebar button
+    // opens the dock, focuses the Terminal region, and queues NewTerminal.
+    model.ui.terminal_visible = false;
+    rt.terminal_focus = None;
+    model.projects[0].active_worktree_mut().terminals.clear();
+    model.projects[0].active_worktree_mut().active_terminal = None;
+    model.commands.clear();
+    let _ = press_and_release(&ctx, &mut model, &mut rt, term_btn, &mut t);
+    assert!(model.ui.terminal_visible);
+    assert_eq!(rt.active_list_region, Some(ActiveListRegion::Terminal));
+    assert!(
+        model
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, Command::NewTerminal)),
+        "opening an empty terminal dock must queue Command::NewTerminal"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

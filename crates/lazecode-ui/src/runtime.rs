@@ -735,6 +735,51 @@ impl UiRuntime {
         self.editor_focus = None;
     }
 
+    /// Clear any egui widget/`TextEdit` focus so typing surfaces (`editor` or
+    /// `terminal`) own subsequent keyboard events instead of focused chrome or
+    /// background inputs.
+    pub fn clear_egui_focus(ctx: &egui::Context) {
+        ctx.memory_mut(|memory| {
+            memory.move_focus(egui::FocusDirection::None);
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+    }
+
+    /// Focus the active worktree's terminal pane when opening the terminal
+    /// dock, dropping editor/widget focus so immediate keystrokes land in the
+    /// shell.
+    pub fn focus_active_terminal(&mut self, model: &mut AppModel, ctx: Option<&egui::Context>) {
+        if let Some(ctx) = ctx {
+            Self::clear_egui_focus(ctx);
+            ctx.request_repaint();
+        }
+        self.focus_list_region(model, ActiveListRegion::Terminal);
+        self.editor_focus = None;
+        let pane_id = model.active_project_mut().and_then(|project| {
+            let worktree = project.active_worktree_mut();
+            if let Some(pane_id) = worktree.active_tab().map(|tab| tab.active_pane) {
+                return Some(pane_id);
+            }
+            let fallback = worktree.terminals.first().map(|tab| tab.active_pane);
+            if let Some(id) = fallback {
+                worktree.active_terminal = Some(id);
+            }
+            fallback
+        });
+        if let Some(id) = pane_id {
+            self.set_terminal_focus(id);
+        }
+    }
+
+    /// Hide the terminal dock and clear terminal focus so hidden panes stop
+    /// intercepting shortcuts or IME input.
+    pub fn hide_terminal_dock(&mut self, model: &mut AppModel) {
+        model.ui.terminal_visible = false;
+        self.terminal_focus = None;
+    }
+
     /// Move list/region focus to `region`, clearing stale selections in other
     /// pure-selection regions while letting context-driving commit lists retain
     /// their data in an unfocused visual state.

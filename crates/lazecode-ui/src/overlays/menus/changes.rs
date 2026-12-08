@@ -161,6 +161,7 @@ struct ChangeMenuCtx {
     conflicts: Vec<lazecode_git::ConflictEntry>,
     paths: Vec<String>,
     untracked: std::collections::HashSet<String>,
+    staged: Vec<String>,
     single: bool,
     first: String,
     display_name: String,
@@ -188,11 +189,27 @@ fn change_menu_items(
                 .collect()
         })
         .unwrap_or_default();
+    let mut staged = Vec::new();
+    let mut added_count = 0usize;
+    if let Some(git) = project.active_git() {
+        for path in paths {
+            if let Some(change) = git.changes.iter().find(|change| &change.path == path) {
+                if let Some(kind) = change.staged {
+                    staged.push(path.clone());
+                    if kind == lazecode_git::ChangeKind::Added {
+                        added_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    let staged_all_added = !staged.is_empty() && added_count == staged.len();
     let ctx = ChangeMenuCtx {
         project_root: project.active_root().to_path_buf(),
         conflicts: project.conflicts.clone(),
         paths: paths.to_vec(),
         untracked: untracked.clone(),
+        staged: staged.clone(),
         single,
         first: first.clone(),
         display_name: first.rsplit('/').next().unwrap_or(&first).to_string(),
@@ -370,6 +387,26 @@ fn change_menu_items(
         true,
         true,
     ));
+    if !ctx.staged.is_empty() {
+        let label = if staged_all_added {
+            if zh {
+                "移出暂存区（恢复为未跟踪）".to_string()
+            } else {
+                "Remove from VCS (Unstage)".to_string()
+            }
+        } else if zh {
+            if single {
+                "取消暂存".to_string()
+            } else {
+                "取消暂存选中更改".to_string()
+            }
+        } else if single {
+            "Unstage".to_string()
+        } else {
+            "Unstage Selected Changes".to_string()
+        };
+        items.push(change_menu_item(label, 38, false, true));
+    }
     items.push(change_menu_item(
         if model.settings.language.is_zh() {
             "拣选选中更改".to_string()
@@ -675,6 +712,11 @@ fn apply_change_menu_action(
                     .to_string(),
                     ToastKind::Warning,
                 );
+            }
+        }
+        38 => {
+            if !ctx.staged.is_empty() {
+                model.queue(Command::Unstage(ctx.staged.clone()));
             }
         }
         idx if (50..=200).contains(&idx) => {

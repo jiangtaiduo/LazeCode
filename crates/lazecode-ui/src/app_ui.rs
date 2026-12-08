@@ -220,12 +220,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
     // focus — a project-rail tile switched projects mid-command. Keep egui
     // focus off while a text surface owns input; it receives Tab/Enter itself.
     if rt.typing_surface_owns_keys(model, ui.ctx()) {
-        ui.ctx().memory_mut(|memory| {
-            memory.move_focus(egui::FocusDirection::None);
-            if let Some(id) = memory.focused() {
-                memory.surrender_focus(id);
-            }
-        });
+        crate::runtime::UiRuntime::clear_egui_focus(ui.ctx());
     }
     egui_extras::install_image_loaders(ui.ctx());
     model.sync_worktree_view();

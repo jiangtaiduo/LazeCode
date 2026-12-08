@@ -553,7 +553,12 @@ pub fn capture_tick(ctx: &egui::Context, model: &mut AppModel, rt: &mut UiRuntim
 
 /// 顶栏工具的统一触发逻辑；快捷键（shortcuts.rs）与按钮点击（titlebar.rs）
 /// 都走这里，保证两路行为一致。
-pub fn run_tool(model: &mut AppModel, action: Action) {
+pub fn run_tool(
+    ctx: Option<&egui::Context>,
+    model: &mut AppModel,
+    rt: &mut UiRuntime,
+    action: Action,
+) {
     let has_project = model.active_project().is_some();
     let single_active = model
         .active_project()
@@ -596,31 +601,35 @@ pub fn run_tool(model: &mut AppModel, action: Action) {
                 model.ui.panel_visible = true;
                 model.ui.panel_tab = PanelTab::Git;
                 if model.ui.terminal_placement == TerminalPlacement::Bottom {
-                    model.ui.terminal_visible = false;
+                    rt.hide_terminal_dock(model);
                 }
                 model.queue(Command::RefreshLog);
             }
         }
         Action::Terminal => {
-            let terminal_needs_host = single_needs_terminal || !has_project;
             let active = model.ui.terminal_visible;
-            if model.ui.terminal_placement == TerminalPlacement::Bottom {
-                if active && terminal_needs_host {
-                    // dock 可见但没有 shell：第一次点应建一个宿主终端而不是
-                    // 收起 dock。
-                    model.queue(Command::NewTerminal);
-                } else if active {
-                    model.ui.terminal_visible = false;
-                } else {
-                    model.ui.terminal_visible = true;
-                    model.ui.panel_visible = false;
-                    if terminal_needs_host {
-                        model.queue(Command::NewTerminal);
-                    }
-                }
+            let no_active_terminal = model
+                .active_project()
+                .is_none_or(|project| project.active_worktree().terminals.is_empty());
+            let terminal_needs_host =
+                single_needs_terminal || !has_project || no_active_terminal;
+            if active
+                && model.ui.terminal_placement == TerminalPlacement::Bottom
+                && terminal_needs_host
+            {
+                // dock 可见但没有 shell：第一次点应建一个宿主终端而不是
+                // 收起 dock。
+                model.queue(Command::NewTerminal);
+                rt.focus_active_terminal(model, ctx);
+            } else if active {
+                rt.hide_terminal_dock(model);
             } else {
-                model.ui.terminal_visible = !active;
-                if model.ui.terminal_visible && terminal_needs_host {
+                model.ui.terminal_visible = true;
+                if model.ui.terminal_placement == TerminalPlacement::Bottom {
+                    model.ui.panel_visible = false;
+                }
+                rt.focus_active_terminal(model, ctx);
+                if terminal_needs_host {
                     model.queue(Command::NewTerminal);
                 }
             }

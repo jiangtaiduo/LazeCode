@@ -128,6 +128,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     let group_end_x = draw_tool_group(
         ui,
         model,
+        rt,
         theme,
         &states,
         x,
@@ -187,6 +188,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
 fn draw_tool_group(
     ui: &mut Ui,
     model: &mut AppModel,
+    rt: &mut UiRuntime,
     theme: &Theme,
     states: &ToolStates,
     start_x: f32,
@@ -338,7 +340,7 @@ fn draw_tool_group(
         *hovered_acc |= resp.hovered();
         control_rects.push(resp.rect);
         if resp.clicked() && enabled {
-            crate::keybindings::run_tool(model, action);
+            crate::keybindings::run_tool(Some(ui.ctx()), model, rt, action);
         }
         tool_x += step;
     }

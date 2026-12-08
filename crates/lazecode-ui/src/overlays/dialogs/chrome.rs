@@ -341,16 +341,24 @@ pub(super) fn dialog_chrome(
             460.0,
             280.0,
         ),
-        DialogState::ConfirmDiscard { .. } => (
-            crate::tr!(model, "Rollback changes", "回滚更改"),
-            crate::tr!(
-                model,
-                "Discard the uncommitted changes of the selected files? This cannot be undone.",
-                "放弃所选文件的未提交更改？此操作不可撤销。"
-            ),
-            460.0,
-            250.0,
-        ),
+        DialogState::ConfirmDiscard { paths } => {
+            let has_added = model.active_project().is_some_and(|project| {
+                project.changes().iter().any(|change| {
+                    change.staged == Some(lazecode_git::ChangeKind::Added)
+                        && paths.iter().any(|path| path == &change.path)
+                })
+            });
+            (
+                crate::tr!(model, "Rollback changes", "回滚更改"),
+                crate::tr!(
+                    model,
+                    "Discard the uncommitted changes of the selected files? This cannot be undone.",
+                    "放弃所选文件的未提交更改？此操作不可撤销。"
+                ),
+                460.0,
+                if has_added { 296.0 } else { 250.0 },
+            )
+        }
         DialogState::DeleteChangelist { .. } => (
             crate::tr!(model, "Delete Changelist", "删除变更列表"),
             crate::tr!(

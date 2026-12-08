@@ -1011,7 +1011,13 @@ impl LazeApp {
                         if let Some(tool) =
                             lazecode_ui::keybindings::action_for_binding(&self.model, binding)
                         {
-                            lazecode_ui::keybindings::run_tool(&mut self.model, tool);
+                            let ctx = self.gfx.as_ref().map(|gfx| gfx.egui_ctx.clone());
+                            lazecode_ui::keybindings::run_tool(
+                                ctx.as_ref(),
+                                &mut self.model,
+                                &mut self.runtime,
+                                tool,
+                            );
                         }
                     }
                     "palette" => {

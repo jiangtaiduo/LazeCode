@@ -315,6 +315,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         model.ui.sidebar_visible = true;
         model.ui.terminal_visible = true;
         model.ui.panel_visible = false;
+        rt.focus_active_terminal(model, Some(ui.ctx()));
     }
 
     // Right side: interactive, accurately measured status items.

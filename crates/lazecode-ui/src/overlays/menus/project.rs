@@ -477,7 +477,7 @@ pub(super) fn draw_worktree_menu(
                     if is_active {
                         ui.painter()
                             .rect_filled(row, egui::CornerRadius::same(row_r), p.active);
-                    } else if response.hovered() {
+                    } else if crate::widgets::row_hovered(ui, row, &response) {
                         ui.painter()
                             .rect_filled(row, egui::CornerRadius::same(row_r), p.hover);
                     }

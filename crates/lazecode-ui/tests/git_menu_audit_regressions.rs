@@ -1565,3 +1565,229 @@ fn log_commit_menu_single_and_multi_select_en_and_zh() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn collect_small_shapes_in(shape: &egui::Shape, region: Rect, out: &mut Vec<Rect>) {
+    match shape {
+        egui::Shape::Vec(items) => {
+            for child in items {
+                collect_small_shapes_in(child, region, out);
+            }
+        }
+        other => {
+            let b = other.visual_bounding_rect();
+            if b.is_positive()
+                && b.width() <= 22.0
+                && b.height() <= 22.0
+                && region.intersects(b)
+            {
+                out.push(b);
+            }
+        }
+    }
+}
+
+#[test]
+fn commit_row_rollback_icon_stays_visible_without_flickering_under_hover() {
+    use lazecode_ui::runtime::DialogState;
+
+    let dir = init_fixture("rollback-hover-flicker");
+    std::fs::write(dir.join("README.md"), "modified for hover\n").unwrap();
+    let settings = Settings {
+        lsp_enabled: false,
+        ..Settings::default()
+    };
+    let mut model = make_model(&settings);
+    let mut project = ProjectState::open(dir.clone(), &settings, None).unwrap();
+    if let Some(worktree) = project.worktrees.first_mut() {
+        worktree.git = Some(lazecode_git::snapshot(&dir).unwrap());
+    }
+    model.projects.push(project);
+    model.active_project = Some(0);
+    model.ui.sidebar_visible = true;
+    model.ui.sidebar_view = SidebarView::Git;
+
+    let mut rt = UiRuntime::default();
+    rt.commit_tab = CommitTab::Commit;
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut step = 0u64;
+
+    // Warm up and locate README.md row in the Commit drawer.
+    let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+    let readme_r = find_label(&texts, "README.md");
+
+    // Hover the file row label first so the right-side rollback icon appears and we get its exact rect.
+    let out_row = run_ui_frame_output(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        vec![Event::PointerMoved(readme_r.center())],
+    );
+    let band = Rect::from_min_max(
+        Pos2::new(readme_r.right() + 30.0, readme_r.top() - 5.0),
+        Pos2::new(400.0, readme_r.bottom() + 5.0),
+    );
+    let mut undo_rects = Vec::new();
+    for cs in &out_row.shapes {
+        collect_small_shapes_in(&cs.shape, band, &mut undo_rects);
+    }
+    assert!(
+        !undo_rects.is_empty(),
+        "hovering a modified row must show the right-side rollback icon"
+    );
+    let mut undo_bounds = undo_rects[0];
+    for r in &undo_rects[1..] {
+        undo_bounds = undo_bounds.union(*r);
+    }
+    let undo_pos = undo_bounds.center();
+    let check_zone = Rect::from_center_size(undo_pos, Vec2::splat(18.0));
+
+    // Move pointer directly onto the rollback icon and hold still for 6 frames.
+    // Every single frame must keep painting the rollback icon (no alternate-frame flicker).
+    let _ = run_ui_frame_output(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        vec![Event::PointerMoved(undo_pos)],
+    );
+    for frame_idx in 0..6 {
+        let out = run_ui_frame_output(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let mut frame_icons = Vec::new();
+        for cs in &out.shapes {
+            collect_small_shapes_in(&cs.shape, check_zone, &mut frame_icons);
+        }
+        assert!(
+            !frame_icons.is_empty(),
+            "rollback icon disappeared (flickered) on stationary hover frame {frame_idx}"
+        );
+    }
+
+    // Clicking the steady rollback icon opens ConfirmDiscard for README.md.
+    click_pos(&ctx, &mut model, &mut rt, &mut step, undo_pos, PointerButton::Primary);
+    assert!(
+        matches!(
+            &rt.dialog,
+            DialogState::ConfirmDiscard { paths } if paths == &vec!["README.md".to_string()]
+        ),
+        "clicking hovered rollback icon must open ConfirmDiscard"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn added_file_unstage_menu_moves_back_to_unversioned_without_deleting_file() {
+    use lazecode_core::Command;
+    use lazecode_ui::runtime::DialogState;
+
+    let dir = init_fixture("unstage-added-file");
+    std::fs::write(dir.join("testee.txt"), "keep local file\n").unwrap();
+    lazecode_git::stage(&dir, &["testee.txt".to_string()]).unwrap();
+    std::fs::write(dir.join("README.md"), "modified unstaged\n").unwrap();
+
+    let settings = Settings {
+        lsp_enabled: false,
+        ..Settings::default()
+    };
+    let mut model = make_model(&settings);
+    let mut project = ProjectState::open(dir.clone(), &settings, None).unwrap();
+    if let Some(worktree) = project.worktrees.first_mut() {
+        worktree.git = Some(lazecode_git::snapshot(&dir).unwrap());
+    }
+    model.projects.push(project);
+    model.active_project = Some(0);
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    rt.commit_tab = CommitTab::Commit;
+    let mut step = 0u64;
+    let anchor = Rect::from_min_size(Pos2::new(140.0, 180.0), Vec2::new(140.0, 20.0));
+
+    for lang in [Language::English, Language::Chinese] {
+        model.settings.language = lang;
+
+        // 1. ChangeFileContext on staged-new `testee.txt` exposes Remove from VCS (Unstage).
+        model.commands.clear();
+        rt.open_menu(
+            MenuKind::ChangeFileContext { project: 0 },
+            anchor,
+            Some("testee.txt".into()),
+        );
+        let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let remove_lbl = if lang.is_zh() {
+            "移出暂存区（恢复为未跟踪）"
+        } else {
+            "Remove from VCS (Unstage)"
+        };
+        let r = find_label(&texts, remove_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+        assert!(
+            model.commands.iter().any(|c| matches!(
+                c,
+                Command::Unstage(paths) if paths == &vec!["testee.txt".to_string()]
+            )),
+            "expected Command::Unstage(['testee.txt']), got {:?}",
+            model.commands
+        );
+
+        // 2. Unstaged `README.md` must NOT show an Unstage action.
+        rt.open_menu(
+            MenuKind::ChangeFileContext { project: 0 },
+            anchor,
+            Some("README.md".into()),
+        );
+        let texts_mod = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        assert!(!texts_mod.iter().any(|(s, _)| s == remove_lbl || s == "Unstage" || s == "取消暂存"));
+        rt.menu = None;
+
+        // 3. TreeContext -> Git on `testee.txt` also exposes Remove from VCS (Unstage).
+        model.commands.clear();
+        rt.open_menu(
+            MenuKind::TreeContext {
+                project: 0,
+                is_dir: false,
+            },
+            anchor,
+            Some("testee.txt".into()),
+        );
+        let tree_texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let git_r = find_label(&tree_texts, "Git");
+        let sub = step_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            vec![Event::PointerMoved(git_r.center())],
+        );
+        let sub_r = find_label(&sub, remove_lbl);
+        click_pos(&ctx, &mut model, &mut rt, &mut step, sub_r.center(), PointerButton::Primary);
+        assert!(
+            model.commands.iter().any(|c| matches!(
+                c,
+                Command::Unstage(paths) if paths == &vec!["testee.txt".to_string()]
+            )),
+            "TreeContext -> Git should queue Command::Unstage(['testee.txt'])"
+        );
+
+        // 4. ConfirmDiscard on a newly added file clearly warns about disk deletion.
+        rt.dialog = DialogState::ConfirmDiscard {
+            paths: vec!["testee.txt".into()],
+        };
+        let dlg = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
+        let expect_warn = if lang.is_zh() {
+            "尚未提交的新增文件回滚后将从磁盘删除"
+        } else {
+            "Added files with no committed version will be deleted from disk"
+        };
+        assert!(
+            dlg.iter().any(|(s, _)| s.contains(expect_warn)),
+            "expected added-file deletion warning in ConfirmDiscard"
+        );
+        rt.dialog = DialogState::None;
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

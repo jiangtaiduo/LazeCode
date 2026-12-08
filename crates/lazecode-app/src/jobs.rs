@@ -2800,4 +2800,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&remote);
     }
+
+    #[test]
+    fn add_to_vcs_and_unstage_round_trip_returns_added_file_to_unversioned() {
+        let (root, remote) = temp_repo("unstage-added-rt");
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "init.txt", "base\n", "init");
+
+        std::fs::write(root.join("testee.txt"), "keep local content\n").unwrap();
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        run_command(&mut queue, &mut model, &mut runtime, Command::ReloadGit);
+
+        assert!(model.projects[0]
+            .changes()
+            .iter()
+            .any(|c| c.path == "testee.txt" && c.untracked));
+
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::AddToVcs(vec!["testee.txt".into()]),
+        );
+        assert!(model.projects[0].changes().iter().any(|c| {
+            c.path == "testee.txt"
+                && !c.untracked
+                && c.staged == Some(lazecode_git::ChangeKind::Added)
+        }));
+        model.projects[0].checked_paths.insert("testee.txt".into());
+
+        // OpenRepositoryVersion on Added file localizes missing-in-HEAD error in ZH
+        model.settings.language = lazecode_core::Language::Chinese;
+        model.toasts.clear();
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::OpenRepositoryVersion {
+                path: "testee.txt".into(),
+            },
+        );
+        assert!(
+            model.toasts.iter().any(|t| t.message.contains("HEAD")),
+            "expected HEAD notice toast for newly added file"
+        );
+
+        // Unstage moves testee.txt back to Unversioned Files without deleting disk file
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::Unstage(vec!["testee.txt".into()]),
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("testee.txt")).unwrap(),
+            "keep local content\n"
+        );
+        assert!(!model.projects[0].checked_paths.contains("testee.txt"));
+        assert!(model.projects[0]
+            .changes()
+            .iter()
+            .any(|c| c.path == "testee.txt" && c.untracked && c.staged.is_none()));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
 }

@@ -560,6 +560,13 @@ pub fn icon_button_enabled(
     response
 }
 
+/// True while the pointer hovers a row or any child control embedded inside
+/// `rect` on the same layer, preventing nested controls from stealing row hover
+/// and flickering hover-only row actions.
+pub fn row_hovered(ui: &Ui, rect: Rect, response: &Response) -> bool {
+    response.hovered() || (ui.rect_contains_pointer(rect) && ui.ctx().dragged_id().is_none())
+}
+
 /// Draw a vertical scrollbar for custom scrolling surfaces and handle dragging.
 pub fn scrollbar(
     ui: &mut Ui,

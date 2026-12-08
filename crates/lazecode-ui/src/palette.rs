@@ -217,7 +217,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     if activate {
         if let Some(item) = items.get(rt.palette.selected) {
             let action = item.action.clone();
-            execute(action, model, rt);
+            execute(action, ui.ctx(), model, rt);
         }
     }
     let is_escape = ui.input(|input| input.key_pressed(Key::Escape));
@@ -745,7 +745,7 @@ fn flatten_files(nodes: &[lazecode_fs::tree::TreeNode], out: &mut Vec<PathBuf>) 
     }
 }
 
-fn execute(action: PaletteAction, model: &mut AppModel, rt: &mut UiRuntime) {
+fn execute(action: PaletteAction, ctx: &egui::Context, model: &mut AppModel, rt: &mut UiRuntime) {
     model.ui.command_palette_open = false;
     match action {
         PaletteAction::OpenFile(path) => {
@@ -758,7 +758,7 @@ fn execute(action: PaletteAction, model: &mut AppModel, rt: &mut UiRuntime) {
         }
         PaletteAction::ToggleSidebar => model.ui.sidebar_visible = !model.ui.sidebar_visible,
         PaletteAction::ToggleConsole => {
-            keybindings::run_tool(model, keybindings::Action::Consoles);
+            keybindings::run_tool(Some(ctx), model, rt, keybindings::Action::Consoles);
         }
         PaletteAction::ToggleBottomPanel => model.ui.panel_visible = !model.ui.panel_visible,
         PaletteAction::OpenSettings => {

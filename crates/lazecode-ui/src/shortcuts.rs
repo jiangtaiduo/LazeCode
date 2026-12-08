@@ -180,19 +180,19 @@ pub fn handle(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
         model.ui.command_palette_open = true;
     }
     if toggle_files {
-        keybindings::run_tool(model, Action::Files);
+        keybindings::run_tool(Some(ui.ctx()), model, rt, Action::Files);
     }
     if toggle_changes {
-        keybindings::run_tool(model, Action::Changes);
+        keybindings::run_tool(Some(ui.ctx()), model, rt, Action::Changes);
     }
     if toggle_terminal_tool {
-        keybindings::run_tool(model, Action::Terminal);
+        keybindings::run_tool(Some(ui.ctx()), model, rt, Action::Terminal);
     }
     if toggle_consoles_tool {
-        keybindings::run_tool(model, Action::Consoles);
+        keybindings::run_tool(Some(ui.ctx()), model, rt, Action::Consoles);
     }
     if toggle_compare {
-        keybindings::run_tool(model, Action::Compare);
+        keybindings::run_tool(Some(ui.ctx()), model, rt, Action::Compare);
     }
     if toggle_panel {
         model.ui.panel_visible = !model.ui.panel_visible;
@@ -248,7 +248,7 @@ pub fn handle(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
         rt.commit_tab = crate::runtime::CommitTab::Commit;
     }
     if git_log {
-        keybindings::run_tool(model, Action::GitLog);
+        keybindings::run_tool(Some(ui.ctx()), model, rt, Action::GitLog);
     }
     if undo {
         if let Some(project) = model.active_project_mut() {

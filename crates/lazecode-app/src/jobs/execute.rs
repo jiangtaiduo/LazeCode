@@ -184,6 +184,9 @@ fn localize_git_error(err: &str, zh: bool) -> String {
     if trimmed.contains("cannot delete the current branch") {
         return "无法删除当前所在分支".to_string();
     }
+    if trimmed.contains("is not tracked in HEAD") {
+        return format!("该文件尚未提交到 HEAD：{trimmed}");
+    }
     if trimmed.contains("not fully merged") {
         return format!("分支尚未完全合并：{trimmed}");
     }
@@ -419,10 +422,21 @@ impl JobQueue {
                 }
             }
             Command::Unstage(paths) => {
-                if let Some(project) = model.active_project() {
+                let zh = model.settings.language.is_zh();
+                if let Some(project) = model.active_project_mut() {
                     let root = project.active_root().to_path_buf();
-                    let zh = model.settings.language.is_zh();
-                    let key = format!("unstage:{}:{}", root.display(), paths.join("\u{1}"));
+                    let added_paths: std::collections::HashSet<String> = project
+                        .changes()
+                        .iter()
+                        .filter(|c| c.staged == Some(lazecode_git::ChangeKind::Added))
+                        .map(|c| c.path.clone())
+                        .collect();
+                    for path in &paths {
+                        if added_paths.contains(path) {
+                            project.checked_paths.remove(path);
+                        }
+                    }
+                    let key = format!("unstage:{}:{}", root.display(), payload_hash(&paths));
                     let job_root = root.clone();
                     self.spawn("unstage", key, move || {
                         let result = lazecode_git::unstage(&job_root, &paths);
@@ -430,7 +444,7 @@ impl JobQueue {
                             Ok(()) => JobResult::OpDone {
                                 root: job_root,
                                 message: if zh {
-                                    format!("已取消暂存 {} 个文件", paths.len())
+                                    format!("已将 {} 个文件移出暂存区", paths.len())
                                 } else {
                                     format!("Unstaged {} files", paths.len())
                                 },
@@ -441,7 +455,7 @@ impl JobQueue {
                             },
                             Err(err) => JobResult::OpDone {
                                 root: job_root,
-                                message: err.to_string(),
+                                message: localize_git_error(&err.to_string(), zh),
                                 ok: false,
                                 refresh: false,
                                 reload_files: false,
@@ -3424,12 +3438,13 @@ impl JobQueue {
                 let label = format!("{label} (HEAD)");
                 let job_root = root.clone();
                 let job_relative = relative.clone();
+                let zh = model.settings.language.is_zh();
                 self.spawn(
                     "repo-version",
                     format!("repo-version:{root:?}:{relative}"),
                     move || {
                         let result = lazecode_git::head_file_bytes(&job_root, &job_relative)
-                            .map_err(|err| err.to_string());
+                            .map_err(|err| localize_git_error(&err.to_string(), zh));
                         JobResult::RepositoryVersionLoaded {
                             root: job_root,
                             path: job_relative,
@@ -3819,6 +3834,10 @@ impl JobQueue {
                         notifier,
                     ) {
                         Ok(id) => {
+                            runtime.focus_list_region(
+                                model,
+                                lazecode_ui::runtime::ActiveListRegion::Terminal,
+                            );
                             runtime.set_terminal_focus(id);
                         }
                         Err(err) => {
@@ -3838,6 +3857,10 @@ impl JobQueue {
                 let notifier = model.notifier.clone();
                 match model.open_agent_console(title, command, &settings, notifier) {
                     Ok(id) => {
+                        runtime.focus_list_region(
+                            model,
+                            lazecode_ui::runtime::ActiveListRegion::Terminal,
+                        );
                         runtime.set_terminal_focus(id);
                         model.ui.terminal_visible = true;
                         if model.ui.terminal_placement == lazecode_core::TerminalPlacement::Bottom {

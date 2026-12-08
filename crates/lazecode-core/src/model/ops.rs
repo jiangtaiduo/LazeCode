@@ -1172,7 +1172,6 @@ impl AppModel {
                         }
                     }
                 }
-
                 lazecode_fs::file::write_text_file(
                     &snap.path,
                     target_text,

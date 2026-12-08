@@ -162,5 +162,10 @@ pub enum PaletteAction {
     GoToSymbol,
     RenameSymbol,
     GoToDefinition,
+    LocalHistory,
+    OperationHistory,
+    WorkspaceUndo,
+    WorkspaceRedo,
+    ReopenClosedTab,
     Quit,
 }

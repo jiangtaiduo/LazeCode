@@ -7,10 +7,14 @@ pub mod tree;
 pub mod watch;
 
 pub use file::{
-    move_all_to_trash, move_to_trash, rename_no_overwrite, Eol, RenameError, TextFile,
+    encode_text_file, move_all_to_trash, move_to_trash, rename_no_overwrite, same_entry, Eol,
+    RenameError, TextFile,
     MAX_FILE_BYTES, MAX_FORCE_FILE_BYTES,
 };
-pub use search::{compile_regex, replace_in_files, search_in_files, SearchHit, SearchOptions};
+pub use search::{
+    compile_regex, replace_in_files, replace_in_files_detailed, search_in_files,
+    ReplacedFileDetail, SearchHit, SearchOptions,
+};
 pub use tree::{
     load_tree, load_tree_filtered, load_tree_with_expanded, FileTree, NodeKind, TreeNode,
 };

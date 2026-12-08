@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{FsError, Result};
@@ -208,6 +208,18 @@ pub fn write_text_file(
     eol: Eol,
     had_bom: bool,
 ) -> Result<()> {
+    let bytes = encode_text_file(text, encoding, eol, had_bom)?;
+    write_atomic(path, &bytes)
+}
+
+/// Encode buffer text exactly as [`write_text_file`] would store it, without
+/// touching disk. Used to snapshot dirty buffers in their on-disk format.
+pub fn encode_text_file(
+    text: &str,
+    encoding: Option<&'static encoding_rs::Encoding>,
+    eol: Eol,
+    had_bom: bool,
+) -> Result<Vec<u8>> {
     let mut text = text.to_string();
     if eol == Eol::CrLf {
         text = text.replace('\n', "\r\n");
@@ -241,7 +253,7 @@ pub fn write_text_file(
                 .encode(&text);
             if had_errors {
                 return Err(FsError::Unmappable {
-                    path: path.to_path_buf(),
+                    path: PathBuf::new(),
                     encoding: name,
                 });
             }
@@ -249,7 +261,7 @@ pub fn write_text_file(
         }
         None => bytes.extend_from_slice(text.as_bytes()),
     }
-    write_atomic(path, &bytes)
+    Ok(bytes)
 }
 
 /// Rename a file or directory without replacing an existing entry. The
@@ -281,7 +293,7 @@ pub enum RenameError {
     Io(#[from] std::io::Error),
 }
 
-fn same_entry(a: &Path, b: &Path) -> bool {
+pub fn same_entry(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }

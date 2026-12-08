@@ -227,6 +227,16 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
     // The core can drop panes without going through the UI close paths
     // (`settle_single_files_workspace`), so reconcile per-pane caches here.
     rt.prune_terminal_caches(model);
+    // A drag that ends while the tree is not drawn (view/tool switch mid-drag,
+    // release outside the window) would otherwise keep `tree_drag_paths` and
+    // move those files on the next unrelated tree click. While the tree *is*
+    // drawn it owns the drop and clears the field itself.
+    let tree_drawn = model.ui.sidebar_visible
+        && model.active_project.is_some()
+        && model.ui.sidebar_view == lazecode_core::SidebarView::Files;
+    if !tree_drawn && rt.tree_drag_paths.is_some() && ui.input(|i| i.pointer.any_released()) {
+        rt.tree_drag_paths = None;
+    }
     model.sync_lsp();
     crate::lsp_ui::poll(ui.ctx(), model, rt);
     let mode = model.settings.theme;

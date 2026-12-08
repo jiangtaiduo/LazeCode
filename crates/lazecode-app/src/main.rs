@@ -823,6 +823,7 @@ impl LazeApp {
                                 },
                             });
                         } else if !self.runtime.blocks_input(&self.model) {
+                            let mut handled_editor = false;
                             if let Some(focused_id) = self.runtime.editor_focus {
                                 if let Some(project) = self.model.active_project_mut() {
                                     if project.active_tab == Some(focused_id) {
@@ -831,10 +832,14 @@ impl LazeApp {
                                                 &mut tab.kind
                                             {
                                                 file_tab.doc.undo();
+                                                handled_editor = true;
                                             }
                                         }
                                     }
                                 }
+                            }
+                            if !handled_editor {
+                                self.runtime.request_workspace_undo_dialog(&self.model, false);
                             }
                         }
                     }
@@ -859,6 +864,7 @@ impl LazeApp {
                                 },
                             });
                         } else if !self.runtime.blocks_input(&self.model) {
+                            let mut handled_editor = false;
                             if let Some(focused_id) = self.runtime.editor_focus {
                                 if let Some(project) = self.model.active_project_mut() {
                                     if project.active_tab == Some(focused_id) {
@@ -867,10 +873,14 @@ impl LazeApp {
                                                 &mut tab.kind
                                             {
                                                 file_tab.doc.redo();
+                                                handled_editor = true;
                                             }
                                         }
                                     }
                                 }
+                            }
+                            if !handled_editor {
+                                self.runtime.request_workspace_undo_dialog(&self.model, true);
                             }
                         }
                     }
@@ -1146,6 +1156,7 @@ impl LazeApp {
                 .into_iter()
                 .map(|path| path.canonicalize().unwrap_or(path))
                 .collect();
+            let store = self.model.local_history_for(&root);
             let project = &mut self.model.projects[position];
             for tab in &mut project.tabs {
                 let lazecode_core::TabKind::File(file) = &mut tab.kind else {
@@ -1165,10 +1176,13 @@ impl LazeApp {
                         ));
                     }
                     file.stamp_disk();
-                } else if let Err(err) = file.doc.reload() {
-                    warnings.push(format!("Cannot reload {}: {err}", file.doc.title()));
                 } else {
-                    file.stamp_disk();
+                    let is_saving = self.jobs.is_saving(&file.doc.path);
+                    if let Err(err) = reload_file_with_history(file, is_saving, &store) {
+                        warnings.push(format!("Cannot reload {}: {err}", file.doc.title()));
+                    } else {
+                        file.stamp_disk();
+                    }
                 }
             }
             if git_changed || had_paths {
@@ -1178,7 +1192,17 @@ impl LazeApp {
         // Watcher events are best effort (FSEvents can coalesce or miss an
         // atomic replace). A cheap metadata poll guarantees that an open file
         // edited by another tool is reloaded even when no event arrived.
-        for project in &mut self.model.projects {
+        let project_roots: Vec<std::path::PathBuf> = self
+            .model
+            .projects
+            .iter()
+            .map(|p| p.active_root().to_path_buf())
+            .collect();
+        let stores: Vec<lazecode_core::LocalHistoryStore> = project_roots
+            .iter()
+            .map(|r| self.model.local_history_for(r))
+            .collect();
+        for (project, store) in self.model.projects.iter_mut().zip(stores.iter()) {
             for tab in &mut project.tabs {
                 let lazecode_core::TabKind::File(file) = &mut tab.kind else {
                     continue;
@@ -1195,8 +1219,11 @@ impl LazeApp {
                             file.doc.title()
                         ));
                     }
-                } else if let Err(err) = file.doc.reload() {
-                    warnings.push(format!("Cannot reload {}: {err}", file.doc.title()));
+                } else {
+                    let is_saving = self.jobs.is_saving(&file.doc.path);
+                    if let Err(err) = reload_file_with_history(file, is_saving, store) {
+                        warnings.push(format!("Cannot reload {}: {err}", file.doc.title()));
+                    }
                 }
             }
         }
@@ -1314,8 +1341,18 @@ impl LazeApp {
         }
         for (root, path, text, encoding, eol, bom, revision) in saves {
             let stamp = JobQueue::disk_stamp(&path);
-            self.jobs
-                .queue_save(root, path, text, encoding, eol, bom, revision, stamp);
+            let store = self.model.local_history_for(&root);
+            self.jobs.queue_save_with_history(
+                root,
+                path,
+                text,
+                encoding,
+                eol,
+                bom,
+                revision,
+                stamp,
+                Some(store),
+            );
         }
     }
 
@@ -2297,6 +2334,31 @@ fn build_menu(zh: bool) -> Option<Menu> {
     Some(menu)
 }
 
+fn reload_file_with_history(
+    file: &mut lazecode_core::FileTab,
+    is_saving: bool,
+    store: &lazecode_core::LocalHistoryStore,
+) -> Result<(), String> {
+    let old_bytes = if !is_saving {
+        Some(file.doc.text().into_bytes())
+    } else {
+        None
+    };
+    file.doc.reload().map_err(|err| err.to_string())?;
+    if let Some(before) = old_bytes {
+        let after = std::fs::read(&file.doc.path).ok();
+        let rel = store.rel_path(&file.doc.path);
+        let _ = store.record(
+            lazecode_core::HistoryActionKind::ExternalReload,
+            rel.clone(),
+            vec![lazecode_core::local_history::PendingHistoryChange::for_bytes(
+                rel, None, Some(before), after,
+            )],
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2591,5 +2653,43 @@ mod tests {
             quit_waits_for(&queue, || false),
             "an in-flight save must still hold the quit guard"
         );
+    }
+
+    #[test]
+    fn reload_file_with_history_records_external_reload_unless_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("ext.txt");
+        std::fs::write(&file_path, "before_ext\n").unwrap();
+        let mut doc = lazecode_text::Document::open(&file_path, 4, true).unwrap();
+        doc.path = file_path.clone();
+        let mut file_tab = lazecode_core::FileTab {
+            doc,
+            external: false,
+            title_override: None,
+            md_mode: lazecode_core::MarkdownViewMode::default(),
+            annotate: false,
+            blame: None,
+            disk_stamp: None,
+        };
+        let hist_base = tempfile::tempdir().unwrap();
+        let store = lazecode_core::LocalHistoryStore::open_at(
+            hist_base.path().to_path_buf(),
+            dir.path(),
+        );
+
+        std::fs::write(&file_path, "after_ext\n").unwrap();
+        reload_file_with_history(&mut file_tab, false, &store).unwrap();
+        assert_eq!(file_tab.doc.text(), "after_ext\n");
+        let entries = store.list_entries_for_path("ext.txt", false);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].0.kind,
+            lazecode_core::HistoryActionKind::ExternalReload
+        );
+
+        std::fs::write(&file_path, "from_our_save\n").unwrap();
+        reload_file_with_history(&mut file_tab, true, &store).unwrap();
+        assert_eq!(file_tab.doc.text(), "from_our_save\n");
+        assert_eq!(store.list_entries_for_path("ext.txt", false).len(), 1);
     }
 }

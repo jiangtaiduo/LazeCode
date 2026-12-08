@@ -423,6 +423,31 @@ pub(super) fn dialog_chrome(
             500.0,
             260.0,
         ),
+        DialogState::ConfirmWorkspaceUndo { is_redo, summary } => {
+            let zh = model.settings.language.is_zh();
+            if *is_redo {
+                return Some((
+                    crate::tr!(model, "Redo workspace operation", "重做操作").to_string(),
+                    if zh {
+                        format!("确认重做「{summary}」？")
+                    } else {
+                        format!("Redo \"{summary}\"?")
+                    },
+                    460.0,
+                    190.0,
+                ));
+            }
+            return Some((
+                crate::tr!(model, "Undo workspace operation", "撤销操作").to_string(),
+                if zh {
+                    format!("确认撤销「{summary}」？")
+                } else {
+                    format!("Undo \"{summary}\"?")
+                },
+                460.0,
+                190.0,
+            ));
+        }
         DialogState::Unstash { .. } => ("", "", 500.0, 360.0),
         _ => return None,
     };

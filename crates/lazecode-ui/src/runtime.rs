@@ -320,7 +320,23 @@ pub struct UiRuntime {
     pub(crate) compare_filter_cache: [Option<crate::compare::CompareFilterCache>; 2],
     /// 设置页快捷键录入态：`Some(动作)` = 等待用户按下新组合键。
     pub keybind_capture: Option<crate::keybindings::Action>,
+    /// File tree clipboard for Copy / Cut / Paste across folders.
+    pub tree_clipboard: Option<TreeClipboard>,
+    /// Active drag-and-drop source paths in the file tree.
+    pub tree_drag_paths: Option<Vec<std::path::PathBuf>>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeClipboardMode {
+    Copy,
+    Cut,
+}
+
+#[derive(Clone, Debug)]
+pub struct TreeClipboard {
+    pub mode: TreeClipboardMode,
+    pub paths: Vec<std::path::PathBuf>,
+}
+
 impl Default for UiRuntime {
     fn default() -> Self {
         Self {
@@ -427,6 +443,8 @@ impl Default for UiRuntime {
             branch_sections_collapsed: std::collections::HashSet::new(),
             consoles_collapsed: std::collections::HashSet::new(),
             keybind_capture: None,
+            tree_clipboard: None,
+            tree_drag_paths: None,
         }
     }
 }
@@ -778,6 +796,192 @@ impl UiRuntime {
     pub fn hide_terminal_dock(&mut self, model: &mut AppModel) {
         model.ui.terminal_visible = false;
         self.terminal_focus = None;
+    }
+
+    /// Copy or cut `paths` into the tree clipboard and update text clipboard.
+    pub fn set_tree_clipboard(
+        &mut self,
+        ctx: &egui::Context,
+        model: &mut AppModel,
+        mode: TreeClipboardMode,
+        paths: Vec<std::path::PathBuf>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let text = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        ctx.copy_text(text);
+        let zh = model.settings.language.is_zh();
+        let msg = match (mode, paths.len(), zh) {
+            (TreeClipboardMode::Cut, 1, true) => "已剪切文件，可在目标目录粘贴".to_string(),
+            (TreeClipboardMode::Cut, 1, false) => "Cut 1 item — paste in destination folder".to_string(),
+            (TreeClipboardMode::Cut, n, true) => format!("已剪切 {n} 项，可在目标目录粘贴"),
+            (TreeClipboardMode::Cut, n, false) => {
+                format!("Cut {n} items — paste in destination folder")
+            }
+            (TreeClipboardMode::Copy, 1, true) => "已复制文件".to_string(),
+            (TreeClipboardMode::Copy, 1, false) => "Copied 1 item".to_string(),
+            (TreeClipboardMode::Copy, n, true) => format!("已复制 {n} 项"),
+            (TreeClipboardMode::Copy, n, false) => format!("Copied {n} items"),
+        };
+        self.tree_clipboard = Some(TreeClipboard { mode, paths });
+        model.toast(msg, lazecode_core::ToastKind::Info);
+    }
+
+    /// Open `DialogState::ConfirmWorkspaceUndo` if the active project has an
+    /// undo/redo workspace operation; otherwise toast a friendly notice.
+    pub fn request_workspace_undo_dialog(&mut self, model: &AppModel, is_redo: bool) -> bool {
+        let zh = model.settings.language.is_zh();
+        let entry = model.active_project().and_then(|project| {
+            if is_redo {
+                project.op_history.peek_redo()
+            } else {
+                project.op_history.peek_undo()
+            }
+        });
+        if let Some(entry) = entry {
+            self.dialog = DialogState::ConfirmWorkspaceUndo {
+                is_redo,
+                summary: entry.summary(zh),
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Open `DialogState::ConfirmWorkspaceUndo` or show an informational toast
+    /// when there is no recorded workspace operation to undo/redo.
+    pub fn trigger_workspace_undo_or_toast(&mut self, model: &mut AppModel, is_redo: bool) {
+        if !self.request_workspace_undo_dialog(model, is_redo) {
+            let msg = if is_redo {
+                crate::tr!(
+                    model,
+                    "No workspace operation to redo",
+                    "没有可重做的工作区操作"
+                )
+            } else {
+                crate::tr!(
+                    model,
+                    "No workspace operation to undo",
+                    "没有可撤销的工作区操作"
+                )
+            };
+            model.toast(msg.to_string(), lazecode_core::ToastKind::Info);
+        }
+    }
+
+    /// Open Local History scoped to the active editor file (for `Timeline`) or
+    /// the whole project (for `OperationStack`, or when no file tab is active).
+    pub fn open_active_local_history(&mut self, model: &AppModel, tab: HistoryDialogTab) {
+        let scope = if tab == HistoryDialogTab::OperationStack {
+            String::new()
+        } else {
+            model
+                .active_project()
+                .and_then(|p| {
+                    let root = p.active_root();
+                    p.active_tab
+                        .and_then(|id| p.tab_by_id(id))
+                        .and_then(|t| t.path())
+                        .map(|abs| {
+                            std::path::Path::new(abs)
+                                .strip_prefix(root)
+                                .map(|r| r.to_string_lossy().into_owned())
+                                .unwrap_or_else(|_| abs.to_string())
+                        })
+                })
+                .unwrap_or_default()
+        };
+        let include_children = scope.is_empty();
+        self.open_local_history(model, scope, include_children, tab);
+    }
+
+    /// Open the Local History & Operation Stack modal for `scope_rel` (empty = project-wide).
+    pub fn open_local_history(
+        &mut self,
+        model: &AppModel,
+        scope_rel: String,
+        include_children: bool,
+        tab: HistoryDialogTab,
+    ) {
+        let Some(project) = model.active_project() else {
+            return;
+        };
+        let root = project.active_root().to_path_buf();
+        self.dialog = DialogState::LocalHistory(Box::new(LocalHistoryDialogState {
+            root,
+            scope_rel,
+            include_children,
+            tab,
+            compare_with_current: true,
+            filter: String::new(),
+            entries: Vec::new(),
+            selected: 0,
+            loaded: false,
+            diff_cache: None,
+        }));
+    }
+
+    /// Execute Copy/Cut Paste into `dest_dir`, recording workspace Undo/Redo &
+    /// Local History entries cleanly.
+    pub fn paste_tree_clipboard(
+        &mut self,
+        model: &mut AppModel,
+        dest_dir: &std::path::Path,
+    ) {
+        let Some(clip) = self.tree_clipboard.clone() else {
+            return;
+        };
+        let zh = model.settings.language.is_zh();
+        match clip.mode {
+            TreeClipboardMode::Copy => match model.copy_paths_recorded(&clip.paths, dest_dir) {
+                Ok(created) => {
+                    let count = created.len();
+                    if count > 0 {
+                        model.toast(
+                            if zh {
+                                format!("已粘贴 {count} 项副本")
+                            } else {
+                                format!("Pasted {count} copied item(s)")
+                            },
+                            lazecode_core::ToastKind::Success,
+                        );
+                    }
+                }
+                Err(err) => model.toast(err, lazecode_core::ToastKind::Error),
+            },
+            TreeClipboardMode::Cut => {
+                let mut moves = Vec::new();
+                for src in &clip.paths {
+                    let Some(name) = src.file_name() else {
+                        continue;
+                    };
+                    let target = dest_dir.join(name);
+                    moves.push((src.clone(), target));
+                }
+                match model.move_paths_recorded(moves) {
+                    Ok(count) => {
+                        self.tree_clipboard = None;
+                        if count > 0 {
+                            model.toast(
+                                if zh {
+                                    format!("已移动 {count} 项")
+                                } else {
+                                    format!("Moved {count} item(s)")
+                                },
+                                lazecode_core::ToastKind::Success,
+                            );
+                        }
+                    }
+                    Err(err) => model.toast(err, lazecode_core::ToastKind::Error),
+                }
+            }
+        }
     }
 
     /// Move list/region focus to `region`, clearing stale selections in other

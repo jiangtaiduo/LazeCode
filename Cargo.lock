@@ -3937,6 +3937,7 @@ dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
  "dirs",
+ "encoding_rs",
  "flate2",
  "lazecode-fs",
  "lazecode-git",

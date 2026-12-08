@@ -25,6 +25,7 @@ libc.workspace = true
 ring.workspace = true
 tar.workspace = true
 flate2.workspace = true
+encoding_rs.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 base64 = "0.22"
 

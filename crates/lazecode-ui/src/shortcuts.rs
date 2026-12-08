@@ -54,6 +54,9 @@ pub fn handle(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
     let mut find_replace = false;
     let mut open_project = false;
     let mut close_tab = false;
+    let mut reopen_closed_tab = false;
+    let mut open_local_history = false;
+    let mut open_operation_history = false;
     let mut close_overlay = false;
     let mut goto_line = false;
     let mut new_file = false;
@@ -106,17 +109,26 @@ pub fn handle(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
             save = true;
         }
         if !blocked
-            && rt.editor_focus.is_some()
+            && rt.terminal_focus.is_none()
             && !text_edit_focused
             && consumed(input, model, Action::Redo)
         {
             redo = true;
         } else if !blocked
-            && rt.editor_focus.is_some()
+            && rt.terminal_focus.is_none()
             && !text_edit_focused
             && consumed(input, model, Action::Undo)
         {
             undo = true;
+        }
+        if !blocked && consumed(input, model, Action::ReopenClosedTab) {
+            reopen_closed_tab = true;
+        }
+        if !blocked && consumed(input, model, Action::LocalHistory) {
+            open_local_history = true;
+        }
+        if !blocked && consumed(input, model, Action::OperationHistory) {
+            open_operation_history = true;
         }
         if !blocked && consumed(input, model, Action::OpenCommit) {
             open_commit = true;
@@ -251,26 +263,49 @@ pub fn handle(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
         keybindings::run_tool(Some(ui.ctx()), model, rt, Action::GitLog);
     }
     if undo {
-        if let Some(project) = model.active_project_mut() {
-            if let Some(id) = project.active_tab {
-                if let Some(tab) = project.tab_mut_by_id(id) {
-                    if let lazecode_core::TabKind::File(file_tab) = &mut tab.kind {
-                        file_tab.doc.undo();
+        let mut handled_editor = false;
+        if rt.editor_focus.is_some() {
+            if let Some(project) = model.active_project_mut() {
+                if let Some(id) = project.active_tab {
+                    if let Some(tab) = project.tab_mut_by_id(id) {
+                        if let lazecode_core::TabKind::File(file_tab) = &mut tab.kind {
+                            file_tab.doc.undo();
+                            handled_editor = true;
+                        }
                     }
                 }
             }
+        }
+        if !handled_editor {
+            rt.request_workspace_undo_dialog(model, false);
         }
     }
     if redo {
-        if let Some(project) = model.active_project_mut() {
-            if let Some(id) = project.active_tab {
-                if let Some(tab) = project.tab_mut_by_id(id) {
-                    if let lazecode_core::TabKind::File(file_tab) = &mut tab.kind {
-                        file_tab.doc.redo();
+        let mut handled_editor = false;
+        if rt.editor_focus.is_some() {
+            if let Some(project) = model.active_project_mut() {
+                if let Some(id) = project.active_tab {
+                    if let Some(tab) = project.tab_mut_by_id(id) {
+                        if let lazecode_core::TabKind::File(file_tab) = &mut tab.kind {
+                            file_tab.doc.redo();
+                            handled_editor = true;
+                        }
                     }
                 }
             }
         }
+        if !handled_editor {
+            rt.request_workspace_undo_dialog(model, true);
+        }
+    }
+    if reopen_closed_tab {
+        model.queue(Command::ReopenClosedTab);
+    }
+    if open_local_history {
+        rt.open_active_local_history(model, crate::runtime::HistoryDialogTab::Timeline);
+    }
+    if open_operation_history {
+        rt.open_active_local_history(model, crate::runtime::HistoryDialogTab::OperationStack);
     }
     if format_json || minify_json {
         if let Some((project_index, tab_id)) = active_json_tab {

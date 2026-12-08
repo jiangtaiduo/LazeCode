@@ -284,6 +284,28 @@ pub enum JobResult {
         failed: Vec<String>,
         message: String,
     },
+    /// Untracked working-tree items moved to system Trash in the background
+    /// with Local History & workspace Undo snapshots captured beforehand.
+    UntrackedDeleted {
+        root: PathBuf,
+        abs_paths: Vec<PathBuf>,
+        deleted_items: Vec<lazecode_core::DeletedSnapshot>,
+        local_history_id: Option<u64>,
+        failed: Vec<String>,
+        message: String,
+    },
+    /// Multi-file edit (ReplaceInFiles or LSP Rename) finished in the background
+    /// and carries composite before/after snapshots for workspace Undo/Redo.
+    MultiFileEditDone {
+        root: PathBuf,
+        history_kind: lazecode_core::HistoryActionKind,
+        label: String,
+        files: Vec<lazecode_core::MultiFileEditSnapshot>,
+        message: String,
+        ok: bool,
+        refresh: bool,
+        sync_open_buffers: bool,
+    },
     /// 分支比较整单回填（按 root+refs+paths 匹配 UiState 缓存；root 防
     /// 跨项目同名分支错配）。
     CompareBranchesLoaded {
@@ -570,6 +592,7 @@ impl JobQueue {
     }
 
     /// Queue a buffer save without blocking the UI thread on fsync.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn queue_save(
         &mut self,
@@ -582,12 +605,30 @@ impl JobQueue {
         revision: u64,
         disk_stamp: DiskStamp,
     ) {
+        self.queue_save_with_history(root, path, text, encoding, eol, bom, revision, disk_stamp, None);
+    }
+
+    /// Queue a buffer save and record its diff into `history_store` once written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_save_with_history(
+        &mut self,
+        root: PathBuf,
+        path: PathBuf,
+        text: String,
+        encoding: Option<&'static encoding_rs::Encoding>,
+        eol: lazecode_fs::Eol,
+        bom: bool,
+        revision: u64,
+        disk_stamp: DiskStamp,
+        history_store: Option<lazecode_core::LocalHistoryStore>,
+    ) {
         let data = SaveData {
             text,
             encoding,
             eol,
             bom,
             disk_stamp,
+            history_store,
         };
         let key = save_key(&path);
         if self.in_flight.contains(&key) || self.deferred_keys.contains(&key) {
@@ -616,6 +657,7 @@ impl JobQueue {
         let failure_root = root.clone();
         let failure_path = path.clone();
         let expected_stamp = data.disk_stamp;
+        let history_store = data.history_store;
         let status = self.spawn("save", key, move || {
             let current = Self::disk_stamp(&job_path);
             if current != expected_stamp {
@@ -628,6 +670,11 @@ impl JobQueue {
                     result: Err("file changed on disk while the save was pending".into()),
                 };
             }
+            let before_bytes = if history_store.is_some() {
+                lazecode_core::LocalHistoryStore::capture_disk_bytes(&job_path)
+            } else {
+                None
+            };
             let result = lazecode_fs::file::write_text_file(
                 &job_path,
                 &data.text,
@@ -637,6 +684,20 @@ impl JobQueue {
             )
             .map_err(|err| err.to_string());
             let wrote_stamp = if result.is_ok() {
+                if let Some(store) = history_store {
+                    let after_bytes = std::fs::read(&job_path).ok();
+                    let rel = store.rel_path(&job_path);
+                    let _ = store.record(
+                        lazecode_core::HistoryActionKind::Save,
+                        rel.clone(),
+                        vec![lazecode_core::local_history::PendingHistoryChange::for_bytes(
+                            rel,
+                            None,
+                            before_bytes,
+                            after_bytes,
+                        )],
+                    );
+                }
                 Self::disk_stamp(&job_path)
             } else {
                 None
@@ -716,6 +777,7 @@ pub(crate) struct SaveData {
     eol: lazecode_fs::Eol,
     bom: bool,
     pub(crate) disk_stamp: DiskStamp,
+    pub(crate) history_store: Option<lazecode_core::LocalHistoryStore>,
 }
 
 /// Move only the selected local changes to `target` using a temporary shelf.
@@ -2866,5 +2928,350 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn save_tab_records_local_history_only_when_bytes_change_and_resets_clean_revision() {
+        let (root, remote) = temp_repo("save-local-history");
+        let hist_dir = tempfile::tempdir().unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "notes.txt", "line1\n", "init");
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        model.projects[0].local_history_base = Some(hist_dir.path().to_path_buf());
+        let file_path = root.join("notes.txt");
+        let tab_id = model.open_file_in(0, file_path.clone()).unwrap();
+        if let Some(TabKind::File(file)) = model.projects[0]
+            .tab_mut_by_id(tab_id)
+            .map(|t| &mut t.kind)
+        {
+            file.doc.insert_text("draft_");
+            assert!(file.doc.dirty);
+        }
+
+        run_command(&mut queue, &mut model, &mut runtime, Command::SaveTab(tab_id));
+        if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(tab_id).map(|t| &t.kind) {
+            assert!(!file.doc.dirty, "Saved job marks document clean at saved revision");
+        }
+        let store = model.local_history_for(&root);
+        let entries = store.list_entries_for_path("notes.txt", false);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.kind, lazecode_core::HistoryActionKind::Save);
+
+        // Saving again with identical disk bytes does not spam duplicate Local History rows.
+        run_command(&mut queue, &mut model, &mut runtime, Command::SaveTab(tab_id));
+        assert_eq!(store.list_entries_for_path("notes.txt", false).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn replace_in_files_and_lsp_workspace_edit_undo_redo_and_sync_open_tabs() {
+        let (root, remote) = temp_repo("replace-lsp-undo");
+        let hist_dir = tempfile::tempdir().unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "a.rs", "fn old_name() -> i32 { 1 }\n", "init a");
+        commit(&root, "b.rs", "fn call() -> i32 { old_name() }\n", "init b");
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        model.projects[0].local_history_base = Some(hist_dir.path().to_path_buf());
+        let a_tab = model.open_file_in(0, root.join("a.rs")).unwrap();
+
+        // 1. ReplaceInFiles replaces across open (a.rs) and closed (b.rs) files.
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::ReplaceInFiles {
+                query: "old_name".into(),
+                replacement: "mid_name".into(),
+                options: lazecode_fs::SearchOptions::default(),
+            },
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.rs")).unwrap(),
+            "fn mid_name() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.rs")).unwrap(),
+            "fn call() -> i32 { mid_name() }\n"
+        );
+        if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(a_tab).map(|t| &t.kind) {
+            assert_eq!(file.doc.text(), "fn mid_name() -> i32 { 1 }\n");
+            assert!(!file.doc.dirty);
+        }
+
+        // Workspace Undo reverts both disk files AND open tab buffer cleanly.
+        run_command(&mut queue, &mut model, &mut runtime, Command::WorkspaceUndo);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.rs")).unwrap(),
+            "fn old_name() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.rs")).unwrap(),
+            "fn call() -> i32 { old_name() }\n"
+        );
+        if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(a_tab).map(|t| &t.kind) {
+            assert_eq!(file.doc.text(), "fn old_name() -> i32 { 1 }\n");
+        }
+
+        // Workspace Redo reapplies both disk files & open tab.
+        run_command(&mut queue, &mut model, &mut runtime, Command::WorkspaceRedo);
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.rs")).unwrap(),
+            "fn call() -> i32 { mid_name() }\n"
+        );
+
+        // 2. ApplyWorkspaceEdit (LSP Rename style) records composite undo & LspRename Local History.
+        let edit = lazecode_core::WorkspaceEdit {
+            files: vec![
+                (
+                    root.join("a.rs"),
+                    vec![lazecode_text::LspTextEdit::new(0, 3, 0, 11, "final_fn")],
+                ),
+                (
+                    root.join("b.rs"),
+                    vec![lazecode_text::LspTextEdit::new(0, 19, 0, 27, "final_fn")],
+                ),
+            ],
+        };
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::ApplyWorkspaceEdit(edit),
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.rs")).unwrap(),
+            "fn final_fn() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.rs")).unwrap(),
+            "fn call() -> i32 { final_fn() }\n"
+        );
+        let store = model.local_history_for(&root);
+        let lsp_entries = store.list_entries_for_path("a.rs", false);
+        assert!(lsp_entries
+            .iter()
+            .any(|(e, _)| e.kind == lazecode_core::HistoryActionKind::LspRename));
+
+        run_command(&mut queue, &mut model, &mut runtime, Command::WorkspaceUndo);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.rs")).unwrap(),
+            "fn mid_name() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.rs")).unwrap(),
+            "fn call() -> i32 { mid_name() }\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn discard_files_and_apply_patch_capture_local_history_and_restore_recovers_edits() {
+        let (root, remote) = temp_repo("discard-rollback-lh");
+        let hist_dir = tempfile::tempdir().unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "tracked.txt", "line1\nline2\n", "init");
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        model.projects[0].local_history_base = Some(hist_dir.path().to_path_buf());
+        let tab_id = model.open_file_in(0, root.join("tracked.txt")).unwrap();
+
+        // Dirty tracked file on disk + discard -> BeforeDiscard captured, then RestoreLocalHistory recovers.
+        std::fs::write(root.join("tracked.txt"), "line1\nvaluable_wip\n").unwrap();
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::DiscardFiles(vec!["tracked.txt".into()]),
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "line1\nline2\n"
+        );
+        let store = model.local_history_for(&root);
+        let discard_entry = store
+            .list_entries_for_path("tracked.txt", false)
+            .into_iter()
+            .find(|(e, _)| e.kind == lazecode_core::HistoryActionKind::BeforeDiscard)
+            .expect("DiscardFiles must record BeforeDiscard in Local History")
+            .0
+            .id;
+
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::RestoreLocalHistory {
+                root: root.clone(),
+                entry_id: discard_entry,
+                rel_path: "tracked.txt".into(),
+                before_side: true,
+            },
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "line1\nvaluable_wip\n"
+        );
+        if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(tab_id).map(|t| &t.kind) {
+            assert_eq!(file.doc.text(), "line1\nvaluable_wip\n");
+        }
+
+        // Hunk rollback via reverse ApplyPatch captures BeforeRollback in Local History.
+        let diff_patch = git_ok(&root, &["diff", "tracked.txt"]);
+        assert!(!diff_patch.is_empty());
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::ApplyPatch {
+                patch: diff_patch,
+                cached: false,
+                reverse: true,
+                root: root.clone(),
+            },
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "line1\nline2\n"
+        );
+        assert!(store
+            .list_entries_for_path("tracked.txt", false)
+            .iter()
+            .any(|(e, _)| e.kind == lazecode_core::HistoryActionKind::BeforeRollback));
+
+        // Close tab & reopen via Command::ReopenClosedTab.
+        model.close_tab(0, tab_id);
+        assert!(model.projects[0].tabs.is_empty());
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::ReopenClosedTab,
+        );
+        assert_eq!(model.projects[0].tabs.len(), 1);
+        assert!(runtime.editor_focus.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    /// Replace-in-files sync must not overwrite a buffer holding unsaved edits:
+    /// the replacement text comes from disk and never contains them.
+    #[test]
+    fn multi_file_sync_leaves_dirty_buffers_alone() {
+        let root = std::env::temp_dir().join(format!(
+            "lazecode-app-sync-dirty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("a.txt");
+        std::fs::write(&path, "before text\n").unwrap();
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        let tab_id = model.open_file_in(0, path.clone()).unwrap();
+        if let Some(tab) = model.projects[0].tab_mut_by_id(tab_id) {
+            if let TabKind::File(file) = &mut tab.kind {
+                // Unsaved user edit on top of the on-disk content.
+                file.doc.insert_text("// draft\n");
+                assert!(file.doc.dirty);
+            }
+        }
+
+        let snap = lazecode_core::MultiFileEditSnapshot {
+            path: path.clone(),
+            before_text: "before text\n".into(),
+            after_text: "after text\n".into(),
+            wrote_disk: true,
+            encoding: None,
+            eol: lazecode_fs::Eol::Lf,
+            had_bom: false,
+        };
+        // Disk got the replacement; the buffer must keep its unsaved text.
+        std::fs::write(&path, "after text\n").unwrap();
+        let job_root = model.projects[0].active_root().to_path_buf();
+        queue.apply(
+            &mut model,
+            &mut runtime,
+            JobCompletion {
+                key: "replace-in-files:test".into(),
+                result: JobResult::MultiFileEditDone {
+                    root: job_root,
+                    history_kind: lazecode_core::HistoryActionKind::ReplaceInFiles,
+                    label: "Replace".into(),
+                    files: vec![snap],
+                    message: "done".into(),
+                    ok: true,
+                    refresh: false,
+                    sync_open_buffers: true,
+                },
+            },
+        );
+
+        let tab = model.projects[0].tab_by_id(tab_id).unwrap();
+        let TabKind::File(file) = &tab.kind else {
+            panic!("expected file tab");
+        };
+        assert!(file.doc.dirty, "dirty buffer must stay dirty");
+        assert_eq!(file.doc.text(), "// draft\nbefore text\n");
+
+        // A clean buffer tracking the same path is synced in place.
+        if let Some(tab) = model.projects[0].tab_mut_by_id(tab_id) {
+            if let TabKind::File(file) = &mut tab.kind {
+                let _ = file.doc.reload();
+                assert!(!file.doc.dirty);
+            }
+        }
+        let snap = lazecode_core::MultiFileEditSnapshot {
+            path: path.clone(),
+            before_text: "after text\n".into(),
+            after_text: "final text\n".into(),
+            wrote_disk: true,
+            encoding: None,
+            eol: lazecode_fs::Eol::Lf,
+            had_bom: false,
+        };
+        std::fs::write(&path, "final text\n").unwrap();
+        let job_root = model.projects[0].active_root().to_path_buf();
+        queue.apply(
+            &mut model,
+            &mut runtime,
+            JobCompletion {
+                key: "replace-in-files:test2".into(),
+                result: JobResult::MultiFileEditDone {
+                    root: job_root,
+                    history_kind: lazecode_core::HistoryActionKind::ReplaceInFiles,
+                    label: "Replace".into(),
+                    files: vec![snap],
+                    message: "done".into(),
+                    ok: true,
+                    refresh: false,
+                    sync_open_buffers: true,
+                },
+            },
+        );
+        let tab = model.projects[0].tab_by_id(tab_id).unwrap();
+        let TabKind::File(file) = &tab.kind else {
+            panic!("expected file tab");
+        };
+        assert_eq!(file.doc.text(), "final text\n");
+        assert!(!file.doc.dirty);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

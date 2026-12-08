@@ -535,6 +535,104 @@ impl JobQueue {
                     self.refresh_branches(root.clone());
                 }
             }
+            JobResult::UntrackedDeleted {
+                root,
+                abs_paths,
+                deleted_items,
+                local_history_id,
+                failed,
+                message,
+            } => {
+                let partial = !failed.is_empty();
+                model.toast(
+                    message,
+                    if partial {
+                        ToastKind::Warning
+                    } else {
+                        ToastKind::Success
+                    },
+                );
+                if !abs_paths.is_empty() {
+                    model.close_tabs_under_paths(&abs_paths);
+                    model.settle_single_files_workspace();
+                }
+                if !deleted_items.is_empty() && !root.as_os_str().is_empty() {
+                    if let Some(project) = model.project_mut_for_git_root(&root) {
+                        project.op_history.push(
+                            root.clone(),
+                            local_history_id,
+                            lazecode_core::WorkspaceActionKind::DeletePaths {
+                                items: deleted_items,
+                            },
+                        );
+                    }
+                }
+                if !root.as_os_str().is_empty() {
+                    let settings = model.settings.clone();
+                    if let Some(project) = model.project_mut_for_git_root(&root) {
+                        project.reload_tree(&settings);
+                    }
+                    let log_query = model
+                        .project_for_git_root(&root)
+                        .map(|project| project.log_query.clone())
+                        .unwrap_or_default();
+                    self.refresh_git(root.clone(), None);
+                    self.refresh_log(root.clone(), log_query, 0);
+                    self.refresh_branches(root);
+                }
+            }
+            JobResult::MultiFileEditDone {
+                root,
+                history_kind,
+                label,
+                files,
+                message,
+                ok,
+                refresh,
+                sync_open_buffers,
+            } => {
+                model.toast(
+                    message,
+                    if ok {
+                        ToastKind::Success
+                    } else {
+                        ToastKind::Error
+                    },
+                );
+                if sync_open_buffers && !files.is_empty() {
+                    for snap in &files {
+                        let canon = lazecode_core::settings::canonical(&snap.path);
+                        for project in &mut model.projects {
+                            for tab in &mut project.tabs {
+                                if let TabKind::File(file) = &mut tab.kind {
+                                    if lazecode_core::settings::canonical(&file.doc.path) == canon {
+                                        // Unsaved edits are not on disk and are absent
+                                        // from `after_text`; replacing the buffer would
+                                        // destroy them silently (a later save then
+                                        // writes them away too). Leave such buffers alone.
+                                        if file.doc.dirty {
+                                            break;
+                                        }
+                                        if file.doc.text() != snap.after_text {
+                                            file.doc.replace_all_text(&snap.after_text);
+                                            file.doc.mark_saved_at(file.doc.revision);
+                                        }
+                                        file.stamp_disk();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !files.is_empty() && !root.as_os_str().is_empty() {
+                    model.record_multi_file_edit(&root, history_kind, label, files);
+                }
+                if refresh && !root.as_os_str().is_empty() {
+                    self.refresh_git(root.clone(), None);
+                    self.refresh_open_local_diffs(model, &root, None);
+                }
+            }
             JobResult::BranchDeleteNeedsForce { root, name } => {
                 if model.index_of_git_root(&root).is_some() {
                     runtime.dialog = lazecode_ui::runtime::DialogState::DeleteBranch {
@@ -699,9 +797,7 @@ impl JobQueue {
                             match result {
                                 Err(_) => {}
                                 Ok(()) => {
-                                    if file.doc.revision == revision {
-                                        file.doc.dirty = false;
-                                    }
+                                    file.doc.mark_saved_at(revision);
                                     file.stamp_disk();
                                     saved = true;
                                 }

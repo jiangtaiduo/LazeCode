@@ -83,6 +83,9 @@ impl ProjectState {
             log_loading: false,
             compare_session: None,
             stash_details: HashMap::new(),
+            op_history: crate::op_history::WorkspaceOperationHistory::default(),
+            closed_tabs: Vec::new(),
+            local_history_base: None,
         }
     }
 
@@ -212,6 +215,9 @@ impl ProjectState {
             log_loading: false,
             compare_session: None,
             stash_details: HashMap::new(),
+            op_history: crate::op_history::WorkspaceOperationHistory::default(),
+            closed_tabs: Vec::new(),
+            local_history_base: None,
         };
         // The worktree projection must exist before branch/changes accessors
         // are used (refresh_branches reads the active branch for pending count).
@@ -882,6 +888,12 @@ impl ProjectState {
                 .insert(retarget_checkout_relative(&path, &old, &new, &owner_root).unwrap_or(path));
         }
         self.expanded = expanded;
+        for closed in &mut self.closed_tabs {
+            if let Some(updated) = retarget_absolute(&closed.path, &old, &new) {
+                closed.path = updated;
+                changed = true;
+            }
+        }
         changed
     }
 

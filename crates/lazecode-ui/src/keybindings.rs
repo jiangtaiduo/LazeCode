@@ -44,10 +44,13 @@ pub enum Action {
     UnshelveSilent,
     UnshelveDialog,
     ToggleTreeView,
+    ReopenClosedTab,
+    LocalHistory,
+    OperationHistory,
 }
 
 /// 设置页展示顺序（工具键在前，其余按功能聚簇）。
-pub const ALL_ACTIONS: [Action; 25] = [
+pub const ALL_ACTIONS: [Action; 28] = [
     Action::Files,
     Action::Changes,
     Action::GitLog,
@@ -67,6 +70,9 @@ pub const ALL_ACTIONS: [Action; 25] = [
     Action::GotoLine,
     Action::NewFile,
     Action::CloseTab,
+    Action::ReopenClosedTab,
+    Action::LocalHistory,
+    Action::OperationHistory,
     Action::TogglePanel,
     Action::FormatJson,
     Action::MinifyJson,
@@ -105,6 +111,9 @@ impl Action {
             Action::UnshelveSilent => "unshelve",
             Action::UnshelveDialog => "unshelve_dialog",
             Action::ToggleTreeView => "group_by_dir",
+            Action::ReopenClosedTab => "reopen_closed_tab",
+            Action::LocalHistory => "local_history",
+            Action::OperationHistory => "operation_history",
         }
     }
 }
@@ -142,6 +151,9 @@ pub fn label(model: &AppModel, action: Action) -> String {
         Action::UnshelveSilent => ("Unshelve (silent)", "应用贮藏（静默）"),
         Action::UnshelveDialog => ("Unshelve (dialog)", "应用贮藏（对话框）"),
         Action::ToggleTreeView => ("Group by Directory", "按目录分组"),
+        Action::ReopenClosedTab => ("Reopen Closed Tab", "重新打开已关闭标签页"),
+        Action::LocalHistory => ("Local History", "本地历史"),
+        Action::OperationHistory => ("Operation History & Undo Stack", "操作记录与撤销栈"),
     };
     crate::tr!(model, en, zh).to_string()
 }
@@ -213,6 +225,9 @@ pub fn default_binding(action: Action) -> Option<Binding> {
         Action::UnshelveSilent => bind(command_alt(), Key::U),
         Action::UnshelveDialog => bind(command_shift(), Key::U),
         Action::ToggleTreeView => bind(ctrl(), Key::P),
+        Action::ReopenClosedTab => bind(command_alt(), Key::T),
+        Action::LocalHistory => None,
+        Action::OperationHistory => None,
     }
 }
 

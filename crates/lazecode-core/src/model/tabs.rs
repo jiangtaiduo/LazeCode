@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 
 use lazecode_git::FileDiff;
 
+use crate::op_history::ClosedTabRecord;
 use crate::settings::Settings;
 
 use super::*;
@@ -419,10 +420,24 @@ impl ProjectState {
         }
     }
 
+    /// Remove a tab without pushing it onto `closed_tabs` (used after deleting files).
+    pub fn remove_tab_without_history(&mut self, id: u64) {
+        self.close_tab_internal(id, false);
+    }
+
     pub fn close_tab(&mut self, id: u64) {
+        self.close_tab_internal(id, true);
+    }
+
+    fn close_tab_internal(&mut self, id: u64, record_history: bool) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
+        if record_history {
+            if let Some(record) = ClosedTabRecord::from_tab(&self.tabs[index]) {
+                self.push_closed_tab_record(record);
+            }
+        }
         let worktree = self.tabs[index].worktree.clone();
         self.tabs.remove(index);
         if self.active_tab == Some(id) {
@@ -451,11 +466,24 @@ impl ProjectState {
         }
     }
 
+    fn push_closed_records(&mut self, records: Vec<ClosedTabRecord>) {
+        for record in records {
+            self.push_closed_tab_record(record);
+        }
+    }
+
     pub fn close_other_tabs(&mut self, id: u64) {
         let Some(tab) = self.tab_by_id(id) else {
             return;
         };
         let worktree = tab.worktree.clone();
+        let records: Vec<ClosedTabRecord> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.worktree == worktree && tab.id != id)
+            .filter_map(ClosedTabRecord::from_tab)
+            .collect();
+        self.push_closed_records(records);
         self.tabs
             .retain(|tab| tab.worktree != worktree || tab.id == id);
         if worktree == self.active_root() {
@@ -465,6 +493,13 @@ impl ProjectState {
 
     pub fn close_all_tabs(&mut self) {
         let worktree = self.active_root().to_path_buf();
+        let records: Vec<ClosedTabRecord> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.worktree == worktree)
+            .filter_map(ClosedTabRecord::from_tab)
+            .collect();
+        self.push_closed_records(records);
         self.tabs.retain(|tab| tab.worktree != worktree);
         self.active_tab = None;
         let wt_index = self
@@ -478,6 +513,14 @@ impl ProjectState {
     pub fn close_tabs_to_right(&mut self, id: u64) {
         if let Some(pos) = self.tabs.iter().position(|tab| tab.id == id) {
             let worktree = self.tabs[pos].worktree.clone();
+            let records: Vec<ClosedTabRecord> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(idx, tab)| tab.worktree == worktree && *idx > pos)
+                .filter_map(|(_, tab)| ClosedTabRecord::from_tab(tab))
+                .collect();
+            self.push_closed_records(records);
             let mut index = 0usize;
             self.tabs.retain(|tab| {
                 let keep = tab.worktree != worktree || index <= pos;
@@ -497,6 +540,14 @@ impl ProjectState {
     pub fn close_tabs_to_left(&mut self, id: u64) {
         if let Some(pos) = self.tabs.iter().position(|tab| tab.id == id) {
             let worktree = self.tabs[pos].worktree.clone();
+            let records: Vec<ClosedTabRecord> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(idx, tab)| tab.worktree == worktree && *idx < pos)
+                .filter_map(|(_, tab)| ClosedTabRecord::from_tab(tab))
+                .collect();
+            self.push_closed_records(records);
             let mut index = 0usize;
             self.tabs.retain(|tab| {
                 let keep = tab.worktree != worktree || index >= pos;
@@ -514,6 +565,13 @@ impl ProjectState {
 
     pub fn close_unmodified_tabs(&mut self) {
         let worktree = self.active_root().to_path_buf();
+        let records: Vec<ClosedTabRecord> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.worktree == worktree && !tab.is_dirty())
+            .filter_map(ClosedTabRecord::from_tab)
+            .collect();
+        self.push_closed_records(records);
         self.tabs
             .retain(|tab| tab.worktree != worktree || tab.is_dirty());
         if !self

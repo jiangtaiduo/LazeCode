@@ -46,6 +46,16 @@ pub fn compile_regex(query: &str, case_sensitive: bool) -> Result<regex::Regex, 
         .map_err(|err| FsError::Pattern(err.to_string()))
 }
 
+/// Editor buffers and `write_text_file` both assume LF text plus a separate
+/// `Eol` style; raw file text must be normalized before it becomes a snapshot.
+fn to_lf(text: String) -> String {
+    if text.contains("\r\n") {
+        text.replace("\r\n", "\n")
+    } else {
+        text
+    }
+}
+
 fn search_matcher(query: &str, options: &SearchOptions) -> Result<regex::Regex, FsError> {
     let escaped = regex::escape(query);
     let pattern = if options.regex {
@@ -181,6 +191,17 @@ pub fn search_in_files(
     Ok(hits)
 }
 
+/// Per-file diff metadata emitted by [`replace_in_files_detailed`] so callers
+/// can record composite multi-file undo entries and Local History snapshots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplacedFileDetail {
+    pub path: PathBuf,
+    pub before_text: String,
+    pub after_text: String,
+    pub count: usize,
+    pub eol: crate::Eol,
+}
+
 /// Replace matching text in files under `root`. Returns total number of replacements made.
 pub fn replace_in_files(
     root: &Path,
@@ -189,12 +210,27 @@ pub fn replace_in_files(
     options: &SearchOptions,
     cancel: Option<&AtomicBool>,
 ) -> Result<usize> {
+    let (total_count, _) =
+        replace_in_files_detailed(root, query, replacement, options, cancel)?;
+    Ok(total_count)
+}
+
+/// Replace matching text in files under `root` and return both the total
+/// match count and per-file before/after snapshots for workspace undo/history.
+pub fn replace_in_files_detailed(
+    root: &Path,
+    query: &str,
+    replacement: &str,
+    options: &SearchOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<(usize, Vec<ReplacedFileDetail>)> {
     if query.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let matcher = search_matcher(query, options)?;
 
     let mut total_count = 0;
+    let mut details = Vec::new();
     for candidate in candidate_files(root, options, cancel)? {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             break;
@@ -211,10 +247,24 @@ pub fn replace_in_files(
         } else {
             matcher.replace_all(&candidate.text, regex::NoExpand(replacement))
         };
-        crate::file::write_atomic(&candidate.path, replaced.as_bytes())?;
+        let after_text = replaced.into_owned();
+        if after_text == candidate.text {
+            continue;
+        }
+        let eol = crate::Eol::detect(candidate.text.as_bytes());
+        crate::file::write_atomic(&candidate.path, after_text.as_bytes())?;
         total_count += count;
+        // Snapshots feed the editor rope and `write_text_file`, which re-apply
+        // `eol` themselves; hand them LF text or CRLF files double every `\r`.
+        details.push(ReplacedFileDetail {
+            path: candidate.path,
+            before_text: to_lf(candidate.text),
+            after_text: to_lf(after_text),
+            count,
+            eol,
+        });
     }
-    Ok(total_count)
+    Ok((total_count, details))
 }
 
 #[cfg(test)]
@@ -311,5 +361,28 @@ mod tests {
             1
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "42/alpha\n");
+    }
+
+    #[test]
+    fn replace_details_normalize_crlf_text_and_report_crlf_eol() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "alpha one\r\nalpha two\r\n").unwrap();
+        let (count, details) =
+            replace_in_files_detailed(dir.path(), "alpha", "beta", &SearchOptions::default(), None)
+                .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(details.len(), 1);
+        let detail = &details[0];
+        // Disk keeps the file's CRLF style (raw bytes are written).
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"beta one\r\nbeta two\r\n".to_vec()
+        );
+        // Snapshots are LF-only so `write_text_file` does not double the `\r`.
+        assert_eq!(detail.before_text, "alpha one\nalpha two\n");
+        assert_eq!(detail.after_text, "beta one\nbeta two\n");
+        assert_eq!(detail.eol, crate::Eol::CrLf);
+        assert_eq!(detail.count, 2);
     }
 }

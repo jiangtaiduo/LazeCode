@@ -336,8 +336,23 @@ pub(super) fn draw_conflict_tool(
     {
         if let Some(active) = model.active_project {
             let root = model.projects[active].active_root().to_path_buf();
+            let store = model.local_history_for(&root);
+            let abs = root.join(&*path);
+            let (_, before_bytes) = lazecode_core::LocalHistoryStore::capture_disk_path(&abs);
+            let rel = store.rel_path(&abs);
             match lazecode_git::mark_conflict_resolved(&root, path, Some(worktree)) {
                 Ok(()) => {
+                    let after_bytes = Some(worktree.as_bytes().to_vec());
+                    let _ = store.record(
+                        lazecode_core::HistoryActionKind::ConflictResolved,
+                        rel.clone(),
+                        vec![lazecode_core::local_history::PendingHistoryChange::for_bytes(
+                            rel,
+                            None,
+                            before_bytes,
+                            after_bytes,
+                        )],
+                    );
                     model.queue(Command::ReloadGit);
                     model.queue(Command::RefreshLog);
                     model.toast(

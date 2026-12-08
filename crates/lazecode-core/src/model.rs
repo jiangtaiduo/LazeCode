@@ -17,6 +17,7 @@ use crate::settings::{canonical, Settings};
 static NEXT_TAB: AtomicU64 = AtomicU64::new(1);
 static NEXT_TERMINAL: AtomicU64 = AtomicU64::new(1);
 mod app;
+mod ops;
 mod project;
 mod tabs;
 mod terminals;
@@ -1155,6 +1156,12 @@ pub struct ProjectState {
     /// demand by the Stash tab and the diff tab's cross-file navigation; the
     /// UI and background refresh invalidate it through `invalidate_stash_details`.
     pub stash_details: HashMap<String, lazecode_git::StashDetails>,
+    /// Workspace-level Undo/Redo operation stack (files, moves, multi-file edits).
+    pub op_history: crate::op_history::WorkspaceOperationHistory,
+    /// Closed editor tabs in LIFO order for `Reopen Closed Tab` (`⌘⇧T`).
+    pub closed_tabs: Vec<crate::op_history::ClosedTabRecord>,
+    /// Optional test override for Local History base directory.
+    pub local_history_base: Option<PathBuf>,
 }
 
 pub struct AppModel {

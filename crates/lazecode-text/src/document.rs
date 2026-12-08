@@ -61,6 +61,7 @@ struct Edit {
 
 #[derive(Clone, Debug)]
 struct EditGroup {
+    id: u64,
     edits: Vec<Edit>,
     before: Cursor,
     after: Cursor,
@@ -136,6 +137,8 @@ pub struct Document {
     pub highlighter: SyntaxHighlighter,
     undo: Vec<EditGroup>,
     redo: Vec<EditGroup>,
+    next_group_id: u64,
+    clean_edit_id: Option<u64>,
     merge_kind: MergeKind,
     last_edit_at: Option<Instant>,
 }
@@ -161,6 +164,8 @@ impl Document {
             revision: 0,
             undo: Vec::new(),
             redo: Vec::new(),
+            next_group_id: 1,
+            clean_edit_id: Some(0),
             merge_kind: MergeKind::None,
             last_edit_at: None,
         }
@@ -623,6 +628,42 @@ impl Document {
         self.finish_multi_edit(undo_len, before);
     }
 
+    fn current_edit_id(&self) -> u64 {
+        self.undo.last().map_or(0, |group| group.id)
+    }
+
+    fn alloc_group_id(&mut self) -> u64 {
+        let id = self.next_group_id;
+        self.next_group_id = self.next_group_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn invalidate_unreachable_clean_state(&mut self) {
+        if let Some(clean_id) = self.clean_edit_id {
+            if self.redo.iter().any(|group| group.id == clean_id) {
+                self.clean_edit_id = None;
+            }
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Record the current edit state as clean when an asynchronous disk write
+    /// for `revision` finishes.
+    pub fn mark_saved_at(&mut self, revision: u64) {
+        if self.revision == revision {
+            self.dirty = false;
+            self.clean_edit_id = Some(self.current_edit_id());
+            self.merge_kind = MergeKind::None;
+        }
+    }
+
     fn finish_multi_edit(&mut self, undo_len: usize, before: Cursor) {
         if self.undo.len() <= undo_len {
             return;
@@ -632,7 +673,9 @@ impl Document {
         let min_line = min_line_for_edits(&self.rope, &edits);
         edits.sort_by_key(|edit| std::cmp::Reverse(edit.start));
         let after = self.cursor;
+        let id = self.alloc_group_id();
         self.undo.push(EditGroup {
+            id,
             edits,
             before,
             after,
@@ -708,6 +751,7 @@ impl Document {
         self.revision = self.revision.wrapping_add(1);
         let line = self.rope.char_to_line(start.min(self.rope.len_chars()));
         self.highlighter.invalidate_from(line);
+        self.invalidate_unreachable_clean_state();
         self.redo.clear();
 
         let now = Instant::now();
@@ -719,14 +763,19 @@ impl Document {
                 inserted: text.to_string(),
             }];
             let min_line = min_line_for_edits(&self.rope, &edits);
+            let id = self.alloc_group_id();
             self.undo.push(EditGroup {
+                id,
                 edits,
                 before,
                 after,
                 min_line,
             });
             if self.undo.len() > 5_000 {
-                self.undo.remove(0);
+                let dropped = self.undo.remove(0);
+                if self.clean_edit_id == Some(0) || self.clean_edit_id == Some(dropped.id) {
+                    self.clean_edit_id = None;
+                }
             }
         }
         self.merge_kind = merge;
@@ -807,9 +856,9 @@ impl Document {
         self.selection = None;
         self.highlighter.invalidate_from(group.min_line);
         self.revision = self.revision.wrapping_add(1);
-        self.dirty = true;
-        self.merge_kind = MergeKind::None;
         self.redo.push(group);
+        self.dirty = self.clean_edit_id != Some(self.current_edit_id());
+        self.merge_kind = MergeKind::None;
         true
     }
 
@@ -832,9 +881,9 @@ impl Document {
         self.selection = None;
         self.highlighter.invalidate_from(group.min_line);
         self.revision = self.revision.wrapping_add(1);
-        self.dirty = true;
-        self.merge_kind = MergeKind::None;
         self.undo.push(group);
+        self.dirty = self.clean_edit_id != Some(self.current_edit_id());
+        self.merge_kind = MergeKind::None;
         true
     }
 
@@ -893,6 +942,8 @@ impl Document {
             .min(self.rope.len_lines().saturating_sub(1) as f32);
         self.undo.clear();
         self.redo.clear();
+        self.clean_edit_id = Some(0);
+        self.merge_kind = MergeKind::None;
         self.dirty = false;
         self.revision = self.revision.wrapping_add(1);
         self.highlighter.reset();
@@ -957,7 +1008,26 @@ impl Document {
             self.had_bom,
         )?;
         self.dirty = false;
+        self.clean_edit_id = Some(self.current_edit_id());
+        self.merge_kind = MergeKind::None;
         Ok(())
+    }
+
+    /// Replace the entire document text as a single undoable edit group (used
+    /// by multi-file replace/restore paths so open tabs keep undo continuity).
+    pub fn replace_all_text(&mut self, next_text: &str) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let cursor = self.char_index(self.cursor).min(next_text.chars().count());
+        let len = self.rope.len_chars();
+        self.apply_edit(0, len, next_text, MergeKind::None);
+        self.cursor = self.cursor_at(cursor);
+        if let Some(group) = self.undo.last_mut() {
+            group.after = self.cursor;
+        }
+        self.selection = None;
+        true
     }
 
     /// Character ranges (start, end) of every match in the document.
@@ -1364,5 +1434,40 @@ mod reload_tests {
         doc.reload().unwrap();
         assert!(doc.undo());
         assert_eq!(doc.line_content(0), "alpha");
+        assert!(doc.dirty, "undoing past save point marks buffer dirty again");
+        assert!(doc.redo());
+        assert!(!doc.dirty, "redoing back to save point restores clean state");
+    }
+
+    #[test]
+    fn undo_back_to_clean_or_saved_state_clears_dirty_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clean.txt");
+        std::fs::write(&path, "hello\n").unwrap();
+        let mut doc = Document::open(&path, 4, true).unwrap();
+        assert!(!doc.dirty);
+
+        doc.insert_text("!");
+        assert!(doc.dirty);
+        assert!(doc.undo());
+        assert!(!doc.dirty, "undoing back to pristine state clears dirty");
+
+        // Edit -> save -> immediately type again (within 700ms coalesce window) -> undo.
+        doc.insert_text("a");
+        doc.save().unwrap();
+        assert!(!doc.dirty);
+        doc.insert_text("b");
+        assert!(doc.dirty);
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "ahello\n");
+        assert!(!doc.dirty, "must not coalesce past save boundary");
+
+        // Branching after undoing past save invalidates old clean point.
+        assert!(doc.undo());
+        assert!(doc.dirty);
+        doc.insert_text("c");
+        assert!(doc.dirty);
+        assert!(doc.undo());
+        assert!(doc.dirty);
     }
 }

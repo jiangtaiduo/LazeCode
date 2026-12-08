@@ -4,6 +4,36 @@ use super::menu::{GitToolsTab, RebaseTodoRow};
 use super::terminal::TerminalCloseAction;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryDialogTab {
+    #[default]
+    Timeline,
+    OperationStack,
+}
+
+pub struct LocalHistoryDialogState {
+    pub root: std::path::PathBuf,
+    pub scope_rel: String,
+    pub include_children: bool,
+    pub tab: HistoryDialogTab,
+    pub compare_with_current: bool,
+    pub filter: String,
+    pub entries: Vec<(lazecode_core::LocalHistoryEntry, lazecode_core::FileChangeRecord)>,
+    pub selected: usize,
+    pub loaded: bool,
+    /// Memoized result of `resolve_diff_texts` for the selected row: blob inflate
+    /// plus a full diff must not run on every repaint.
+    pub diff_cache: Option<DiffCache>,
+}
+
+/// Key and payload for the memoized timeline preview.
+pub struct DiffCache {
+    pub key: (u64, String, bool),
+    pub left: String,
+    pub right: String,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PushFocusPane {
     #[default]
     Commits,
@@ -409,6 +439,14 @@ pub enum DialogState {
     UnversionedFiles {
         ui: Box<UnversionedDialogUi>,
     },
+    /// Confirmation before undoing or redoing a filesystem / multi-file workspace
+    /// operation (`⌘Z` / `⌘⇧Z` outside text surfaces, PyCharm-style).
+    ConfirmWorkspaceUndo {
+        is_redo: bool,
+        summary: String,
+    },
+    /// PyCharm-style Local History & Workspace Operation Stack browser.
+    LocalHistory(Box<LocalHistoryDialogState>),
     Quit {
         commands: Vec<String>,
         /// Set when quitting is the last step of applying an update; the

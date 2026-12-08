@@ -44,6 +44,18 @@ fn base_model(settings: &Settings) -> AppModel {
 }
 
 fn temp_repo(tag: &str, files: &[(&str, &str)]) -> (Settings, PathBuf, AppModel) {
+    // `AppModel` persists `workspace.toml` under `Settings::config_dir()`; keep it
+    // out of the developer's real config so running tests cannot clobber it.
+    static CONFIG: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        let path = std::env::temp_dir().join(format!(
+            "lazecode-ux-reg-config-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&path);
+        std::env::set_var("LAZECODE_CONFIG_DIR", &path);
+        path
+    });
+    let _ = &*CONFIG;
     let dir = std::env::temp_dir().join(format!(
         "lazecode-ux-reg-{tag}-{}",
         std::time::SystemTime::now()

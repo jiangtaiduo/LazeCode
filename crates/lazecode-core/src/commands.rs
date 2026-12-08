@@ -384,6 +384,19 @@ pub enum Command {
         name: String,
         force: bool,
     },
+    /// Undo the top entry of the active project's workspace operation stack.
+    WorkspaceUndo,
+    /// Redo the top entry of the active project's workspace redo stack.
+    WorkspaceRedo,
+    /// Reopen the most recently closed file tab in the active project (`⌘⇧T`).
+    ReopenClosedTab,
+    /// Restore a specific snapshot from Local History and refresh open tabs/Git.
+    RestoreLocalHistory {
+        root: std::path::PathBuf,
+        entry_id: u64,
+        rel_path: String,
+        before_side: bool,
+    },
     SaveWorkspace,
     Quit,
 }

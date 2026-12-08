@@ -513,6 +513,61 @@ fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
         PaletteAction::OpenSearch,
     );
     action(
+        Icon::History,
+        crate::tr!(model, "Local History…", "本地历史…"),
+        crate::tr!(
+            model,
+            "Inspect file snapshots and restore earlier edits",
+            "查看文件或工作区历史快照并回退恢复"
+        ),
+        shortcut_hint(model, keybindings::Action::LocalHistory).as_deref(),
+        PaletteAction::LocalHistory,
+    );
+    action(
+        Icon::Clock,
+        crate::tr!(model, "Operation Stack & History…", "操作栈与记录…"),
+        crate::tr!(
+            model,
+            "Inspect undoable workspace file operations and timeline",
+            "查看可撤销的工作区文件操作与时间线"
+        ),
+        shortcut_hint(model, keybindings::Action::OperationHistory).as_deref(),
+        PaletteAction::OperationHistory,
+    );
+    action(
+        Icon::Undo,
+        crate::tr!(model, "Undo Workspace Operation…", "撤销工作区操作…"),
+        crate::tr!(
+            model,
+            "Undo file create, rename, move, copy, delete or replace",
+            "撤销新建、重命名、移动、复制、删除或批量替换"
+        ),
+        None,
+        PaletteAction::WorkspaceUndo,
+    );
+    action(
+        Icon::Redo,
+        crate::tr!(model, "Redo Workspace Operation…", "重做工作区操作…"),
+        crate::tr!(
+            model,
+            "Redo the last undone workspace file operation",
+            "重做最近一次撤销的工作区文件操作"
+        ),
+        None,
+        PaletteAction::WorkspaceRedo,
+    );
+    action(
+        Icon::File,
+        crate::tr!(model, "Reopen Closed Tab", "重新打开已关闭标签页"),
+        crate::tr!(
+            model,
+            "Reopen the most recently closed editor tab",
+            "重新打开最近关闭的编辑器标签页"
+        ),
+        shortcut_hint(model, keybindings::Action::ReopenClosedTab).as_deref(),
+        PaletteAction::ReopenClosedTab,
+    );
+    action(
         Icon::Settings,
         crate::tr!(model, "Settings", "设置"),
         crate::tr!(model, "Theme, editor and terminal", "主题、编辑器与终端"),
@@ -1000,6 +1055,24 @@ fn execute(action: PaletteAction, ctx: &egui::Context, model: &mut AppModel, rt:
                 }
             }
             rt.clear_terminal_cache();
+        }
+        PaletteAction::LocalHistory => {
+            rt.open_active_local_history(model, crate::runtime::HistoryDialogTab::Timeline);
+        }
+        PaletteAction::OperationHistory => {
+            rt.open_active_local_history(
+                model,
+                crate::runtime::HistoryDialogTab::OperationStack,
+            );
+        }
+        PaletteAction::WorkspaceUndo => {
+            rt.trigger_workspace_undo_or_toast(model, false);
+        }
+        PaletteAction::WorkspaceRedo => {
+            rt.trigger_workspace_undo_or_toast(model, true);
+        }
+        PaletteAction::ReopenClosedTab => {
+            model.queue(Command::ReopenClosedTab);
         }
         PaletteAction::Quit => {
             // The busy probe runs off-thread; poll_quit_probe shows the Quit

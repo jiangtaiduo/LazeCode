@@ -362,19 +362,11 @@ pub(super) fn finish_dialog(
                     };
                 } else {
                     let target = dir.join(name);
-                    if target.exists() {
+                    if let Err(err) = model.create_path_recorded(&target, false) {
                         rt.dialog = DialogState::NewFile {
                             dir: dir.clone(),
                             value: value.clone(),
-                            error: Some(
-                                crate::tr!(model, "File already exists", "文件已存在").to_string(),
-                            ),
-                        };
-                    } else if let Err(e) = std::fs::write(&target, "") {
-                        rt.dialog = DialogState::NewFile {
-                            dir: dir.clone(),
-                            value: value.clone(),
-                            error: Some(e.to_string()),
+                            error: Some(err),
                         };
                     } else {
                         if let Some(active) = model.active_project {
@@ -409,20 +401,11 @@ pub(super) fn finish_dialog(
                     };
                 } else {
                     let target = dir.join(name);
-                    if target.exists() {
+                    if let Err(err) = model.create_path_recorded(&target, true) {
                         rt.dialog = DialogState::NewDirectory {
                             dir: dir.clone(),
                             value: value.clone(),
-                            error: Some(
-                                crate::tr!(model, "Directory already exists", "目录已存在")
-                                    .to_string(),
-                            ),
-                        };
-                    } else if let Err(e) = std::fs::create_dir_all(&target) {
-                        rt.dialog = DialogState::NewDirectory {
-                            dir: dir.clone(),
-                            value: value.clone(),
-                            error: Some(e.to_string()),
+                            error: Some(err),
                         };
                     } else {
                         close = true;
@@ -462,7 +445,7 @@ pub(super) fn finish_dialog(
                     };
                 } else if let Some(parent) = old_path.parent() {
                     let target = parent.join(name);
-                    match lazecode_fs::rename_no_overwrite(old_path, &target) {
+                    match model.rename_path_recorded(old_path, &target) {
                         Err(lazecode_fs::RenameError::TargetExists { is_dir: true }) => {
                             rt.dialog = DialogState::RenamePath {
                                 old_path: old_path.clone(),
@@ -491,12 +474,6 @@ pub(super) fn finish_dialog(
                             };
                         }
                         Ok(()) => {
-                            model.retarget_path(old_path, &target);
-                            // Recent files lists files; a renamed directory
-                            // would open as an error.
-                            if target.is_file() {
-                                model.note_recent_file(target);
-                            }
                             close = true;
                         }
                     }
@@ -906,6 +883,18 @@ pub(super) fn finish_dialog(
                     });
                     close = true;
                 }
+            }
+            DialogState::ConfirmWorkspaceUndo { is_redo, .. } => {
+                let outcome = if *is_redo {
+                    model.redo_workspace_operation()
+                } else {
+                    model.undo_workspace_operation()
+                };
+                match outcome {
+                    Ok(msg) => model.toast(msg, ToastKind::Info),
+                    Err(err) => model.toast(err, ToastKind::Warning),
+                }
+                close = true;
             }
             _ => {}
         }

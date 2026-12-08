@@ -3,13 +3,19 @@
 
 pub mod commands;
 pub mod gitref;
+pub mod local_history;
 pub mod lsp;
 pub mod model;
+pub mod op_history;
 pub mod settings;
 pub mod updater;
 
 pub use commands::{Command, PushTagsMode};
 pub use gitref::{FlatRefRow, RefTreeEntry, RefTreeNode};
+pub use local_history::{
+    FileChangeRecord, HistoryActionKind, LocalHistoryEntry, LocalHistoryStore, SnapshotSide,
+    SnapshotState,
+};
 pub use lsp::{
     language_id_for_path, Diagnostic, DiagnosticSeverity, DocumentSymbol, LspManager, LspPosition,
     LspRange, ServerKey, WorkspaceEdit,
@@ -22,5 +28,10 @@ pub use model::{
     LogQuery, MarkdownViewMode, PaneSplit, PanelTab, ProjectState, SidebarView, Tab, TabKind,
     TerminalPane, TerminalPlacement, TerminalTab, Toast, ToastKind, UiState, WorktreeState,
     MAX_PANES_PER_TAB,
+};
+pub use op_history::{
+    ClosedTabRecord, CopiedSnapshot, DeletedEntrySnapshot, DeletedSnapshot,
+    MultiFileEditSnapshot, PathMove, WorkspaceActionKind, WorkspaceOperationEntry,
+    WorkspaceOperationHistory,
 };
 pub use settings::{Language, Settings, ThemeMode, ThemeSkin, UiScheme, WorkspaceFile};

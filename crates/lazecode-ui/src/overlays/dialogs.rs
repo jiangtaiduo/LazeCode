@@ -2,7 +2,7 @@
 //! footer and the submit actions. Manager windows live in `managers`.
 
 use egui::{Align2, Color32, FontId, Key, Pos2, Rect, Ui, Vec2};
-use lazecode_core::{AppModel, Command, TabKind, ToastKind};
+use lazecode_core::{AppModel, ToastKind};
 
 use crate::runtime::{DialogState, UiRuntime};
 use crate::theme::Theme;
@@ -15,6 +15,7 @@ mod actions;
 mod branch;
 mod chrome;
 mod files;
+mod history;
 mod managers;
 mod push;
 mod stash;
@@ -28,39 +29,9 @@ use managers::{
     draw_stash_manager_dialog,
 };
 
-/// 把一批路径移入系统废纸篓并收尾（对齐稳定版 deletePathsToTrash）：
-/// 逐个 trash、关闭已删除路径下的编辑器标签、按删除数量/失败名单提示，
-/// 最后刷新活动项目快照让变更列表收窄。目录路径会连带关闭其下所有标签。
+/// 把一批路径移入系统废纸篓并收尾（同时记入工作区撤销栈与本地历史）。
 fn delete_paths_to_trash(model: &mut AppModel, paths: &[std::path::PathBuf]) {
-    let mut failed: Vec<String> = Vec::new();
-    for path in paths {
-        if let Err(err) = lazecode_fs::move_to_trash(path) {
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            log::warn!("trash delete failed for {name}: {err}");
-            failed.push(name);
-        }
-    }
-    // 文件已不存在：关闭其编辑器标签，避免留下幽灵缓冲。
-    for project in model.projects.iter_mut() {
-        let mut closed: Vec<u64> = Vec::new();
-        for path in paths {
-            for tab in &project.tabs {
-                if let TabKind::File(file) = &tab.kind {
-                    let under = path.is_dir() && file.doc.path.starts_with(path);
-                    if file.doc.path == *path || under {
-                        closed.push(tab.id);
-                    }
-                }
-            }
-        }
-        for tab_id in closed {
-            project.close_tab(tab_id);
-        }
-    }
-    model.settle_single_files_workspace();
+    let (_deleted, failed) = model.delete_paths_recorded(paths);
     if failed.is_empty() {
         let zh = model.settings.language.is_zh();
         let message = if paths.len() == 1 {
@@ -69,14 +40,14 @@ fn delete_paths_to_trash(model: &mut AppModel, paths: &[std::path::PathBuf]) {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
             if zh {
-                format!("已删除 {name}（已移入废纸篓）")
+                format!("已删除 {name}（已移入废纸篓，可按 ⌘Z 撤销）")
             } else {
-                format!("Deleted {name} (moved to the trash)")
+                format!("Deleted {name} (moved to the trash, ⌘Z to undo)")
             }
         } else if zh {
-            format!("已删除 {} 个文件（已移入废纸篓）", paths.len())
+            format!("已删除 {} 个文件（已移入废纸篓，可按 ⌘Z 撤销）", paths.len())
         } else {
-            format!("Deleted {} files (moved to the trash)", paths.len())
+            format!("Deleted {} files (moved to the trash, ⌘Z to undo)", paths.len())
         };
         model.toast(message, ToastKind::Info);
     } else {
@@ -90,7 +61,6 @@ fn delete_paths_to_trash(model: &mut AppModel, paths: &[std::path::PathBuf]) {
             ToastKind::Error,
         );
     }
-    model.queue(Command::ReloadGit);
 }
 
 pub(super) fn draw_dialog(
@@ -278,6 +248,15 @@ pub(super) fn draw_dialog(
                 selected,
                 loaded,
             };
+        }
+        return;
+    }
+
+    if let DialogState::LocalHistory(mut state) = dialog {
+        let mut close = false;
+        history::draw_local_history_dialog(ui, model, rt, theme, screen, &mut state, &mut close);
+        if !close {
+            rt.dialog = DialogState::LocalHistory(state);
         }
         return;
     }
@@ -506,6 +485,11 @@ pub(super) fn draw_dialog(
         close |= arm_close;
         confirm |= arm_confirm;
     }
+    if matches!(&dialog, DialogState::ConfirmWorkspaceUndo { .. })
+        && ui.input(|input| input.key_pressed(Key::Enter))
+    {
+        confirm = true;
+    }
     let cancel = Rect::from_min_size(
         Pos2::new(rect.right() - 208.0, rect.bottom() - 48.0),
         Vec2::new(88.0, 30.0),
@@ -583,6 +567,13 @@ pub(super) fn draw_dialog(
         DialogState::ExtractChanges { .. } => crate::tr!(model, "Extract", "提取"),
         DialogState::GetFileFromRevision { .. } => crate::tr!(model, "Restore", "恢复"),
         DialogState::CherryPickChanges { .. } => crate::tr!(model, "Cherry-pick", "拣选"),
+        DialogState::ConfirmWorkspaceUndo { is_redo, .. } => {
+            if *is_redo {
+                crate::tr!(model, "Redo", "重做")
+            } else {
+                crate::tr!(model, "Undo", "撤销")
+            }
+        }
         _ => "Discard",
     };
     if primary_button(ui, confirm_rect, confirm_label, None, true, theme).clicked() {

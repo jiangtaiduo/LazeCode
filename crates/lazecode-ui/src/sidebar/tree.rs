@@ -297,29 +297,68 @@ pub(super) fn draw_tree(
         }
     }
     if keys_free && tree_focused && !ui.ctx().text_edit_focused() {
-        let (enter, f2, delete_pressed, esc, typed) = ui.input(|input| {
-            let plain = !input.modifiers.command && !input.modifiers.ctrl && !input.modifiers.alt;
-            let text: String = if plain {
-                input
-                    .events
-                    .iter()
-                    .filter_map(|ev| match ev {
-                        egui::Event::Text(t) => Some(t.as_str()),
-                        _ => None,
-                    })
-                    .collect()
-            } else {
-                String::new()
-            };
-            (
-                plain && input.key_pressed(Key::Enter),
-                plain && input.key_pressed(Key::F2),
-                input.key_pressed(Key::Delete)
-                    || (input.modifiers.command && input.key_pressed(Key::Backspace)),
-                input.key_pressed(Key::Escape),
-                text,
-            )
-        });
+        let (enter, f2, delete_pressed, esc, copy_key, cut_key, paste_key, typed) =
+            ui.input(|input| {
+                let plain =
+                    !input.modifiers.command && !input.modifiers.ctrl && !input.modifiers.alt;
+                let cmd_only = input.modifiers.command
+                    && !input.modifiers.shift
+                    && !input.modifiers.alt
+                    && !input.modifiers.ctrl;
+                let text: String = if plain {
+                    input
+                        .events
+                        .iter()
+                        .filter_map(|ev| match ev {
+                            egui::Event::Text(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect()
+                } else {
+                    String::new()
+                };
+                let is_plain_cmd_key = |target: Key| {
+                    (cmd_only && input.key_pressed(target))
+                        || input.events.iter().any(|ev| {
+                            matches!(
+                                ev,
+                                egui::Event::Key {
+                                    key,
+                                    pressed: true,
+                                    modifiers,
+                                    ..
+                                } if *key == target
+                                    && modifiers.command
+                                    && !modifiers.shift
+                                    && !modifiers.alt
+                                    && !modifiers.ctrl
+                            )
+                        })
+                };
+                let copy_ev = tree_focused
+                    && (input.events.iter().any(|ev| matches!(ev, egui::Event::Copy))
+                        || is_plain_cmd_key(Key::C));
+                let cut_ev = tree_focused
+                    && (input.events.iter().any(|ev| matches!(ev, egui::Event::Cut))
+                        || is_plain_cmd_key(Key::X));
+                let paste_ev = tree_focused
+                    && (input
+                        .events
+                        .iter()
+                        .any(|ev| matches!(ev, egui::Event::Paste(_)))
+                        || is_plain_cmd_key(Key::V));
+                (
+                    plain && input.key_pressed(Key::Enter),
+                    plain && input.key_pressed(Key::F2),
+                    input.key_pressed(Key::Delete)
+                        || (input.modifiers.command && input.key_pressed(Key::Backspace)),
+                    input.key_pressed(Key::Escape),
+                    copy_ev,
+                    cut_ev,
+                    paste_ev,
+                    text,
+                )
+            });
         if esc && !model.ui.tree_filter.is_empty() {
             model.ui.tree_filter.clear();
         } else if !typed.is_empty() && typed.chars().all(|c| !c.is_control()) {
@@ -394,9 +433,53 @@ pub(super) fn draw_tree(
                     };
                 }
             }
+        } else if copy_key || cut_key {
+            let root = model.projects[active_index].active_root().to_path_buf();
+            let mut paths: Vec<std::path::PathBuf> = if !model.ui.tree_selection.is_empty() {
+                model
+                    .ui
+                    .tree_selection
+                    .iter()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| root.join(p))
+                    .collect()
+            } else if let Some(row) = selected_row {
+                if !row.path.as_os_str().is_empty() {
+                    vec![root.join(&row.path)]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            paths.sort();
+            let mode = if cut_key {
+                crate::runtime::TreeClipboardMode::Cut
+            } else {
+                crate::runtime::TreeClipboardMode::Copy
+            };
+            rt.set_tree_clipboard(ui.ctx(), model, mode, paths);
+        } else if paste_key {
+            let root = model.projects[active_index].active_root().to_path_buf();
+            let target_dir = if let Some(row) = selected_row {
+                if row.kind == NodeKind::Folder {
+                    if row.path.as_os_str().is_empty() {
+                        root
+                    } else {
+                        root.join(&row.path)
+                    }
+                } else {
+                    let abs = root.join(&row.path);
+                    abs.parent().unwrap_or(&root).to_path_buf()
+                }
+            } else {
+                root
+            };
+            rt.paste_tree_clipboard(model, &target_dir);
         }
     }
     let mut chevron_click: Option<std::path::PathBuf> = None;
+    let mut drop_target_dir: Option<std::path::PathBuf> = None;
     let target_reveal = model.ui.tree_reveal.clone();
     // `show_rows` only builds visible rows, so scroll before virtualization
     // and clear the request after the frame.
@@ -416,10 +499,66 @@ pub(super) fn draw_tree(
             area = area.vertical_scroll_offset(offset);
         }
         area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
+            let root_abs = model.projects[active_index].active_root().to_path_buf();
             for index in range {
                 let row = &rows[index];
+                let sense = if row.path.as_os_str().is_empty() {
+                    Sense::click()
+                } else {
+                    Sense::click_and_drag()
+                };
                 let (draw_rect, response) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), sense);
+                if response.drag_started() && !row.path.as_os_str().is_empty() {
+                    let mut drag_rel: Vec<std::path::PathBuf> =
+                        if model.ui.tree_selection.contains(&row.path) {
+                            model
+                                .ui
+                                .tree_selection
+                                .iter()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .cloned()
+                                .collect()
+                        } else {
+                            vec![row.path.clone()]
+                        };
+                    drag_rel.sort();
+                    let drag_abs: Vec<std::path::PathBuf> =
+                        drag_rel.into_iter().map(|rel| root_abs.join(rel)).collect();
+                    if !drag_abs.is_empty() {
+                        rt.tree_drag_paths = Some(drag_abs);
+                    }
+                }
+                if let Some(drag_paths) = &rt.tree_drag_paths {
+                    if ui.rect_contains_pointer(draw_rect) {
+                        let cand_dir = if row.kind == NodeKind::Folder {
+                            if row.path.as_os_str().is_empty() {
+                                root_abs.clone()
+                            } else {
+                                root_abs.join(&row.path)
+                            }
+                        } else {
+                            let abs = root_abs.join(&row.path);
+                            abs.parent().unwrap_or(&root_abs).to_path_buf()
+                        };
+                        let valid = !drag_paths.iter().any(|src| {
+                            *src == cand_dir
+                                || src.parent() == Some(cand_dir.as_path())
+                                || (src.is_dir() && cand_dir.starts_with(src))
+                        });
+                        if valid {
+                            drop_target_dir = Some(cand_dir);
+                            if row.kind == NodeKind::Folder {
+                                ui.painter().rect_stroke(
+                                    draw_rect.shrink(0.5),
+                                    egui::CornerRadius::same(4),
+                                    Stroke::new(1.5, p.accent_line),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                        }
+                    }
+                }
                 let selected = model.ui.tree_selection.contains(&row.path)
                     || (model.ui.tree_selection.is_empty()
                         && (model
@@ -732,6 +871,57 @@ pub(super) fn draw_tree(
             }
         });
     });
+    if let Some(drag_paths) = rt.tree_drag_paths.clone() {
+        if ui.input(|i| i.pointer.any_released()) {
+            rt.tree_drag_paths = None;
+            if let Some(dest_dir) = drop_target_dir {
+                let mut moves = Vec::new();
+                for src in drag_paths {
+                    if let Some(name) = src.file_name() {
+                        moves.push((src.clone(), dest_dir.join(name)));
+                    }
+                }
+                match model.move_paths_recorded(moves) {
+                    Ok(count) if count > 0 => {
+                        let zh = model.settings.language.is_zh();
+                        model.toast(
+                            if zh {
+                                format!("已移动 {count} 项（可按 ⌘Z 撤销）")
+                            } else {
+                                format!("Moved {count} item(s) (⌘Z to undo)")
+                            },
+                            ToastKind::Success,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => model.toast(err, ToastKind::Error),
+                }
+            }
+        } else if let Some(pointer) = ui.ctx().pointer_hover_pos() {
+            let zh = model.settings.language.is_zh();
+            let text = if zh {
+                format!("移动 {} 项", drag_paths.len())
+            } else {
+                format!("Move {} item(s)", drag_paths.len())
+            };
+            let pill = Rect::from_min_size(pointer + Vec2::new(12.0, 12.0), Vec2::new(96.0, 22.0));
+            ui.painter()
+                .rect_filled(pill, egui::CornerRadius::same(5), p.panel);
+            ui.painter().rect_stroke(
+                pill,
+                egui::CornerRadius::same(5),
+                Stroke::new(1.0, p.accent_line),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                pill.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(11.0),
+                p.text,
+            );
+        }
+    }
     if let Some(path) = chevron_click {
         rt.focus_list_region(model, crate::runtime::ActiveListRegion::FilesTree);
         if path.as_os_str().is_empty() {

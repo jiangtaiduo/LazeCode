@@ -2,6 +2,12 @@
 
 use super::prelude::*;
 
+fn relative_to_root(root: Option<&std::path::Path>, path: &str) -> String {
+    root.and_then(|base| std::path::Path::new(path).strip_prefix(base).ok())
+        .map(|rel| rel.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_tree_context_menu(
     ui: &mut Ui,
@@ -44,15 +50,24 @@ pub(super) fn draw_tree_context_menu(
         Sep,
     }
 
+    let has_tree_clipboard = rt
+        .tree_clipboard
+        .as_ref()
+        .is_some_and(|c| !c.paths.is_empty());
     let items: Vec<Item> = if is_batch {
-        vec![Item::Row("Delete…", "删除…", 50, true, false)]
+        vec![
+            Item::Row("Cut", "剪切", 101, false, false),
+            Item::Row("Copy", "复制", 102, false, false),
+            Item::Sep,
+            Item::Row("Delete…", "删除…", 50, true, false),
+        ]
     } else {
         let mut list = vec![
             Item::Sub("New", "新建", "new"),
-            Item::Row("Cut", "剪切", 101, false, false),
-            Item::Row("Copy", "复制", 102, false, false),
+            Item::Row("Cut", "剪切", 101, false, is_root),
+            Item::Row("Copy", "复制", 102, false, is_root),
             Item::Sub("Copy Path/Reference...", "复制路径/引用…", "copy-path"),
-            Item::Row("Paste", "粘贴", 103, false, true),
+            Item::Row("Paste", "粘贴", 103, false, !has_tree_clipboard),
             Item::Sep,
             Item::Row("Rename...", "重命名…", 4, false, is_root),
             Item::Sep,
@@ -75,6 +90,7 @@ pub(super) fn draw_tree_context_menu(
             false,
         ));
         list.push(Item::Sub("Open In", "打开方式", "open-in"));
+        list.push(Item::Sub("Local History", "本地历史", "local-history"));
         if !is_dir {
             list.push(Item::Sep);
             list.push(Item::Row("Compare With...", "与本地比较…", 9, false, false));
@@ -237,6 +253,12 @@ pub(super) fn draw_tree_context_menu(
             "open-in" => vec![
                 ("Finder", "访达 (Finder)", 6),
                 ("Terminal", "终端 (Terminal)", 7),
+            ],
+            "local-history" => vec![
+                ("Show History…", "显示历史…", 220),
+                ("Operation Stack & Log…", "操作栈与记录…", 221),
+                ("Undo Workspace Operation…", "撤销工作区操作…", 222),
+                ("Redo Workspace Operation…", "重做工作区操作…", 223),
             ],
             _ => Vec::new(),
         };
@@ -511,7 +533,29 @@ pub(super) fn draw_tree_context_menu(
                 rt.dialog = DialogState::ConfirmDeleteUntracked { paths };
             }
             101 | 102 => {
-                ui.ctx().copy_text(abs_path.to_string_lossy().to_string());
+                let mode = if code == 101 {
+                    crate::runtime::TreeClipboardMode::Cut
+                } else {
+                    crate::runtime::TreeClipboardMode::Copy
+                };
+                let mut paths: Vec<std::path::PathBuf> = if is_batch {
+                    model
+                        .ui
+                        .tree_selection
+                        .iter()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| project.active_root().join(p))
+                        .collect()
+                } else if !is_root {
+                    vec![abs_path]
+                } else {
+                    Vec::new()
+                };
+                paths.sort();
+                rt.set_tree_clipboard(ui.ctx(), model, mode, paths);
+            }
+            103 => {
+                rt.paste_tree_clipboard(model, &dir_for_new);
             }
             104 => {
                 rt.search.open = true;
@@ -628,6 +672,28 @@ pub(super) fn draw_tree_context_menu(
                     }
                 }
             }
+            220 => {
+                rt.open_local_history(
+                    model,
+                    rel_path.to_string(),
+                    is_dir,
+                    crate::runtime::HistoryDialogTab::Timeline,
+                );
+            }
+            221 => {
+                rt.open_local_history(
+                    model,
+                    rel_path.to_string(),
+                    true,
+                    crate::runtime::HistoryDialogTab::OperationStack,
+                );
+            }
+            222 => {
+                rt.trigger_workspace_undo_or_toast(model, false);
+            }
+            223 => {
+                rt.trigger_workspace_undo_or_toast(model, true);
+            }
             _ => {}
         }
         close = true;
@@ -700,6 +766,10 @@ pub(super) fn draw_editor_tab_context_menu(
             (count, pos == Some(0), pos == Some(count.saturating_sub(1)))
         })
         .unwrap_or((0, false, false));
+    let can_reopen = model
+        .projects
+        .get(project_idx)
+        .is_some_and(|project| !project.closed_tabs.is_empty());
     let items: Vec<(String, u8, bool)> = vec![
         (crate::tr!(model, "Close", "关闭").to_string(), 0, true),
         (
@@ -728,6 +798,11 @@ pub(super) fn draw_editor_tab_context_menu(
             3,
             true,
         ),
+        (
+            crate::tr!(model, "Reopen closed tab", "重新打开已关闭标签页").to_string(),
+            10,
+            can_reopen,
+        ),
         (String::new(), u8::MAX, true),
         (
             crate::tr!(model, "Copy path", "复制绝对路径").to_string(),
@@ -740,6 +815,11 @@ pub(super) fn draw_editor_tab_context_menu(
             true,
         ),
         (
+            crate::tr!(model, "Local History…", "本地历史…").to_string(),
+            9,
+            true,
+        ),
+        (
             crate::tr!(model, "Reveal in Finder", "在访达中显示").to_string(),
             7,
             true,
@@ -747,7 +827,7 @@ pub(super) fn draw_editor_tab_context_menu(
     ];
 
     let height = items.len() as f32 * MENU_ROW_H + 8.0;
-    let rect = popover_rect(rt, screen, menu.anchor, 200.0, height);
+    let rect = popover_rect(rt, screen, menu.anchor, 212.0, height);
     menu_frame(ui, rect, theme);
 
     // 稳定版右键菜单没有标题行（对齐 EditorTabBar ctx menu），直接列菜单项。
@@ -807,17 +887,23 @@ pub(super) fn draw_editor_tab_context_menu(
                 );
             }
             6 => {
-                let rel = relative_root
-                    .as_deref()
-                    .and_then(|root| std::path::Path::new(path).strip_prefix(root).ok())
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| path.to_string());
+                let rel = relative_to_root(relative_root.as_deref(), path);
                 ui.ctx().copy_text(rel);
                 model.toast(
                     crate::tr!(model, "Relative path copied", "已复制相对路径").to_string(),
                     ToastKind::Info,
                 );
             }
+            9 => {
+                let rel = relative_to_root(relative_root.as_deref(), path);
+                rt.open_local_history(
+                    model,
+                    rel,
+                    false,
+                    crate::runtime::HistoryDialogTab::Timeline,
+                );
+            }
+            10 => model.queue(Command::ReopenClosedTab),
             7 => {
                 #[cfg(target_os = "macos")]
                 {
@@ -1066,6 +1152,7 @@ pub(super) fn draw_editor_context_menu(
         ),
         ("", u8::MAX),
         (if zh { "文件历史" } else { "File History" }, 6),
+        (if zh { "本地历史…" } else { "Local History…" }, 10),
         (
             if zh {
                 "显示 Git 追溯标注"
@@ -1190,18 +1277,24 @@ pub(super) fn draw_editor_context_menu(
                     }
                 }
             }
-            6 => {
+            6 | 10 => {
                 let root = model.projects[project_idx].active_root().to_path_buf();
-                let rel = std::path::Path::new(path_str)
-                    .strip_prefix(&root)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| path_str.to_string());
-                rt.dialog = DialogState::FileHistory {
-                    path: rel,
-                    entries: Vec::new(),
-                    selected: 0,
-                    loaded: false,
-                };
+                let rel = relative_to_root(Some(root.as_path()), path_str);
+                if code == 10 {
+                    rt.open_local_history(
+                        model,
+                        rel,
+                        false,
+                        crate::runtime::HistoryDialogTab::Timeline,
+                    );
+                } else {
+                    rt.dialog = DialogState::FileHistory {
+                        path: rel,
+                        entries: Vec::new(),
+                        selected: 0,
+                        loaded: false,
+                    };
+                }
             }
             7 => {
                 if let Some(id) = active_tab_id {

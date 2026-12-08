@@ -2314,30 +2314,139 @@ impl JobQueue {
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
                     .unwrap_or_default();
+                let history_store = model.local_history_for(&root);
+                let dirty_map = model.dirty_bytes_by_path();
+                let open_tabs: std::collections::HashMap<PathBuf, (usize, usize)> = model
+                    .projects
+                    .iter()
+                    .flat_map(|p| p.tabs.iter())
+                    .filter_map(|tab| match &tab.kind {
+                        TabKind::File(file) => Some((
+                            lazecode_core::settings::canonical(&file.doc.path),
+                            (file.doc.cursor.line, file.doc.cursor.col),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
                 let paths = paths.clone();
                 let job_key = format!("vcstrash:{root:?}:{}", payload_hash(&paths));
                 self.spawn("vcs-trash", job_key, move || {
                     let targets = resolve_untracked_trash_targets(&root, &paths);
+                    let mut pending_hist = Vec::new();
+                    let mut deleted_items = Vec::new();
+                    for target in &targets {
+                        pending_hist.extend(history_store.collect_tree_changes(
+                            target,
+                            true,
+                            &dirty_map,
+                        ));
+                        let mut entries = Vec::new();
+                        if target.is_dir() {
+                            entries.push(lazecode_core::DeletedEntrySnapshot {
+                                abs_path: target.clone(),
+                                rel_path: history_store.rel_path(target),
+                                is_dir: true,
+                                bytes: None,
+                                was_open_tab: false,
+                                cursor_line: 0,
+                                cursor_col: 0,
+                            });
+                            let mut stack = vec![target.clone()];
+                            while let Some(dir) = stack.pop() {
+                                if let Ok(rd) = std::fs::read_dir(&dir) {
+                                    for entry in rd.flatten() {
+                                        let child = entry.path();
+                                        if child.file_name().is_some_and(|n| n == ".git") {
+                                            continue;
+                                        }
+                                        if child.is_dir() {
+                                            entries.push(lazecode_core::DeletedEntrySnapshot {
+                                                abs_path: child.clone(),
+                                                rel_path: history_store.rel_path(&child),
+                                                is_dir: true,
+                                                bytes: None,
+                                                was_open_tab: false,
+                                                cursor_line: 0,
+                                                cursor_col: 0,
+                                            });
+                                            stack.push(child);
+                                        } else {
+                                            let canon = lazecode_core::settings::canonical(&child);
+                                            let bytes = dirty_map
+                                                .get(&canon)
+                                                .cloned()
+                                                .or_else(|| {
+                                                    lazecode_core::LocalHistoryStore::capture_disk_path(
+                                                        &child,
+                                                    )
+                                                    .1
+                                                });
+                                            let cursor = open_tabs.get(&canon).copied();
+                                            entries.push(lazecode_core::DeletedEntrySnapshot {
+                                                abs_path: child.clone(),
+                                                rel_path: history_store.rel_path(&child),
+                                                is_dir: false,
+                                                bytes,
+                                                was_open_tab: cursor.is_some(),
+                                                cursor_line: cursor.map_or(0, |(l, _)| l),
+                                                cursor_col: cursor.map_or(0, |(_, c)| c),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let canon = lazecode_core::settings::canonical(target);
+                            let bytes = dirty_map.get(&canon).cloned().or_else(|| {
+                                lazecode_core::LocalHistoryStore::capture_disk_path(target).1
+                            });
+                            let cursor = open_tabs.get(&canon).copied();
+                            entries.push(lazecode_core::DeletedEntrySnapshot {
+                                abs_path: target.clone(),
+                                rel_path: history_store.rel_path(target),
+                                is_dir: false,
+                                bytes,
+                                was_open_tab: cursor.is_some(),
+                                cursor_line: cursor.map_or(0, |(l, _)| l),
+                                cursor_col: cursor.map_or(0, |(_, c)| c),
+                            });
+                        }
+                        deleted_items.push(lazecode_core::DeletedSnapshot {
+                            abs_path: target.clone(),
+                            is_dir: target.is_dir(),
+                            entries,
+                        });
+                    }
                     let count = paths.len();
                     let result = lazecode_fs::move_all_to_trash(&targets);
-                    let (deleted_paths, failed, message) = match result {
+                    let (abs_paths, items, lh_id, failed, message) = match result {
                         Ok(()) => {
+                            let lh_id = history_store
+                                .record(
+                                    lazecode_core::HistoryActionKind::Delete,
+                                    format!("{count} item(s)"),
+                                    pending_hist,
+                                )
+                                .ok()
+                                .flatten();
                             let msg = if count == 1 {
                                 let name = paths[0].rsplit('/').next().unwrap_or(&paths[0]);
                                 if zh {
-                                    format!("已删除 {name}（已移入废纸篓）")
+                                    format!("已删除 {name}（已移入废纸篓，可按 ⌘Z 撤销）")
                                 } else {
-                                    format!("Deleted {name} (moved to the trash)")
+                                    format!("Deleted {name} (moved to the trash, ⌘Z to undo)")
                                 }
                             } else if zh {
-                                format!("已删除 {count} 个文件（已移入废纸篓）")
+                                format!("已删除 {count} 个文件（已移入废纸篓，可按 ⌘Z 撤销）")
                             } else {
-                                format!("Deleted {count} files (moved to the trash)")
+                                format!("Deleted {count} files (moved to the trash, ⌘Z to undo)")
                             };
-                            (paths, Vec::new(), msg)
+                            (targets, deleted_items, lh_id, Vec::new(), msg)
                         }
                         Err(err) => (
                             Vec::new(),
+                            Vec::new(),
+                            None,
                             vec![err.to_string()],
                             if zh {
                                 format!("删除失败：{err}")
@@ -2346,9 +2455,11 @@ impl JobQueue {
                             },
                         ),
                     };
-                    JobResult::Discarded {
+                    JobResult::UntrackedDeleted {
                         root,
-                        paths: deleted_paths,
+                        abs_paths,
+                        deleted_items: items,
+                        local_history_id: lh_id,
                         failed,
                         message,
                     }
@@ -2360,13 +2471,57 @@ impl JobQueue {
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
                     .unwrap_or_default();
+                let history_store = model.local_history_for(&root);
+                let dirty_map = model.dirty_bytes_by_path();
+                let added_or_untracked: std::collections::HashSet<String> = model
+                    .active_project()
+                    .and_then(|p| p.active_git())
+                    .map(|git| {
+                        git.changes
+                            .iter()
+                            .filter(|c| {
+                                c.untracked
+                                    || c.staged == Some(lazecode_git::ChangeKind::Added)
+                            })
+                            .map(|c| c.path.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let paths = paths.clone();
                 self.spawn("discard", format!("disc:{root:?}:{paths:?}"), move || {
+                    // Snapshot pre-discard changes into Local History BEFORE touching disk.
+                    let mut pre_discard_hist = Vec::new();
+                    for path in &paths {
+                        let abs = root.join(path);
+                        if abs.exists() {
+                            pre_discard_hist.extend(history_store.collect_tree_changes(
+                                &abs,
+                                true,
+                                &dirty_map,
+                            ));
+                        }
+                    }
+                    if !pre_discard_hist.is_empty() {
+                        let _ = history_store.record(
+                            lazecode_core::HistoryActionKind::BeforeDiscard,
+                            format!("{} item(s)", paths.len()),
+                            pre_discard_hist,
+                        );
+                    }
+
                     // Roll back per file: a failure on one path must not
                     // suppress the successful subset or hide the failed paths.
                     let mut discarded = Vec::new();
                     let mut failed = Vec::new();
                     for path in &paths {
+                        // Move staged-added / untracked files to Trash instead of permanently
+                        // unlinking them (when Trash succeeds); discard_file_changes cleans index.
+                        if added_or_untracked.contains(path) {
+                            let abs = root.join(path);
+                            if abs.exists() {
+                                let _ = lazecode_fs::move_to_trash(&abs);
+                            }
+                        }
                         match lazecode_git::discard_file_changes(&root, path) {
                             Ok(()) => discarded.push(path.clone()),
                             Err(err) => failed.push(format!("{path}: {err}")),
@@ -2375,9 +2530,9 @@ impl JobQueue {
                     let count = discarded.len();
                     let message = if failed.is_empty() {
                         if zh {
-                            format!("已放弃 {count} 个文件的更改")
+                            format!("已放弃 {count} 个文件的更改（已在本地历史保留快照）")
                         } else {
-                            format!("Discarded changes in {count} files")
+                            format!("Discarded changes in {count} files (saved in Local History)")
                         }
                     } else if zh {
                         format!(
@@ -2574,6 +2729,7 @@ impl JobQueue {
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
                     .unwrap_or_default();
+                let mut open_snapshots: Vec<lazecode_core::MultiFileEditSnapshot> = Vec::new();
                 let mut changed = 0usize;
                 let mut disk_edits = Vec::new();
                 for (path, edits) in edit.files {
@@ -2585,7 +2741,21 @@ impl JobQueue {
                         for tab in &mut project.tabs {
                             if let lazecode_core::TabKind::File(file) = &mut tab.kind {
                                 if file.doc.path == path {
+                                    let before_text = file.doc.text();
+                                    let encoding = file.doc.encoding;
+                                    let eol = file.doc.eol;
+                                    let had_bom = file.doc.had_bom;
                                     if file.doc.apply_text_edits(&edits) {
+                                        let after_text = file.doc.text();
+                                        open_snapshots.push(lazecode_core::MultiFileEditSnapshot {
+                                            path: file.doc.path.clone(),
+                                            before_text,
+                                            after_text,
+                                            wrote_disk: false,
+                                            encoding,
+                                            eol,
+                                            had_bom,
+                                        });
                                         applied = true;
                                         changed += 1;
                                     }
@@ -2601,8 +2771,19 @@ impl JobQueue {
                         disk_edits.push((path, edits));
                     }
                 }
+                let label = if zh {
+                    "符号重命名".to_string()
+                } else {
+                    "Symbol Rename".to_string()
+                };
                 if disk_edits.is_empty() {
                     if changed > 0 {
+                        model.record_multi_file_edit(
+                            &active_root,
+                            lazecode_core::HistoryActionKind::LspRename,
+                            label,
+                            open_snapshots,
+                        );
                         let message = if zh {
                             format!("已更新 {changed} 个文件")
                         } else {
@@ -2619,6 +2800,7 @@ impl JobQueue {
                     self.spawn("workspace-edit", key, move || {
                         let mut disk_changed = 0usize;
                         let mut failed: Vec<String> = Vec::new();
+                        let mut all_snapshots = open_snapshots;
                         for (path, edits) in disk_edits {
                             // Not open: apply to the file on disk, preserving its
                             // encoding, EOL style and BOM.
@@ -2635,6 +2817,17 @@ impl JobQueue {
                                             ) {
                                                 failed.push(format!("{}: {error}", path.display()));
                                             } else {
+                                                all_snapshots.push(
+                                                    lazecode_core::MultiFileEditSnapshot {
+                                                        path: path.clone(),
+                                                        before_text: file.text,
+                                                        after_text: text,
+                                                        wrote_disk: true,
+                                                        encoding: file.encoding,
+                                                        eol: file.eol,
+                                                        had_bom: file.had_bom,
+                                                    },
+                                                );
                                                 disk_changed += 1;
                                             }
                                         }
@@ -2669,13 +2862,15 @@ impl JobQueue {
                         } else {
                             "No files changed".to_string()
                         };
-                        JobResult::OpDone {
+                        JobResult::MultiFileEditDone {
                             root: active_root,
+                            history_kind: lazecode_core::HistoryActionKind::LspRename,
+                            label,
+                            files: all_snapshots,
                             message,
                             ok,
                             refresh: disk_changed > 0,
-                            reload_files: false,
-                            clear_commit_message: false,
+                            sync_open_buffers: false,
                         }
                     });
                 }
@@ -3064,6 +3259,12 @@ impl JobQueue {
                 root,
             } => {
                 let zh = model.settings.language.is_zh();
+                let history_store = (!cached && reverse).then(|| model.local_history_for(&root));
+                let dirty_map = if history_store.is_some() {
+                    model.dirty_bytes_by_path()
+                } else {
+                    std::collections::HashMap::new()
+                };
                 self.spawn(
                     "apply-patch",
                     format!(
@@ -3072,6 +3273,26 @@ impl JobQueue {
                         payload_hash(&(&patch, cached, reverse))
                     ),
                     move || {
+                        if let Some(store) = &history_store {
+                            let mut changes = Vec::new();
+                            for rel in patch_target_paths(&patch) {
+                                let abs = root.join(&rel);
+                                if abs.exists() {
+                                    changes.extend(store.collect_tree_changes(
+                                        &abs,
+                                        true,
+                                        &dirty_map,
+                                    ));
+                                }
+                            }
+                            if !changes.is_empty() {
+                                let _ = store.record(
+                                    lazecode_core::HistoryActionKind::BeforeRollback,
+                                    "Hunk Rollback",
+                                    changes,
+                                );
+                            }
+                        }
                         let result = lazecode_git::apply_patch(&root, &patch, cached, reverse);
                         match result {
                             Ok(()) => JobResult::OpDone {
@@ -3726,40 +3947,76 @@ impl JobQueue {
                     let root = project.active_root().to_path_buf();
                     let key = replace_key(&root, &query, &replacement, &format!("{options:?}"));
                     self.spawn("replace-in-files", key, move || {
-                        let result = lazecode_fs::replace_in_files(
+                        let label = if zh {
+                            format!("全局替换：{query} → {replacement}")
+                        } else {
+                            format!("Replace in Files: {query} -> {replacement}")
+                        };
+                        match lazecode_fs::replace_in_files_detailed(
                             &root,
                             &query,
                             &replacement,
                             &options,
                             None,
-                        );
-                        let (msg, ok) = match result {
-                            Ok(count) => (
-                                if zh {
-                                    format!("已完成全局替换：修改了 {count} 处匹配")
+                        ) {
+                            Ok((count, details)) => {
+                                let files: Vec<lazecode_core::MultiFileEditSnapshot> = details
+                                    .into_iter()
+                                    .map(|d| lazecode_core::MultiFileEditSnapshot {
+                                        path: d.path,
+                                        before_text: d.before_text,
+                                        after_text: d.after_text,
+                                        wrote_disk: true,
+                                        encoding: None,
+                                        eol: d.eol,
+                                        had_bom: false,
+                                    })
+                                    .collect();
+                                let msg = if zh {
+                                    format!(
+                                        "已完成全局替换：修改了 {count} 处匹配（可在操作历史中撤销）"
+                                    )
                                 } else {
-                                    format!("Replaced {count} occurrences across project")
-                                },
-                                true,
-                            ),
-                            Err(err) => (err.to_string(), false),
-                        };
-                        JobResult::OpDone {
-                            root,
-                            message: msg,
-                            ok,
-                            refresh: true,
-                            reload_files: true,
-                            clear_commit_message: false,
+                                    format!(
+                                        "Replaced {count} occurrences across project (undoable)"
+                                    )
+                                };
+                                JobResult::MultiFileEditDone {
+                                    root,
+                                    history_kind: lazecode_core::HistoryActionKind::ReplaceInFiles,
+                                    label,
+                                    files,
+                                    message: msg,
+                                    ok: true,
+                                    refresh: true,
+                                    sync_open_buffers: true,
+                                }
+                            }
+                            Err(err) => JobResult::MultiFileEditDone {
+                                root,
+                                history_kind: lazecode_core::HistoryActionKind::ReplaceInFiles,
+                                label,
+                                files: Vec::new(),
+                                message: err.to_string(),
+                                ok: false,
+                                refresh: false,
+                                sync_open_buffers: false,
+                            },
                         }
                     });
                 }
             }
             Command::SaveTab(id) => {
+                let Some(root) = model
+                    .active_project()
+                    .map(|p| p.active_root().to_path_buf())
+                else {
+                    return;
+                };
+                let history_store = model.local_history_for(&root);
                 let Some(project) = model.active_project_mut() else {
                     return;
                 };
-                let root = project.active_root().to_path_buf();
                 let Some(tab) = project.tab_mut_by_id(id) else {
                     return;
                 };
@@ -3790,7 +4047,7 @@ impl JobQueue {
                 }
                 let path = file.doc.path.clone();
                 let stamp = Self::disk_stamp(&path);
-                self.queue_save(
+                self.queue_save_with_history(
                     root,
                     path,
                     file.doc.text(),
@@ -3799,6 +4056,7 @@ impl JobQueue {
                     file.doc.had_bom,
                     file.doc.revision,
                     stamp,
+                    Some(history_store),
                 );
             }
             Command::SaveAll => {
@@ -4050,6 +4308,80 @@ impl JobQueue {
                     );
                 }
             }
+            Command::WorkspaceUndo => match model.undo_workspace_operation() {
+                Ok(msg) => model.toast(msg, ToastKind::Success),
+                Err(err) => model.toast(err, ToastKind::Warning),
+            },
+            Command::WorkspaceRedo => match model.redo_workspace_operation() {
+                Ok(msg) => model.toast(msg, ToastKind::Success),
+                Err(err) => model.toast(err, ToastKind::Warning),
+            },
+            Command::ReopenClosedTab => match model.reopen_last_closed_tab() {
+                Ok(id) => {
+                    model.ui.reveal_editor_area();
+                    runtime.set_editor_focus(id);
+                    runtime.focus_list_region(
+                        model,
+                        lazecode_ui::runtime::ActiveListRegion::Editor,
+                    );
+                }
+                Err(err) => model.toast(err, ToastKind::Info),
+            },
+            Command::RestoreLocalHistory {
+                root,
+                entry_id,
+                rel_path,
+                before_side,
+            } => {
+                let store = model.local_history_for(&root);
+                let side = if before_side {
+                    lazecode_core::SnapshotSide::Before
+                } else {
+                    lazecode_core::SnapshotSide::After
+                };
+                match store.restore_change(entry_id, &rel_path, side) {
+                    Ok(abs_path) => {
+                        let canon = lazecode_core::settings::canonical(&abs_path);
+                        let zh = model.settings.language.is_zh();
+                        if abs_path.is_file() {
+                            for project in &mut model.projects {
+                                for tab in &mut project.tabs {
+                                    if let TabKind::File(file) = &mut tab.kind {
+                                        if lazecode_core::settings::canonical(&file.doc.path) == canon
+                                        {
+                                            // Unsaved edits are not on disk; reloading
+                                            // would drop them and clear undo. Leave such
+                                            // buffers to the user, matching the watcher.
+                                            if file.doc.dirty {
+                                                continue;
+                                            }
+                                            let _ = file.doc.reload();
+                                            file.stamp_disk();
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !abs_path.exists() {
+                            model.close_tabs_under_paths(std::slice::from_ref(&abs_path));
+                            model.settle_single_files_workspace();
+                        }
+                        let settings = model.settings.clone();
+                        if let Some(project) = model.project_mut_for_git_root(&root) {
+                            project.reload_tree(&settings);
+                        }
+                        model.queue(Command::ReloadGit);
+                        model.toast(
+                            if zh {
+                                format!("已从本地历史恢复 {rel_path}")
+                            } else {
+                                format!("Restored {rel_path} from Local History")
+                            },
+                            ToastKind::Success,
+                        );
+                    }
+                    Err(err) => model.toast(err.to_string(), ToastKind::Error),
+                }
+            }
             Command::SaveWorkspace => model.save_workspace(),
             Command::Quit => model.should_quit = true,
         }
@@ -4098,6 +4430,22 @@ impl JobQueue {
             }
         });
     }
+}
+
+fn patch_target_paths(patch: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in patch.lines() {
+        if let Some(rest) = line
+            .strip_prefix("+++ b/")
+            .or_else(|| line.strip_prefix("--- a/"))
+        {
+            let trimmed = rest.trim();
+            if trimmed != "/dev/null" && !trimmed.is_empty() && !paths.iter().any(|p| p == trimmed) {
+                paths.push(trimmed.to_string());
+            }
+        }
+    }
+    paths
 }
 
 #[cfg(test)]

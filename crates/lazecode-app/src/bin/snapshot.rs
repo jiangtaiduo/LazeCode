@@ -576,7 +576,9 @@ fn main() -> anyhow::Result<()> {
                     commit("fedcba9876543210", "fix(git): keep merge base", "Bo"),
                 ],
                 status: None,
-                ui: Box::new(lazecode_ui::runtime::PushDialogUi::with_target("feat-expert-mode".to_string())),
+                ui: Box::new(lazecode_ui::runtime::PushDialogUi::with_target(
+                    "feat-expert-mode".to_string(),
+                )),
             };
         }
         "pull_dialog" => {

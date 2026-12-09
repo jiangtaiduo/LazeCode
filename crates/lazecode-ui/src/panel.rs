@@ -130,7 +130,7 @@ pub fn draw_terminal_dock(
             .map(|tab| {
                 (
                     tab.id,
-                    crate::widgets::tab_label(&tab.title()),
+                    crate::widgets::tab_label(tab.title()),
                     tab.title().to_string(),
                     tab.active_pane,
                     Some(tab.id) == active_tab_id,
@@ -478,8 +478,7 @@ pub fn draw_terminal_dock(
     );
     // Overlays own the keyboard; don't feed their keystrokes to the shell.
     let overlays_open = rt.blocks_input(model);
-    let cursor_blocked =
-        overlays_open || rt.tree_submenu.is_some() || rt.branch_submenu.is_some();
+    let cursor_blocked = overlays_open || rt.tree_submenu.is_some() || rt.branch_submenu.is_some();
     let font_size = model.settings.terminal.font_size;
     let project = &mut model.projects[index];
     let Some(tab_id) = project.active_worktree().active_tab_id() else {

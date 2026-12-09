@@ -676,7 +676,9 @@ impl LocalHistoryStore {
                 .changes
                 .iter()
                 .find(|c| c.rel_path == rel_path)
-                .ok_or_else(|| anyhow::anyhow!("Path {rel_path} not in history entry #{entry_id}"))?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Path {rel_path} not in history entry #{entry_id}")
+                })?;
             let state = match side {
                 SnapshotSide::Before => change.before.clone(),
                 SnapshotSide::After => change.after.clone(),
@@ -781,10 +783,7 @@ impl LocalHistoryStore {
             );
         }
         if to_abs.exists() {
-            anyhow::bail!(
-                "Cannot restore; path already exists: {}",
-                to_abs.display()
-            );
+            anyhow::bail!("Cannot restore; path already exists: {}", to_abs.display());
         }
         if let Some(parent) = to_abs.parent() {
             std::fs::create_dir_all(parent)?;

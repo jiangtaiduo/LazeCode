@@ -215,11 +215,8 @@ fn change_menu_items(
         display_name: first.rsplit('/').next().unwrap_or(&first).to_string(),
         all_lists: all_lists.clone(),
     };
-    let ignored: std::collections::HashSet<String> = project
-        .ignored_files()
-        .iter()
-        .cloned()
-        .collect();
+    let ignored: std::collections::HashSet<String> =
+        project.ignored_files().iter().cloned().collect();
     let conflicted = project
         .conflicts
         .iter()

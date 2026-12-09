@@ -57,7 +57,9 @@ pub(super) fn handle_input(
                 // egui-winit maps Cmd+C to `Event::Copy` instead of a
                 // `Key::C` event, so copying must happen here.
                 if let Some(sel) = selection {
-                    let text = selection_text(snapshot, sel);
+                    // The session reads hot + cold rows by stable id, so a
+                    // selection keeps every row even after scrolling.
+                    let text = session.selection_text(sel.start, sel.end);
                     if !text.is_empty() {
                         ui.ctx().copy_text(text);
                     }
@@ -212,7 +214,7 @@ pub(super) fn clear_selection_on_click(selection: &mut Option<TermSelection>, cl
 /// This keeps a plain click from painting a one-cell block.
 pub(super) fn selection_bounds(
     selection: Option<&TermSelection>,
-) -> Option<((i32, usize), (i32, usize))> {
+) -> Option<((i64, usize), (i64, usize))> {
     let (start, end) = selection?.normalised();
     (start != end).then_some((start, end))
 }
@@ -223,14 +225,17 @@ pub(super) fn selection_text(snapshot: &Snapshot, selection: &TermSelection) -> 
         return String::new();
     };
     let mut out = String::new();
-    for line in start_line..=end_line {
-        let row = line - snapshot.absolute_line(0);
+    for id in start_line..=end_line {
+        // `line_for_id` passes legacy negative coordinates through, so both
+        // stable ids and older viewport-relative selections map correctly.
+        let line = snapshot.line_for_id(id);
+        let row = line - snapshot.absolute_line(0) as i64;
         if row < 0 || row as usize >= snapshot.rows {
             continue;
         }
         let row = row as usize;
-        let first = if line == start_line { start_col } else { 0 };
-        let last = if line == end_line {
+        let first = if id == start_line { start_col } else { 0 };
+        let last = if id == end_line {
             (end_col + 1).min(snapshot.cols)
         } else {
             snapshot.cols
@@ -248,7 +253,7 @@ pub(super) fn selection_text(snapshot: &Snapshot, selection: &TermSelection) -> 
             }
         }
         out.push_str(text.trim_end());
-        if line != end_line {
+        if id != end_line {
             out.push('\n');
         }
     }

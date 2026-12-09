@@ -17,8 +17,11 @@ use crate::{discover, Result};
 
 pub(crate) fn write_upstream(repo: &gix::Repository, branch: &str, remote: &str) -> Result<()> {
     let path = repo.common_dir().join("config");
-    let mut config =
-        gix::config::File::from_path_no_includes(path.clone(), gix::config::Source::Local)?;
+    let mut config = if path.exists() {
+        gix::config::File::from_path_no_includes(path.clone(), gix::config::Source::Local)?
+    } else {
+        gix::config::File::default()
+    };
     config.set_raw_value_by(
         "branch",
         Some(gix::bstr::BStr::new(branch)),

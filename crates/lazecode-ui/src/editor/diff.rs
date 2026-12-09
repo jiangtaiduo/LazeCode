@@ -576,18 +576,14 @@ pub(super) fn draw_diff(
                 let short: String = commit.chars().take(8).collect();
                 (format!("{short}^"), short)
             }
-            DiffSource::CompareCommits { from, to, .. } => (
-                from.chars().take(8).collect(),
-                to.chars().take(8).collect(),
-            ),
+            DiffSource::CompareCommits { from, to, .. } => {
+                (from.chars().take(8).collect(), to.chars().take(8).collect())
+            }
             DiffSource::CompareWithLocal { commit, .. } => (
                 commit.chars().take(8).collect(),
                 crate::tr!(model, "Local", "本地").to_string(),
             ),
-            DiffSource::Stash { stash, .. } => (
-                "HEAD".to_string(),
-                stash.clone(),
-            ),
+            DiffSource::Stash { stash, .. } => ("HEAD".to_string(), stash.clone()),
             DiffSource::StashBeforeLocal { .. } => (
                 crate::tr!(model, "Before", "更改前").to_string(),
                 crate::tr!(model, "Working Tree", "工作区").to_string(),
@@ -775,12 +771,10 @@ pub(super) fn draw_diff(
                 stash: stash.clone(),
                 path: target,
             }),
-            DiffSource::StashBeforeLocal { stash, .. } => {
-                Some(Command::OpenStashBeforeLocalDiff {
-                    stash: stash.clone(),
-                    path: target,
-                })
-            }
+            DiffSource::StashBeforeLocal { stash, .. } => Some(Command::OpenStashBeforeLocalDiff {
+                stash: stash.clone(),
+                path: target,
+            }),
             _ => None,
         };
         if let Some(cmd) = cmd {

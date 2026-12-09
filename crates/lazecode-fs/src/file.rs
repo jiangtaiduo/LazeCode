@@ -98,7 +98,15 @@ pub fn read_text_file_with_limit(path: &Path, limit: u64) -> Result<TextFile> {
         path: path.to_path_buf(),
         source,
     })?;
+    decode_text_bytes(path, &bytes)
+}
 
+/// Decode already-read file bytes into an editable [`TextFile`].
+///
+/// Search needs to inspect raw bytes (for rollback) while replacing decoded
+/// text, so the byte-level detection lives here instead of only inside the
+/// whole-file reader. The same binary and BOM rules apply.
+pub(crate) fn decode_text_bytes(path: &Path, bytes: &[u8]) -> Result<TextFile> {
     let has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
     let has_utf32_bom = bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
         || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]);
@@ -123,7 +131,7 @@ pub fn read_text_file_with_limit(path: &Path, limit: u64) -> Result<TextFile> {
         let (cow, _, had_errors) = encoding_rs::UTF_8.decode(&bytes[3..]);
         (true, None, cow.into_owned(), had_errors)
     } else if has_utf16_bom && bytes.starts_with(&[0xFF, 0xFE]) {
-        let (cow, _, had_errors) = encoding_rs::UTF_16LE.decode(&bytes);
+        let (cow, _, had_errors) = encoding_rs::UTF_16LE.decode(bytes);
         (
             true,
             Some(encoding_rs::UTF_16LE),
@@ -131,20 +139,20 @@ pub fn read_text_file_with_limit(path: &Path, limit: u64) -> Result<TextFile> {
             had_errors,
         )
     } else if has_utf16_bom && bytes.starts_with(&[0xFE, 0xFF]) {
-        let (cow, _, had_errors) = encoding_rs::UTF_16BE.decode(&bytes);
+        let (cow, _, had_errors) = encoding_rs::UTF_16BE.decode(bytes);
         (
             true,
             Some(encoding_rs::UTF_16BE),
             cow.into_owned(),
             had_errors,
         )
-    } else if let Ok(text) = std::str::from_utf8(&bytes) {
+    } else if let Ok(text) = std::str::from_utf8(bytes) {
         (false, None, text.to_string(), false)
     } else {
         let mut detector = chardetng::EncodingDetector::new();
-        detector.feed(&bytes, true);
+        detector.feed(bytes, true);
         let encoding = detector.guess(None, true);
-        let (cow, _, had_errors) = encoding.decode(&bytes);
+        let (cow, _, had_errors) = encoding.decode(bytes);
         (false, Some(encoding), cow.into_owned(), had_errors)
     };
 
@@ -349,9 +357,45 @@ fn sync_dir(dir: &Path) {
     }
 }
 
-/// Write bytes through a sibling temporary file + fsync + rename so a crash
-/// never leaves a partially written file.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// A sibling temporary file that is fully written and flushed but not yet
+/// renamed over its target. Transactions prepare every write first, then
+/// commit them in order, so a failure while preparing leaves the tree
+/// untouched. Dropping an uncommitted write removes the temporary file.
+pub(crate) struct PreparedWrite {
+    tmp: PathBuf,
+    target: PathBuf,
+    committed: bool,
+}
+
+impl PreparedWrite {
+    /// Rename the prepared bytes over the target and flush the directory.
+    pub(crate) fn commit(mut self) -> Result<()> {
+        let dir = self
+            .target
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        std::fs::rename(&self.tmp, &self.target).map_err(|source| FsError::Write {
+            path: self.target.clone(),
+            source,
+        })?;
+        self.committed = true;
+        sync_dir(&dir);
+        Ok(())
+    }
+}
+
+impl Drop for PreparedWrite {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// Write bytes to a sibling temporary file and make them durable without
+/// touching the target yet.
+pub(crate) fn prepare_write(path: &Path, bytes: &[u8]) -> Result<PreparedWrite> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
@@ -401,17 +445,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         if let Ok(metadata) = std::fs::metadata(path) {
             let _ = std::fs::set_permissions(&tmp, metadata.permissions());
         }
-        std::fs::rename(&tmp, path).map_err(|source| FsError::Write {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        sync_dir(dir);
         Ok(())
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    match result {
+        Ok(()) => Ok(PreparedWrite {
+            tmp,
+            target: path.to_path_buf(),
+            committed: false,
+        }),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(err)
+        }
     }
-    result
+}
+
+/// Write bytes through a sibling temporary file + fsync + rename so a crash
+/// never leaves a partially written file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    prepare_write(path, bytes)?.commit()
 }
 
 /// Atomic write with git's lock-file protocol: create `<path>.lock`
@@ -478,31 +530,87 @@ pub fn move_to_trash(path: &Path) -> Result<()> {
     })
 }
 
-/// Move many files or directories to the system trash in one batch.
-/// On macOS, multi-item batches use `NSFileManager` directly so large
-/// selections never trip Finder AppleScript argument limits.
+/// Move many files or directories to the system trash.
+///
+/// A batch can partially succeed; callers that record undo snapshots should
+/// use [`move_all_to_trash_detailed`] so every path that actually reached the
+/// trash is recorded. This wrapper keeps the historical all-or-error shape.
 pub fn move_all_to_trash(paths: &[std::path::PathBuf]) -> Result<()> {
-    if paths.is_empty() {
-        return Ok(());
+    for (_, outcome) in move_all_to_trash_detailed(paths) {
+        outcome?;
     }
-    if paths.len() == 1 {
-        return move_to_trash(&paths[0]);
-    }
-    let mut ctx = trash::TrashContext::default();
-    #[cfg(target_os = "macos")]
-    {
-        use trash::macos::{DeleteMethod, TrashContextExtMacos};
-        ctx.set_delete_method(DeleteMethod::NsFileManager);
-    }
-    ctx.delete_all(paths).map_err(|err| FsError::Write {
-        path: paths[0].clone(),
-        source: std::io::Error::other(err.to_string()),
-    })
+    Ok(())
+}
+
+/// Move each path to the system trash and report the outcome per path.
+///
+/// Paths are deleted one at a time so a failure on one item cannot hide the
+/// fact that earlier items were already trashed. Callers can therefore record
+/// a snapshot for exactly the successes.
+pub fn move_all_to_trash_detailed(
+    paths: &[std::path::PathBuf],
+) -> Vec<(std::path::PathBuf, Result<()>)> {
+    move_all_to_trash_with(paths, move_to_trash)
+}
+
+fn move_all_to_trash_with(
+    paths: &[std::path::PathBuf],
+    mut mover: impl FnMut(&Path) -> Result<()>,
+) -> Vec<(std::path::PathBuf, Result<()>)> {
+    paths
+        .iter()
+        .map(|path| (path.clone(), mover(path)))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trash_reports_per_path_outcomes_when_one_fails() {
+        let first = PathBuf::from("/tmp/lazecode-trash-first");
+        let second = PathBuf::from("/tmp/lazecode-trash-second");
+        let mut call = 0usize;
+        let outcomes = move_all_to_trash_with(&[first.clone(), second.clone()], |path| {
+            call += 1;
+            if call == 2 {
+                Err(FsError::Write {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::other("simulated failure"),
+                })
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes[0].1.is_ok(), "first path reached the trash");
+        assert!(
+            outcomes[1].1.is_err(),
+            "second path must report its failure"
+        );
+        assert_eq!(outcomes[0].0, first);
+        assert_eq!(outcomes[1].0, second);
+    }
+
+    #[test]
+    fn dropping_a_prepared_write_leaves_the_target_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"old").unwrap();
+        {
+            let prepared = prepare_write(&path, b"new").unwrap();
+            drop(prepared);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        // No temporary sibling survives a dropped preparation.
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".laze-"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
 
     #[test]
     fn locked_write_honors_an_existing_lock() {

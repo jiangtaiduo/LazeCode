@@ -120,8 +120,8 @@ pub(super) fn draw_find(
         }
     }
     let count = rt.find.matches.len();
-    let enter_step = (response.has_focus() || response.lost_focus())
-        && ui.input(|i| i.key_pressed(Key::Enter));
+    let enter_step =
+        (response.has_focus() || response.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
     if enter_step {
         if count > 0 {
             let shift = ui.input(|i| i.modifiers.shift);

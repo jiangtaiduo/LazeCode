@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use lazecode_fs::SearchHit;
@@ -60,6 +62,27 @@ pub struct PaletteState {
     pub opened_frame: u64,
     /// Query represented by `selected`; a new query starts at the first row.
     pub last_query: String,
+    /// Last built item list. Sharing via `Rc` lets the draw loop keep using it
+    /// after `execute` mutably borrows the runtime.
+    pub cache: Option<PaletteBuildCache>,
+    /// Flat file list for repositories whose explorer tree was truncated.
+    pub file_index: Option<PaletteFileIndex>,
+}
+
+/// Background flat index for palette fuzzy search when the explorer's bounded
+/// tree (20k entries) cannot represent the repository.
+pub struct PaletteFileIndex {
+    pub root: PathBuf,
+    pub generation: u64,
+    pub paths: Option<Rc<Vec<PathBuf>>>,
+    pub rx: Option<Receiver<Vec<PathBuf>>>,
+    pub refresh_at: Instant,
+}
+
+/// Cached palette rows plus the model/query fingerprint they were built for.
+pub struct PaletteBuildCache {
+    pub key: String,
+    pub items: Rc<Vec<PaletteItem>>,
 }
 
 #[derive(Default)]
@@ -161,7 +184,10 @@ pub enum PaletteAction {
     ShelvedChanges,
     About,
     SwitchProject(usize),
-    SwitchWorktree { project: usize, name: String },
+    SwitchWorktree {
+        project: usize,
+        name: String,
+    },
     CloneRepo,
     StashManager,
     ShelfManager,

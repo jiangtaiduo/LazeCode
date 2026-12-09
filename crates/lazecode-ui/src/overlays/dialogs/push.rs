@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
-use egui::{Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2};
+use egui::{
+    Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
+};
 use lazecode_core::{AppModel, Command, PushTagsMode, ToastKind};
 
 use crate::icons::{paint as paint_icon, Icon};
@@ -204,8 +206,7 @@ fn spawn_files_load(
     push_ui.in_flight.insert(flight_key);
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let result =
-            lazecode_git::commits_files(&root, &commits).map_err(|err| err.to_string());
+        let result = lazecode_git::commits_files(&root, &commits).map_err(|err| err.to_string());
         let _ = tx.send(PushAsyncEvent::Files { key, result });
         ctx.request_repaint();
     });
@@ -370,7 +371,10 @@ fn open_diff_for_selection(
         });
     } else {
         let tip = active_commits[0].clone();
-        let oldest = active_commits.last().cloned().unwrap_or_else(|| tip.clone());
+        let oldest = active_commits
+            .last()
+            .cloned()
+            .unwrap_or_else(|| tip.clone());
         let base = model
             .active_project()
             .map(|proj| lazecode_git::commit_base_spec(proj.active_root(), &oldest))
@@ -498,25 +502,31 @@ pub(super) fn draw_push_dialog(
     }
     if split_drag.dragged() {
         let avail = (body.width() - splitter_w).max(1.0);
-        push_ui.split_ratio = (push_ui.split_ratio + split_drag.drag_delta().x / avail)
-            .clamp(0.28, 0.72);
+        push_ui.split_ratio =
+            (push_ui.split_ratio + split_drag.drag_delta().x / avail).clamp(0.28, 0.72);
     }
 
     // Active commit selection resolution (newest-first matching `pending`).
-    let active_commits: Vec<String> = if push_ui.header_selected || push_ui.selected_commits.is_empty()
-    {
-        pending.iter().map(|c| c.id.clone()).collect()
-    } else {
-        pending
-            .iter()
-            .filter(|c| push_ui.selected_commits.contains(&c.id))
-            .map(|c| c.id.clone())
-            .collect()
-    };
+    let active_commits: Vec<String> =
+        if push_ui.header_selected || push_ui.selected_commits.is_empty() {
+            pending.iter().map(|c| c.id.clone()).collect()
+        } else {
+            pending
+                .iter()
+                .filter(|c| push_ui.selected_commits.contains(&c.id))
+                .map(|c| c.id.clone())
+                .collect()
+        };
     let selection_key = active_commits.join(",");
     if !active_commits.is_empty() && !push_ui.files_cache.contains_key(&selection_key) {
         if let Some(root) = project_root.clone() {
-            spawn_files_load(ui.ctx(), push_ui, root, selection_key.clone(), active_commits.clone());
+            spawn_files_load(
+                ui.ctx(),
+                push_ui,
+                root,
+                selection_key.clone(),
+                active_commits.clone(),
+            );
         }
     }
     let current_files: Vec<lazecode_git::CompareFile> = push_ui
@@ -621,7 +631,11 @@ pub(super) fn draw_push_dialog(
             }
         );
         content_w = content_w.max(
-            text_width(ui.painter(), &target_label_preview, FontId::proportional(12.5)) + 48.0,
+            text_width(
+                ui.painter(),
+                &target_label_preview,
+                FontId::proportional(12.5),
+            ) + 48.0,
         );
         for commit in pending.iter() {
             let w = text_width(ui.painter(), &commit.message, FontId::proportional(12.0)) + 42.0;
@@ -678,16 +692,23 @@ pub(super) fn draw_push_dialog(
 
                 let arrow = " \u{2192} ";
                 let arrow_w = text_width(ui.painter(), arrow, font.clone());
-                ui.painter()
-                    .text(Pos2::new(x, cy), Align2::LEFT_CENTER, arrow, font.clone(), text_fg);
+                ui.painter().text(
+                    Pos2::new(x, cy),
+                    Align2::LEFT_CENTER,
+                    arrow,
+                    font.clone(),
+                    text_fg,
+                );
                 x += arrow_w;
 
                 let mut clicked_link = false;
                 if remotes.is_empty() {
                     let def_lbl = if zh { "配置远程" } else { "Define remote" };
                     let def_w = text_width(ui.painter(), def_lbl, font.clone());
-                    let def_rect =
-                        Rect::from_min_size(Pos2::new(x, head_row.top()), Vec2::new(def_w + 4.0, 24.0));
+                    let def_rect = Rect::from_min_size(
+                        Pos2::new(x, head_row.top()),
+                        Vec2::new(def_w + 4.0, 24.0),
+                    );
                     let def_resp = ui.interact(
                         def_rect,
                         ui.scope_id().with("push-define-remote"),
@@ -703,11 +724,8 @@ pub(super) fn draw_push_dialog(
                         font.clone(),
                         link_fg,
                     );
-                    ui.painter().hline(
-                        x..=(x + def_w),
-                        cy + 7.0,
-                        Stroke::new(1.0, link_fg),
-                    );
+                    ui.painter()
+                        .hline(x..=(x + def_w), cy + 7.0, Stroke::new(1.0, link_fg));
                     if def_resp.clicked() {
                         clicked_link = true;
                         open_remotes_dialog = true;
@@ -781,8 +799,7 @@ pub(super) fn draw_push_dialog(
                         }
                         clicked_link = true;
                     } else {
-                        let tgt_w =
-                            text_width(ui.painter(), &push_ui.target_branch, font.clone());
+                        let tgt_w = text_width(ui.painter(), &push_ui.target_branch, font.clone());
                         let tgt_rect = Rect::from_min_size(
                             Pos2::new(x - 2.0, head_row.top()),
                             Vec2::new(tgt_w + 4.0, 24.0),
@@ -837,16 +854,14 @@ pub(super) fn draw_push_dialog(
                             ui.allocate_exact_size(Vec2::new(content_w, ROW_H), Sense::click());
                         let is_sel = !push_ui.header_selected
                             && push_ui.selected_commits.contains(&commit.id);
-                        let sel_focused =
-                            is_sel && push_ui.focus_pane == PushFocusPane::Commits;
+                        let sel_focused = is_sel && push_ui.focus_pane == PushFocusPane::Commits;
                         if is_sel {
                             let bg = if sel_focused {
                                 p.jb_accent
                             } else {
                                 p.active.gamma_multiply(0.55)
                             };
-                            ui.painter()
-                                .rect_filled(row, egui::CornerRadius::ZERO, bg);
+                            ui.painter().rect_filled(row, egui::CornerRadius::ZERO, bg);
                         } else if resp.hovered() {
                             ui.painter()
                                 .rect_filled(row, egui::CornerRadius::ZERO, p.hover);
@@ -870,8 +885,10 @@ pub(super) fn draw_push_dialog(
                             let cmd_ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
                             let shift = ui.input(|i| i.modifiers.shift);
                             if cmd_ctrl {
-                                if let Some(pos) =
-                                    push_ui.selected_commits.iter().position(|id| id == &commit.id)
+                                if let Some(pos) = push_ui
+                                    .selected_commits
+                                    .iter()
+                                    .position(|id| id == &commit.id)
                                 {
                                     if push_ui.selected_commits.len() > 1 {
                                         push_ui.selected_commits.remove(pos);
@@ -895,10 +912,8 @@ pub(super) fn draw_push_dialog(
                                 } else {
                                     (cur, anchor)
                                 };
-                                push_ui.selected_commits = pending[lo..=hi]
-                                    .iter()
-                                    .map(|c| c.id.clone())
-                                    .collect();
+                                push_ui.selected_commits =
+                                    pending[lo..=hi].iter().map(|c| c.id.clone()).collect();
                             } else {
                                 push_ui.selected_commits = vec![commit.id.clone()];
                                 push_ui.anchor_commit = Some(commit.id.clone());
@@ -1047,7 +1062,8 @@ pub(super) fn draw_push_dialog(
     }
 
     // Toolbar right buttons: Expand All | Collapse All
-    let collapse_btn = Rect::from_min_size(Pos2::new(toolbar.right() - 26.0, ty), Vec2::splat(20.0));
+    let collapse_btn =
+        Rect::from_min_size(Pos2::new(toolbar.right() - 26.0, ty), Vec2::splat(20.0));
     let expand_btn = Rect::from_min_size(Pos2::new(toolbar.right() - 48.0, ty), Vec2::splat(20.0));
     if toolbar_icon_btn(
         ui,
@@ -1071,7 +1087,9 @@ pub(super) fn draw_push_dialog(
         has_dirs,
         crate::tr!(model, "Collapse All", "全部折叠"),
     ) {
-        push_ui.collapsed_dirs = all_compressed_dir_keys(&current_files).into_iter().collect();
+        push_ui.collapsed_dirs = all_compressed_dir_keys(&current_files)
+            .into_iter()
+            .collect();
     }
 
     // Keyboard shortcuts in right pane / dialog: Cmd+D & F4
@@ -1141,7 +1159,10 @@ pub(super) fn draw_push_dialog(
     };
 
     // Keyboard nav on file tree
-    if push_ui.focus_pane == PushFocusPane::Files && !file_rows.is_empty() && !push_ui.editing_target {
+    if push_ui.focus_pane == PushFocusPane::Files
+        && !file_rows.is_empty()
+        && !push_ui.editing_target
+    {
         let (up, down, left, right, enter) = ui.input(|i| {
             (
                 i.key_pressed(Key::ArrowUp),
@@ -1216,17 +1237,16 @@ pub(super) fn draw_push_dialog(
                             Vec2::new(tree_rect.width(), ROW_H),
                             Sense::click(),
                         );
-                        let is_sel = push_ui.selected_file.as_deref() == Some(row_item.key.as_str());
-                        let sel_focused =
-                            is_sel && push_ui.focus_pane == PushFocusPane::Files;
+                        let is_sel =
+                            push_ui.selected_file.as_deref() == Some(row_item.key.as_str());
+                        let sel_focused = is_sel && push_ui.focus_pane == PushFocusPane::Files;
                         if is_sel {
                             let bg = if sel_focused {
                                 p.jb_accent
                             } else {
                                 p.active.gamma_multiply(0.55)
                             };
-                            ui.painter()
-                                .rect_filled(row, egui::CornerRadius::ZERO, bg);
+                            ui.painter().rect_filled(row, egui::CornerRadius::ZERO, bg);
                         } else if resp.hovered() {
                             ui.painter()
                                 .rect_filled(row, egui::CornerRadius::ZERO, p.hover);
@@ -1239,7 +1259,11 @@ pub(super) fn draw_push_dialog(
                                 ui.painter(),
                                 Pos2::new(row.left() + indent + 4.0, row.center().y),
                                 open,
-                                if sel_focused { p.accent_on_fill } else { p.text3 },
+                                if sel_focused {
+                                    p.accent_on_fill
+                                } else {
+                                    p.text3
+                                },
                             );
                             paint_icon(
                                 ui.painter(),
@@ -1248,7 +1272,11 @@ pub(super) fn draw_push_dialog(
                                     Vec2::splat(13.0),
                                 ),
                                 Icon::Folder,
-                                if sel_focused { p.accent_on_fill } else { p.text3 },
+                                if sel_focused {
+                                    p.accent_on_fill
+                                } else {
+                                    p.text3
+                                },
                             );
                             let label_x = row.left() + indent + 28.0;
                             let font = FontId::proportional(12.5);
@@ -1258,7 +1286,11 @@ pub(super) fn draw_push_dialog(
                                 Align2::LEFT_CENTER,
                                 &row_item.label,
                                 font,
-                                if sel_focused { p.accent_on_fill } else { p.text },
+                                if sel_focused {
+                                    p.accent_on_fill
+                                } else {
+                                    p.text
+                                },
                             );
                             let count = if zh {
                                 format!("{} 个文件", row_item.count)
@@ -1388,16 +1420,16 @@ pub(super) fn draw_push_dialog(
                         }
                     });
             } else if let Some(err) = &push_ui.preview_error {
-                ui.label(
-                    egui::RichText::new(err)
-                        .color(p.rose)
-                        .size(11.0),
-                );
+                ui.label(egui::RichText::new(err).color(p.rose).size(11.0));
             } else {
                 ui.label(
-                    egui::RichText::new(crate::tr!(model, "Loading diff preview…", "正在加载差异预览…"))
-                        .color(p.text3)
-                        .size(11.0),
+                    egui::RichText::new(crate::tr!(
+                        model,
+                        "Loading diff preview…",
+                        "正在加载差异预览…"
+                    ))
+                    .color(p.text3)
+                    .size(11.0),
                 );
             }
         });
@@ -1519,10 +1551,7 @@ pub(super) fn draw_push_dialog(
     }
 
     // ---- Footer Bar ----
-    let footer = Rect::from_min_max(
-        Pos2::new(rect.left(), body.bottom()),
-        rect.max,
-    );
+    let footer = Rect::from_min_max(Pos2::new(rect.left(), body.bottom()), rect.max);
     ui.painter()
         .rect_filled(footer, egui::CornerRadius::ZERO, p.sidebar);
     ui.painter().hline(
@@ -1536,7 +1565,11 @@ pub(super) fn draw_push_dialog(
         Pos2::new(footer.left() + 26.0, footer.center().y),
         Vec2::splat(22.0),
     );
-    let help_resp = ui.interact(help_btn, ui.scope_id().with("push-help-btn"), Sense::click());
+    let help_resp = ui.interact(
+        help_btn,
+        ui.scope_id().with("push-help-btn"),
+        Sense::click(),
+    );
     ui.painter().circle_stroke(
         help_btn.center(),
         10.0,
@@ -1677,7 +1710,14 @@ pub(super) fn draw_push_dialog(
         }
     }
 
-    if secondary_button(ui, cancel_rect, crate::tr!(model, "Cancel", "取消"), None, theme).clicked()
+    if secondary_button(
+        ui,
+        cancel_rect,
+        crate::tr!(model, "Cancel", "取消"),
+        None,
+        theme,
+    )
+    .clicked()
     {
         *close = true;
     }
@@ -1686,7 +1726,10 @@ pub(super) fn draw_push_dialog(
     let split_chev_w = 24.0;
     let push_main_rect = Rect::from_min_max(
         push_split_rect.min,
-        Pos2::new(push_split_rect.right() - split_chev_w, push_split_rect.bottom()),
+        Pos2::new(
+            push_split_rect.right() - split_chev_w,
+            push_split_rect.bottom(),
+        ),
     );
     let push_chev_rect = Rect::from_min_max(
         Pos2::new(push_main_rect.right(), push_split_rect.top()),

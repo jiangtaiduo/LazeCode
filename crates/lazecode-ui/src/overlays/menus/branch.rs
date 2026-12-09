@@ -489,7 +489,14 @@ fn build_submenu_items(
             ),
             SubItem::Sep,
             SubItem::Row("Update", "更新", 3, false, "", true),
-            SubItem::Row("Push...", "推送...", 4, false, "", has_remotes || !default_remote.is_empty()),
+            SubItem::Row(
+                "Push...",
+                "推送...",
+                4,
+                false,
+                "",
+                has_remotes || !default_remote.is_empty(),
+            ),
             SubItem::Sep,
             SubItem::Row("Rename...", "重命名...", 5, false, "F2", true),
         ]
@@ -506,7 +513,14 @@ fn build_submenu_items(
                 true,
             ),
             SubItem::Sep,
-            SubItem::Row("Compare with Current", "与当前分支比较", 12, false, "", true),
+            SubItem::Row(
+                "Compare with Current",
+                "与当前分支比较",
+                12,
+                false,
+                "",
+                true,
+            ),
             SubItem::Row(
                 "Show Diff with Working Tree",
                 "与工作区比较差异",
@@ -551,7 +565,14 @@ fn build_submenu_items(
                 true,
             ),
             SubItem::Sep,
-            SubItem::Row("Compare with Current", "与当前分支比较", 12, false, "", true),
+            SubItem::Row(
+                "Compare with Current",
+                "与当前分支比较",
+                12,
+                false,
+                "",
+                true,
+            ),
             SubItem::Row(
                 "Show Diff with Working Tree",
                 "与工作区比较差异",
@@ -573,9 +594,14 @@ fn build_submenu_items(
     }
 }
 
-fn submenu_rect_for(sub: &BranchSubmenuState, main_rect: Rect, screen: Rect, items: &[SubItem]) -> Rect {
-    let sub_w = if sub.is_tag() { 268.0f32 } else { 340.0f32 }
-        .min((screen.width() - 16.0).max(220.0));
+fn submenu_rect_for(
+    sub: &BranchSubmenuState,
+    main_rect: Rect,
+    screen: Rect,
+    items: &[SubItem],
+) -> Rect {
+    let sub_w =
+        if sub.is_tag() { 268.0f32 } else { 340.0f32 }.min((screen.width() - 16.0).max(220.0));
     let sub_h = items
         .iter()
         .map(|it| match it {
@@ -1103,7 +1129,10 @@ pub(super) fn draw_branch_menu(
         );
         let star_hit_rect = Rect::from_min_max(
             Pos2::new(row_rect.left() + indent, row_rect.top()),
-            Pos2::new((row_rect.left() + 21.0 + indent).min(row_rect.right()), row_rect.bottom()),
+            Pos2::new(
+                (row_rect.left() + 21.0 + indent).min(row_rect.right()),
+                row_rect.bottom(),
+            ),
         );
         let body_hit_rect = Rect::from_min_max(
             Pos2::new(star_hit_rect.right(), row_rect.top()),
@@ -1314,7 +1343,11 @@ pub(super) fn draw_branch_menu(
             } else {
                 Icon::ChevronRight
             },
-            if is_selected { p.accent_on_fill } else { p.text3 },
+            if is_selected {
+                p.accent_on_fill
+            } else {
+                p.text3
+            },
         );
         paint_icon(
             ui.painter(),
@@ -1323,7 +1356,11 @@ pub(super) fn draw_branch_menu(
                 Vec2::splat(12.5),
             ),
             Icon::Folder,
-            if is_selected { p.accent_on_fill } else { p.text3 },
+            if is_selected {
+                p.accent_on_fill
+            } else {
+                p.text3
+            },
         );
         text_clipped(
             ui.painter(),
@@ -1333,7 +1370,11 @@ pub(super) fn draw_branch_menu(
             ),
             label,
             FontId::proportional(12.5),
-            if is_selected { p.accent_on_fill } else { p.text2 },
+            if is_selected {
+                p.accent_on_fill
+            } else {
+                p.text2
+            },
             Align2::LEFT_CENTER,
         );
         if resp.clicked() {
@@ -1425,13 +1466,13 @@ pub(super) fn draw_branch_menu(
                         if resp.clicked() {
                             scroll_state.clicked_top_action = Some(act.id);
                         }
-                        scroll_state.nav_entries.push(BranchNavEntry::Action(act.id));
+                        scroll_state
+                            .nav_entries
+                            .push(BranchNavEntry::Action(act.id));
                     }
                     ui.add_space(4.0);
-                    let (sep_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 4.0),
-                        Sense::hover(),
-                    );
+                    let (sep_rect, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
                     ui.painter().line_segment(
                         [
                             Pos2::new(sep_rect.left(), sep_rect.center().y),
@@ -1839,8 +1880,7 @@ pub(super) fn draw_branch_menu(
                                 sub.selected_row = idx;
                             }
                         }
-                        let is_highlighted =
-                            *enabled && cur_action_idx == Some(sub.selected_row);
+                        let is_highlighted = *enabled && cur_action_idx == Some(sub.selected_row);
                         if is_highlighted {
                             ui.painter().rect_filled(
                                 row,
@@ -1860,11 +1900,7 @@ pub(super) fn draw_branch_menu(
                             10 => format!("{} '{bname}'", crate::tr!(model, "Checkout", "检出")),
                             11 => format!(
                                 "{} '{current_branch}'...",
-                                crate::tr!(
-                                    model,
-                                    "Checkout and Rebase onto",
-                                    "检出并变基到"
-                                )
+                                crate::tr!(model, "Checkout and Rebase onto", "检出并变基到")
                             ),
                             13 => {
                                 if model.settings.language.is_zh() {

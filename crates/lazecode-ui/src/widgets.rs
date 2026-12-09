@@ -838,7 +838,10 @@ mod widget_tests {
         assert_eq!(tab_label("short"), "short");
         let fifteen = "一二三四五六七八九十一二三四五";
         assert_eq!(tab_label(fifteen), fifteen);
-        assert_eq!(tab_label("一二三四五六七八九十一二三四五六"), "一二三四五六七八九十一二三四五…");
+        assert_eq!(
+            tab_label("一二三四五六七八九十一二三四五六"),
+            "一二三四五六七八九十一二三四五…"
+        );
         assert_eq!(tab_label("abcdefghijklmnop"), "abcdefghijklmno…");
     }
 

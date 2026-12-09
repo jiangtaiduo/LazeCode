@@ -3,13 +3,14 @@
 
 #[derive(Clone, Copy, Debug)]
 pub struct TermSelection {
-    /// Absolute grid line (negative = scrollback).
-    pub start: (i32, usize),
-    pub end: (i32, usize),
+    /// Stable absolute row id (see `Snapshot::absolute_id`), not a viewport
+    /// offset: selection survives new output and scrolling.
+    pub start: (i64, usize),
+    pub end: (i64, usize),
 }
 
 impl TermSelection {
-    pub fn normalised(&self) -> ((i32, usize), (i32, usize)) {
+    pub fn normalised(&self) -> ((i64, usize), (i64, usize)) {
         if (self.start.0, self.start.1) <= (self.end.0, self.end.1) {
             (self.start, self.end)
         } else {
@@ -229,6 +230,17 @@ impl TermSearchState {
         self.matches.clear();
         self.pending_at = Some(std::time::Instant::now() + TERM_SEARCH_DEBOUNCE);
         self.cancel_inflight();
+    }
+
+    /// Drop hits whose absolute ids a reflow remapped and rescan the current
+    /// query once the debounce window elapses.
+    pub fn invalidate(&mut self) {
+        self.matches.clear();
+        self.index = 0;
+        self.cancel_inflight();
+        if self.open && !self.query.trim().is_empty() {
+            self.pending_at = Some(std::time::Instant::now() + TERM_SEARCH_DEBOUNCE);
+        }
     }
 
     /// Start the debounced scan and apply finished results. Returns whether

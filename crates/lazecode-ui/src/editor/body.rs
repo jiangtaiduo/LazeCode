@@ -215,8 +215,7 @@ pub(super) fn draw_file_inner(
     let overlays_open = rt.blocks_input(model);
     // Popover submenus do not block typing, but they are still drawn above the
     // code and must not inherit its I-beam cursor.
-    let cursor_blocked =
-        overlays_open || rt.tree_submenu.is_some() || rt.branch_submenu.is_some();
+    let cursor_blocked = overlays_open || rt.tree_submenu.is_some() || rt.branch_submenu.is_some();
     let mut pending: Vec<Command> = Vec::new();
     let mut hover_cursor: Option<Cursor> = None;
     let mut diag_tooltip: Option<(String, lazecode_core::lsp::DiagnosticSeverity)> = None;

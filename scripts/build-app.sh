@@ -26,7 +26,16 @@ plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Inf
 plutil -replace CFBundleVersion -string "$VERSION" "$APP/Contents/Info.plist"
 cp "$ROOT/packaging/macos/LazeCode.icns" "$APP/Contents/Resources/LazeCode.icns"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
-# Ad-hoc signature: enough for local use; CI release builds must notarize.
+# Release builds must sign with a real Developer ID; only local builds with
+# no configured identity fall back to an ad-hoc signature.
 IDENTITY="${CODESIGN_IDENTITY:--}"
-codesign --force --deep --sign "$IDENTITY" "$APP" >/dev/null 2>&1 || true
-echo "Built $APP"
+if [[ "$IDENTITY" == "-" ]]; then
+  # Ad-hoc: enough for local use. Not accepted by Gatekeeper.
+  codesign --force --deep --sign - "$APP"
+else
+  # Fail closed: a broken signing step must abort the release instead of
+  # silently publishing an unsigned bundle.
+  codesign --force --deep --options runtime --timestamp --sign "$IDENTITY" "$APP"
+  codesign --verify --deep --strict "$APP"
+fi
+echo "Built $APP (signature: ${IDENTITY})"

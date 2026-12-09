@@ -1434,9 +1434,15 @@ mod reload_tests {
         doc.reload().unwrap();
         assert!(doc.undo());
         assert_eq!(doc.line_content(0), "alpha");
-        assert!(doc.dirty, "undoing past save point marks buffer dirty again");
+        assert!(
+            doc.dirty,
+            "undoing past save point marks buffer dirty again"
+        );
         assert!(doc.redo());
-        assert!(!doc.dirty, "redoing back to save point restores clean state");
+        assert!(
+            !doc.dirty,
+            "redoing back to save point restores clean state"
+        );
     }
 
     #[test]

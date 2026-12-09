@@ -663,6 +663,28 @@ impl ProjectState {
         self.worktrees.iter().position(|wt| wt.name == name)
     }
 
+    /// Focus the checkout that owns `path`, without rescanning it. Palette
+    /// results can point at files in a non-active worktree; opening them
+    /// while another checkout is focused creates an invisible tab otherwise.
+    pub fn focus_worktree_for_path(&mut self, path: &Path) -> bool {
+        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let found = self
+            .worktrees
+            .iter()
+            .enumerate()
+            .filter(|(_, worktree)| canon.starts_with(&worktree.path))
+            .max_by_key(|(_, worktree)| worktree.path.components().count())
+            .map(|(index, _)| index);
+        if let Some(index) = found {
+            if index != self.active_worktree {
+                self.focus_worktree(index);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn focus_worktree(&mut self, index: usize) {
         let index = index.min(self.worktrees.len().saturating_sub(1));
         // Remember the tab the user was looking at before leaving the old

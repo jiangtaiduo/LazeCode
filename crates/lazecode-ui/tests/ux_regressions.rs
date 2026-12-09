@@ -10,8 +10,8 @@ use egui::{
     Rect, TouchPhase, Vec2, ViewportId, ViewportInfo,
 };
 use lazecode_core::{
-    AppModel, Command, CompareBranchesState, CompareDetail, GitSubtab, PanelTab, ProjectState,
-    Settings, SidebarView, UiState,
+    AppModel, Command, CompareBranchesState, CompareDetail, GitSubtab, PaneSplit, PanelTab,
+    ProjectState, Settings, SidebarView, UiState,
 };
 use lazecode_git::{
     BranchInfo, Change, ChangeKind, CommitInfo, CompareBranches, CompareFile, RepoSnapshot,
@@ -47,10 +47,8 @@ fn temp_repo(tag: &str, files: &[(&str, &str)]) -> (Settings, PathBuf, AppModel)
     // `AppModel` persists `workspace.toml` under `Settings::config_dir()`; keep it
     // out of the developer's real config so running tests cannot clobber it.
     static CONFIG: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
-        let path = std::env::temp_dir().join(format!(
-            "lazecode-ux-reg-config-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("lazecode-ux-reg-config-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&path);
         std::env::set_var("LAZECODE_CONFIG_DIR", &path);
         path
@@ -1490,8 +1488,8 @@ fn cmd3_shortcut_focuses_terminal_and_empty_worktree_queues_new_terminal() {
     let (_, init_out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
     let term_btn = rt.titlebar_controls[4].center();
 
-    let (commit_box_pos, _) = find_text_containing(&init_out, "Commit Message")
-        .expect("find Commit Message placeholder");
+    let (commit_box_pos, _) =
+        find_text_containing(&init_out, "Commit Message").expect("find Commit Message placeholder");
     let _ = press_and_release(&ctx, &mut model, &mut rt, commit_box_pos, &mut t);
     assert!(ctx.text_edit_focused());
 
@@ -1585,8 +1583,7 @@ fn editor_cursor_is_text_only_over_the_code_column() {
     install_fonts(&ctx, &settings);
     let mut rt = UiRuntime::default();
     let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
-    let layout =
-        app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
+    let layout = app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
     let editor = layout.editor;
 
     let code = Pos2::new(editor.left() + 300.0, editor.top() + 200.0);
@@ -1682,14 +1679,28 @@ fn renamed_terminal_title_syncs_to_the_console_drawer() {
         )
         .expect("open terminal");
     model.projects[0].rename_terminal_tab(pane_id, "视频剪辑".to_string());
+    let split_pane = model.projects[0]
+        .split_terminal(pane_id, PaneSplit::Column, &settings, None)
+        .expect("split terminal");
+    let tab = model.projects[0]
+        .active_worktree()
+        .terminals
+        .iter()
+        .find(|tab| tab.panes.iter().any(|pane| pane.id == pane_id))
+        .expect("terminal tab");
+    assert_eq!(tab.title(), "视频剪辑", "tab rename must survive a split");
+    assert_eq!(
+        tab.pane(split_pane).expect("split pane").title,
+        "视频剪辑",
+        "the new pane must inherit the tab-level rename"
+    );
 
     let ctx = egui::Context::default();
     install_fonts(&ctx, &settings);
     let mut rt = UiRuntime::default();
     let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
     let (_, out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.6, true);
-    let layout =
-        app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
+    let layout = app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
     let sidebar = layout.sidebar.expect("consoles sidebar");
     assert!(
         text_positions(&out)
@@ -1738,8 +1749,7 @@ fn terminal_active_tab_has_a_bottom_accent_bar() {
     let mut rt = UiRuntime::default();
     let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
     let (_, out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.6, true);
-    let layout =
-        app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
+    let layout = app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
     let dock = layout.terminal_dock.expect("terminal dock");
     let theme = lazecode_ui::theme::Theme::for_settings(&settings);
     let accent = theme.palette.accent;
@@ -1787,11 +1797,9 @@ fn fullscreen_titlebar_left_aligns_its_leading_content() {
     install_fonts(&ctx, &settings);
     let mut rt = UiRuntime::default();
     let mut t = 0.3;
-    let _ =
-        draw_frame_with_fullscreen(&ctx, &mut model, &mut rt, Vec::new(), t, true, true);
+    let _ = draw_frame_with_fullscreen(&ctx, &mut model, &mut rt, Vec::new(), t, true, true);
     t += 0.05;
-    let _ =
-        draw_frame_with_fullscreen(&ctx, &mut model, &mut rt, Vec::new(), t, true, true);
+    let _ = draw_frame_with_fullscreen(&ctx, &mut model, &mut rt, Vec::new(), t, true, true);
     let fullscreen_left = rt
         .titlebar_controls
         .first()

@@ -113,9 +113,31 @@ pub struct RepoSnapshot {
 
 impl RepoSnapshot {
     pub fn has_tracked_changes(&self) -> bool {
-        self.changes
+        if self
+            .changes
             .iter()
-            .any(|change| change.staged.is_some() || change.unstaged.is_some())
+            .any(|change| change.conflicted || change.staged.is_some() || change.unstaged.is_some())
+        {
+            return true;
+        }
+        // The panel lists the net HEAD ↔ worktree difference, so an index
+        // change whose worktree content was restored to HEAD is not in
+        // `changes`. Destructive operations must still refuse it: they
+        // replace the index and would silently discard the staged content.
+        self.index_differs_from_head()
+    }
+
+    fn index_differs_from_head(&self) -> bool {
+        let Ok(repo) = crate::discover(&self.root) else {
+            return false;
+        };
+        let Ok(head) = crate::tree::head_tree_map(&repo) else {
+            return false;
+        };
+        let Ok(index) = repo.index_or_empty() else {
+            return false;
+        };
+        crate::tree::index_map(&index) != head
     }
 }
 

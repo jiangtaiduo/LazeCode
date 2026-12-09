@@ -98,6 +98,30 @@ fn ensure_rewritable(root: &Path, hash: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse to start a new history operation while another sequencer state owns
+/// the index and worktree. Conflicted index entries alone are not enough:
+/// a resolved conflict still has a MERGE_HEAD/CHERRY_PICK_HEAD and must not
+/// be started over.
+pub(crate) fn ensure_no_operation_in_progress(root: &Path) -> Result<()> {
+    let repo = discover(root)?;
+    let git_dir = repo.git_dir();
+    for (marker, op) in [
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+    ] {
+        if git_dir.join(marker).exists() {
+            anyhow::bail!("a {op} is already in progress; finish or abort it first");
+        }
+    }
+    for dir in ["rebase-merge", "rebase-apply"] {
+        if git_dir.join(dir).exists() {
+            anyhow::bail!("a rebase is already in progress; finish or abort it first");
+        }
+    }
+    Ok(())
+}
+
 pub fn require_clean(root: &Path) -> Result<()> {
     let output = crate::status::snapshot(root)?;
     if output.has_tracked_changes() {
@@ -151,6 +175,7 @@ fn validated_hash(hash: &str) -> Result<&str> {
 // ---------------- merge ----------------
 
 pub fn merge(root: &Path, ref_name: &str) -> Result<String> {
+    ensure_no_operation_in_progress(root)?;
     require_clean(root)?;
     let ref_name = validated_ref(ref_name)?;
     let repo = discover(root)?;
@@ -187,21 +212,34 @@ pub fn merge(root: &Path, ref_name: &str) -> Result<String> {
     let message = format!("Merge branch '{ref_name}'");
 
     let tracked = tracked_paths(&repo, tree_of(&repo, head)?)?;
-    ensure_no_untracked_overwrite(&workdir, &merged, |path| tracked.contains(path))?;
-    for path in merged.keys().chain(head_map.keys()) {
-        safe_worktree_join(&workdir, path)?;
+    let old_paths: BTreeSet<String> = head_map.keys().cloned().collect();
+    let mut owned = tracked;
+    let switched =
+        crate::ops::plan_file_directory_switches(&workdir, &old_paths, &mut owned, merged.keys())?;
+    ensure_no_untracked_overwrite(&workdir, &merged, |path| owned.contains(path))?;
+    for path in merged.keys().chain(old_paths.iter()) {
+        crate::ops::ensure_safe_ancestors_ignoring(&workdir, path, &switched)?;
     }
-    let backup = CheckoutBackup::capture(&repo, &workdir, merged.keys().chain(head_map.keys()))?;
+    let backup = CheckoutBackup::capture_with(
+        &repo,
+        &workdir,
+        merged.keys().chain(old_paths.iter()),
+        &switched,
+    )?;
     let lock = IndexLock::acquire(&repo)?;
     let old_index = std::fs::read(repo.index_path()).ok();
     let result = (|| -> Result<()> {
-        for path in head_map.keys() {
+        for path in &old_paths {
             if merged.contains_key(path) {
                 continue;
             }
             let relative = crate::ops::validate_repo_path(path)?;
             let absolute = workdir.join(&relative);
             match std::fs::symlink_metadata(&absolute) {
+                Ok(metadata) if metadata.is_dir() && switched.contains(path) => {
+                    std::fs::remove_dir_all(&absolute)?;
+                    remove_empty_parents(&workdir, &relative);
+                }
                 Ok(metadata) if metadata.is_dir() => {
                     anyhow::bail!("refusing to remove directory {}", absolute.display());
                 }
@@ -425,13 +463,10 @@ fn move_reference(repo: &gix::Repository, name: &str, target: ObjectId) -> Resul
 }
 
 pub fn rebase(root: &Path, onto: &str) -> Result<String> {
+    ensure_no_operation_in_progress(root)?;
     require_clean(root)?;
     let onto_name = validated_ref(onto)?;
     let repo = discover(root)?;
-    if repo.git_dir().join("rebase-merge").exists() || repo.git_dir().join("rebase-apply").exists()
-    {
-        anyhow::bail!("a rebase is already in progress");
-    }
     let onto_id = repo
         .rev_parse_single(gix::bstr::BStr::new(onto_name))?
         .detach();
@@ -739,11 +774,18 @@ fn write_conflict_state(
         old_paths.insert(path.clone());
         owned.insert(path);
     }
+    let switched =
+        crate::ops::plan_file_directory_switches(&workdir, &old_paths, &mut owned, merged.keys())?;
     ensure_no_untracked_overwrite(&workdir, &merged, |path| owned.contains(path))?;
     for path in merged.keys().chain(old_paths.iter()) {
-        safe_worktree_join(&workdir, path)?;
+        crate::ops::ensure_safe_ancestors_ignoring(&workdir, path, &switched)?;
     }
-    let backup = CheckoutBackup::capture(repo, &workdir, old_paths.iter().chain(merged.keys()))?;
+    let backup = CheckoutBackup::capture_with(
+        repo,
+        &workdir,
+        old_paths.iter().chain(merged.keys()),
+        &switched,
+    )?;
     let lock = IndexLock::acquire(repo)?;
     let old_index = std::fs::read(repo.index_path()).ok();
     let result = (|| -> Result<()> {
@@ -754,6 +796,10 @@ fn write_conflict_state(
             let relative = crate::ops::validate_repo_path(path)?;
             let absolute = workdir.join(&relative);
             match std::fs::symlink_metadata(&absolute) {
+                Ok(metadata) if metadata.is_dir() && switched.contains(path) => {
+                    std::fs::remove_dir_all(&absolute)?;
+                    remove_empty_parents(&workdir, &relative);
+                }
                 Ok(metadata) if metadata.is_dir() => {
                     anyhow::bail!("refusing to remove directory {}", absolute.display());
                 }
@@ -878,6 +924,7 @@ impl ReplayKind {
 }
 
 pub fn cherry_pick(root: &Path, hash: &str) -> Result<String> {
+    ensure_no_operation_in_progress(root)?;
     require_clean(root)?;
     let hash = validated_hash(hash)?;
     replay_commit(root, hash, ReplayKind::Pick)
@@ -892,6 +939,7 @@ pub fn cherry_pick_abort(root: &Path) -> Result<String> {
 }
 
 pub fn revert(root: &Path, hash: &str) -> Result<String> {
+    ensure_no_operation_in_progress(root)?;
     require_clean(root)?;
     let hash = validated_hash(hash)?;
     replay_commit(root, hash, ReplayKind::Revert)
@@ -1064,18 +1112,24 @@ fn reset_with_tracked(
             // Hard reset overwrites on-disk files; never take a path that is
             // only present as an untracked file in a target tree.
             let head_map = head_tree_map(&repo)?;
-            ensure_no_untracked_overwrite(&workdir, &target_map, |path| {
-                old_paths.contains(path)
-                    || head_map.contains_key(path)
-                    || extra_tracked.contains(path)
-            })?;
+            let mut owned = old_paths.clone();
+            owned.extend(head_map.keys().cloned());
+            owned.extend(extra_tracked.iter().cloned());
+            let switched = crate::ops::plan_file_directory_switches(
+                &workdir,
+                &old_paths,
+                &mut owned,
+                target_map.keys(),
+            )?;
+            ensure_no_untracked_overwrite(&workdir, &target_map, |path| owned.contains(path))?;
             for path in target_map.keys().chain(old_paths.iter()) {
-                safe_worktree_join(&workdir, path)?;
+                crate::ops::ensure_safe_ancestors_ignoring(&workdir, path, &switched)?;
             }
-            let backup = CheckoutBackup::capture(
+            let backup = CheckoutBackup::capture_with(
                 &repo,
                 &workdir,
                 old_paths.iter().chain(target_map.keys()),
+                &switched,
             )?;
             let old_index = std::fs::read(repo.index_path()).ok();
             let result = (|| -> Result<()> {
@@ -1086,6 +1140,10 @@ fn reset_with_tracked(
                     let relative = crate::ops::validate_repo_path(path)?;
                     let abs = workdir.join(&relative);
                     match std::fs::symlink_metadata(&abs) {
+                        Ok(metadata) if metadata.is_dir() && switched.contains(path) => {
+                            std::fs::remove_dir_all(&abs)?;
+                            remove_empty_parents(&workdir, &relative);
+                        }
                         Ok(metadata) if metadata.is_dir() => {
                             anyhow::bail!(
                                 "refusing to remove directory {} while resetting hard",
@@ -1166,6 +1224,7 @@ fn rollback_merge(
 /// Drop a single commit: HEAD via reset, otherwise rebase --onto with a
 /// hash whitelist. The worktree must be clean.
 pub fn drop_commit(root: &Path, hash: &str, force: bool) -> Result<String> {
+    ensure_no_operation_in_progress(root)?;
     if !force {
         require_clean(root)?;
     }
@@ -1198,6 +1257,7 @@ pub fn squash_commits(root: &Path, hashes: &[String], message: Option<&str>) -> 
     if hashes.len() < 2 {
         anyhow::bail!("need at least two commits to squash");
     }
+    ensure_no_operation_in_progress(root)?;
     require_clean(root)?;
     let mut selected = Vec::with_capacity(hashes.len());
     for hash in hashes {

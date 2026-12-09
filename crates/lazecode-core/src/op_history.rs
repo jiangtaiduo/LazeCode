@@ -45,6 +45,9 @@ pub struct DeletedEntrySnapshot {
     pub abs_path: PathBuf,
     pub rel_path: String,
     pub is_dir: bool,
+    /// For a symlink, the raw link target captured with `read_link`; undo
+    /// recreates the link instead of materialising a regular file.
+    pub link_target: Option<PathBuf>,
     pub bytes: Option<Vec<u8>>,
     pub was_open_tab: bool,
     pub cursor_line: usize,

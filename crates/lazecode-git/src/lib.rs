@@ -78,8 +78,8 @@ pub use status::{ignored_entries, ignored_files, invalidate_ignored_cache, snaps
 pub use sync::{
     clone, delete_remote_branch, fetch_all, pending_commits, pending_commits_for_target,
     pending_count, pull, pull_branch, push, push_branch_tags, push_tag, push_tags, push_to,
-    remote_add, remote_list, remote_remove, remote_rename, remote_set_url, update_branch,
-    PullMode, RemoteInfo,
+    remote_add, remote_list, remote_remove, remote_rename, remote_set_url, update_branch, PullMode,
+    RemoteInfo,
 };
 pub use worktree::{
     add_worktree, add_worktree_detached_at_head, ensure_worktree_gitignored, is_linked_worktree,

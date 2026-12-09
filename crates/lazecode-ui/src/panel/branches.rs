@@ -472,8 +472,7 @@ pub(super) fn draw_branch_list(
                         ui.scope_id().with(("refsection", key.to_string())),
                         Sense::click(),
                     );
-                    let cursor_here =
-                        branches_focused && branch_cursor.as_deref() == Some(key);
+                    let cursor_here = branches_focused && branch_cursor.as_deref() == Some(key);
                     if cursor_here {
                         ui.painter()
                             .rect_filled(row, egui::CornerRadius::same(4), selected_bg);
@@ -590,19 +589,13 @@ pub(super) fn draw_branch_list(
                 if head_resp.clicked() && !current.is_empty() {
                     rt.editor_focus = None;
                     rt.terminal_focus = None;
-                    rt.focus_list_region(
-                        model,
-                        crate::runtime::ActiveListRegion::GitBranchesTree,
-                    );
+                    rt.focus_list_region(model, crate::runtime::ActiveListRegion::GitBranchesTree);
                     model.projects[index].ref_selection = vec![current.to_string()];
                     rt.branch_tree_cursor = Some(format!("branch:{current}"));
                 }
                 y += ROW_H;
                 if draw_header(ui, crate::tr!(model, "Local", "本地"), &local_key, &mut y) {
-                    rt.focus_list_region(
-                        model,
-                        crate::runtime::ActiveListRegion::GitBranchesTree,
-                    );
+                    rt.focus_list_region(model, crate::runtime::ActiveListRegion::GitBranchesTree);
                     rt.branch_tree_cursor = Some(local_key.clone());
                     toggle_section = Some(local_key.clone());
                 }
@@ -756,10 +749,7 @@ pub(super) fn draw_branch_list(
                 if !remote.is_empty()
                     && draw_header(ui, crate::tr!(model, "Remote", "远程"), &remote_key, &mut y)
                 {
-                    rt.focus_list_region(
-                        model,
-                        crate::runtime::ActiveListRegion::GitBranchesTree,
-                    );
+                    rt.focus_list_region(model, crate::runtime::ActiveListRegion::GitBranchesTree);
                     rt.branch_tree_cursor = Some(remote_key.clone());
                     toggle_section = Some(remote_key.clone());
                 }
@@ -887,10 +877,7 @@ pub(super) fn draw_branch_list(
                 if !tags.is_empty()
                     && draw_header(ui, crate::tr!(model, "Tags", "标签"), &tags_key, &mut y)
                 {
-                    rt.focus_list_region(
-                        model,
-                        crate::runtime::ActiveListRegion::GitBranchesTree,
-                    );
+                    rt.focus_list_region(model, crate::runtime::ActiveListRegion::GitBranchesTree);
                     rt.branch_tree_cursor = Some(tags_key.clone());
                     toggle_section = Some(tags_key.clone());
                 }
@@ -994,8 +981,7 @@ pub(super) fn draw_branch_list(
                     if let Some(mv) =
                         crate::list_nav::focused_or_hovered_move(ui, rows_rect, branches_focused)
                     {
-                        if let Some(next) = crate::list_nav::stepped(cur_idx, nav_items.len(), mv)
-                        {
+                        if let Some(next) = crate::list_nav::stepped(cur_idx, nav_items.len(), mv) {
                             rt.focus_list_region(
                                 model,
                                 crate::runtime::ActiveListRegion::GitBranchesTree,

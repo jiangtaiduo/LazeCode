@@ -22,9 +22,11 @@ pub(super) fn invalid_branch_name_reason(raw: &str, zh: bool) -> Option<&'static
         || name.contains("..")
         || name.contains("//")
         || name.contains("@{")
-        || name
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'));
+        || name.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        });
     if invalid {
         Some(if zh {
             "分支名包含无效字符或格式（不能含空格、..、~^:?*[\\ 或以 . / .lock 结尾）"
@@ -100,7 +102,10 @@ pub(super) fn draw_new_branch(
     );
     let cb_resp = checkbox(ui, check, *checkout, theme);
     let label_resp = ui.interact(
-        Rect::from_min_max(Pos2::new(check.right() + 4.0, check_row.top()), check_row.max),
+        Rect::from_min_max(
+            Pos2::new(check.right() + 4.0, check_row.top()),
+            check_row.max,
+        ),
         ui.scope_id().with("nb-checkout-lbl"),
         egui::Sense::click(),
     );
@@ -235,7 +240,10 @@ pub(super) fn draw_delete_branch(
         );
         let cb_resp = checkbox(ui, check, *force, theme);
         let lbl_resp = ui.interact(
-            Rect::from_min_max(Pos2::new(check.right() + 4.0, force_row.top()), force_row.max),
+            Rect::from_min_max(
+                Pos2::new(check.right() + 4.0, force_row.top()),
+                force_row.max,
+            ),
             ui.scope_id().with("del-branch-force"),
             egui::Sense::click(),
         );
@@ -363,7 +371,10 @@ pub(super) fn draw_confirm_delete_branches(
     );
     let cb_resp = checkbox(ui, check, *force, theme);
     let lbl_resp = ui.interact(
-        Rect::from_min_max(Pos2::new(check.right() + 4.0, force_row.top()), force_row.max),
+        Rect::from_min_max(
+            Pos2::new(check.right() + 4.0, force_row.top()),
+            force_row.max,
+        ),
         ui.scope_id().with("del-branches-force"),
         egui::Sense::click(),
     );

@@ -88,8 +88,9 @@ pub fn draw(
         let target = (cols as u16, rows as u16);
         if resize.should_apply(target) {
             session.resize(target.0, target.1);
-            // Absolute selection endpoints cannot survive reflow.
+            // Absolute selection and search endpoints cannot survive reflow.
             *selection = None;
+            search.invalidate();
             *wheel_accum = 0.0;
             sync_hold = session.sync_update_hold();
         } else {
@@ -157,8 +158,8 @@ pub fn draw(
         Sense::click_and_drag(),
     );
     let pointer = ui.input(|input| input.pointer.hover_pos());
-    let over_search = search.open
-        && pointer.is_some_and(|pos| search_panel_rect(rect).contains(pos));
+    let over_search =
+        search.open && pointer.is_some_and(|pos| search_panel_rect(rect).contains(pos));
     if !cursor_blocked && !over_search && pointer.is_some_and(|pos| input_rect.contains(pos)) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
     }
@@ -185,12 +186,12 @@ pub fn draw(
 
     let modes = snapshot.modes;
     let pointer = response.interact_pointer_pos();
-    let selection_end = |pos: Pos2| -> (i32, usize) {
+    let selection_end = |pos: Pos2| -> (i64, usize) {
         let row = ((pos.y - inner.top()) / line_h).floor().max(0.0) as usize;
         let row = row.min(rows.saturating_sub(1));
         let col = ((pos.x - inner.left()) / char_w).round().max(0.0) as usize;
         let col = col.min(cols.saturating_sub(1));
-        (snapshot.absolute_line(row), col)
+        (snapshot.absolute_id(row), col)
     };
 
     let mouse_reporting = modes.mouse_click || modes.mouse_drag || modes.mouse_motion;
@@ -316,6 +317,7 @@ pub fn draw(
 
     for row in 0..rows {
         let abs_line = snapshot.absolute_line(row);
+        let abs_id = snapshot.absolute_id(row);
         let y = inner.top() + row as f32 * line_h;
 
         // Background pass first, so text is never painted over by a later
@@ -354,9 +356,9 @@ pub fn draw(
 
         // Selection and search are overlays on top of cell backgrounds.
         if let (Some(start), Some(end)) = (sel_start, sel_end) {
-            if abs_line >= start.0 && abs_line <= end.0 {
-                let first_col = if abs_line == start.0 { start.1 } else { 0 };
-                let last_col = if abs_line == end.0 {
+            if abs_id >= start.0 && abs_id <= end.0 {
+                let first_col = if abs_id == start.0 { start.1 } else { 0 };
+                let last_col = if abs_id == end.0 {
                     (end.1 + 1).min(cols)
                 } else {
                     cols

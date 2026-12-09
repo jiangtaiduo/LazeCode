@@ -1,6 +1,6 @@
 use lazecode_git::{
-    clone, delete_remote_branch, fetch_all, pending_commits, pending_count, pull, pull_branch, push,
-    push_tag, remote_add, remote_list, remote_remove, remote_rename, remote_set_url,
+    clone, delete_remote_branch, fetch_all, pending_commits, pending_count, pull, pull_branch,
+    push, push_tag, remote_add, remote_list, remote_remove, remote_rename, remote_set_url,
     update_branch, PullMode,
 };
 use std::path::Path;
@@ -304,7 +304,10 @@ fn push_rejects_option_like_remote_names() {
 fn pull_branch_rebase_and_merge_work_without_upstream_configured() {
     let bare = tempfile::tempdir().unwrap();
     let bare_path = bare.path().join("upstream.git");
-    git(bare.path(), &["init", "--bare", bare_path.to_str().unwrap()]);
+    git(
+        bare.path(),
+        &["init", "--bare", bare_path.to_str().unwrap()],
+    );
 
     let seed = tempfile::tempdir().unwrap();
     let seed_root = seed.path();
@@ -363,7 +366,10 @@ fn pull_branch_rebase_and_merge_work_without_upstream_configured() {
 fn update_branch_fast_forwards_non_current_and_blocks_linked_worktree() {
     let bare = tempfile::tempdir().unwrap();
     let bare_path = bare.path().join("upstream.git");
-    git(bare.path(), &["init", "--bare", bare_path.to_str().unwrap()]);
+    git(
+        bare.path(),
+        &["init", "--bare", bare_path.to_str().unwrap()],
+    );
 
     let seed = tempfile::tempdir().unwrap();
     let seed_root = seed.path();
@@ -389,7 +395,14 @@ fn update_branch_fast_forwards_non_current_and_blocks_linked_worktree() {
     git(&local_root, &["config", "user.email", "l@e"]);
     git(
         &local_root,
-        &["checkout", "-q", "-b", "feature/wt", "--track", "origin/feature/wt"],
+        &[
+            "checkout",
+            "-q",
+            "-b",
+            "feature/wt",
+            "--track",
+            "origin/feature/wt",
+        ],
     );
     git(&local_root, &["checkout", "-q", "-b", "pick-test"]);
     let wt_dir = local_root.join(".worktrees").join("wt");
@@ -430,7 +443,10 @@ fn update_branch_fast_forwards_non_current_and_blocks_linked_worktree() {
 fn delete_remote_branch_handles_slash_branch_name() {
     let bare = tempfile::tempdir().unwrap();
     let bare_path = bare.path().join("upstream.git");
-    git(bare.path(), &["init", "--bare", bare_path.to_str().unwrap()]);
+    git(
+        bare.path(),
+        &["init", "--bare", bare_path.to_str().unwrap()],
+    );
 
     let seed = tempfile::tempdir().unwrap();
     let seed_root = seed.path();

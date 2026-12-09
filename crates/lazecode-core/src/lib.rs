@@ -30,8 +30,7 @@ pub use model::{
     MAX_PANES_PER_TAB,
 };
 pub use op_history::{
-    ClosedTabRecord, CopiedSnapshot, DeletedEntrySnapshot, DeletedSnapshot,
-    MultiFileEditSnapshot, PathMove, WorkspaceActionKind, WorkspaceOperationEntry,
-    WorkspaceOperationHistory,
+    ClosedTabRecord, CopiedSnapshot, DeletedEntrySnapshot, DeletedSnapshot, MultiFileEditSnapshot,
+    PathMove, WorkspaceActionKind, WorkspaceOperationEntry, WorkspaceOperationHistory,
 };
 pub use settings::{Language, Settings, ThemeMode, ThemeSkin, UiScheme, WorkspaceFile};

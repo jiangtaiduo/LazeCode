@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2};
@@ -28,13 +29,15 @@ enum ResultRow {
 /// their header row; `visible_hits` drives keyboard navigation.
 fn result_rows(
     results: &[lazecode_fs::SearchHit],
-    collapsed: &std::collections::HashSet<PathBuf>,
+    collapsed: &HashSet<PathBuf>,
 ) -> (Vec<ResultRow>, Vec<usize>, Vec<usize>) {
+    let mut group_index: HashMap<&std::path::Path, usize> = HashMap::new();
     let mut groups: Vec<(PathBuf, Vec<usize>)> = Vec::new();
     for (index, hit) in results.iter().enumerate() {
-        if let Some((_, hits)) = groups.iter_mut().find(|(path, _)| path == &hit.path) {
-            hits.push(index);
+        if let Some(&group) = group_index.get(hit.path.as_path()) {
+            groups[group].1.push(index);
         } else {
+            group_index.insert(hit.path.as_path(), groups.len());
             groups.push((hit.path.clone(), vec![index]));
         }
     }
@@ -80,11 +83,11 @@ fn paint_match_line(ui: &Ui, rect: Rect, hit: &lazecode_fs::SearchHit, theme: &T
     let text = trimmed;
     let start = start.min(text.len());
     let end = end.min(text.len()).max(start);
-    let (before, matched, after) =
-        match (text.get(..start), text.get(start..end), text.get(end..)) {
-            (Some(before), Some(matched), Some(after)) => (before, matched, after),
-            _ => (text, "", ""),
-        };
+    let (before, matched, after) = match (text.get(..start), text.get(start..end), text.get(end..))
+    {
+        (Some(before), Some(matched), Some(after)) => (before, matched, after),
+        _ => (text, "", ""),
+    };
     let font = FontId::monospace(11.5);
     let layout = |value: &str, color: Color32| {
         ui.painter()
@@ -167,10 +170,8 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         Pos2::new(row1.left() + 32.0, row1.top() + 4.0),
         Pos2::new(row1.right() - 210.0, row1.bottom() - 4.0),
     );
-    let query_bar_rect = Rect::from_min_max(
-        row1.min,
-        Pos2::new(row1.right() - 210.0, row1.bottom()),
-    );
+    let query_bar_rect =
+        Rect::from_min_max(row1.min, Pos2::new(row1.right() - 210.0, row1.bottom()));
     let query_bar = ui.interact(
         query_bar_rect,
         ui.scope_id().with("search-query-bar"),
@@ -397,17 +398,20 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             .request_repaint_after(std::time::Duration::from_millis(wait_ms as u64));
     }
     let result_area = Rect::from_min_max(
-        Pos2::new(
-            panel.left() + 10.0,
-            input.bottom() + RESULT_HEADER_H,
-        ),
+        Pos2::new(panel.left() + 10.0, input.bottom() + RESULT_HEADER_H),
         Pos2::new(panel.right() - 10.0, panel.bottom() - 10.0),
     );
     if state.results.is_empty() {
         let (message, position) = if state.searching {
-            (crate::tr!(model, "Searching…", "正在搜索…"), result_area.center())
+            (
+                crate::tr!(model, "Searching…", "正在搜索…"),
+                result_area.center(),
+            )
         } else if state.searched {
-            (crate::tr!(model, "No matches", "没有匹配"), result_area.center())
+            (
+                crate::tr!(model, "No matches", "没有匹配"),
+                result_area.center(),
+            )
         } else {
             (
                 crate::tr!(
@@ -440,7 +444,9 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     }
     let mut activate: Option<usize> = None;
     let mut toggle: Option<PathBuf> = None;
-    let results = state.results.clone();
+    // Move the hits out instead of cloning every line/path each frame; they
+    // are restored before the frame ends.
+    let results = std::mem::take(&mut state.results);
     let (rows, hit_rows, visible_hits) = result_rows(&results, &state.collapsed);
 
     // Keyboard: ↑/↓ step the matches while the query field owns the keyboard
@@ -485,11 +491,8 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                         collapsed,
                     } => {
                         if response.hovered() {
-                            ui.painter().rect_filled(
-                                row,
-                                egui::CornerRadius::same(3),
-                                p.hover,
-                            );
+                            ui.painter()
+                                .rect_filled(row, egui::CornerRadius::same(3), p.hover);
                         }
                         paint_icon(
                             ui.painter(),
@@ -579,6 +582,9 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         if !state.collapsed.remove(&path) {
             state.collapsed.insert(path);
         }
+        // Clicking a group header is not a text field; return keyboard focus
+        // to the query so arrows/Enter keep working.
+        state.focus_requested = true;
         let visible: Vec<usize> = results
             .iter()
             .enumerate()
@@ -589,34 +595,36 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             state.selected = visible.first().copied().unwrap_or(0);
         }
     }
-    if let Some(index) = activate {
-        if let Some(hit) = results.get(index) {
-            if let Some(active) = model.active_project {
-                let path = model.projects[active].active_root().join(&hit.path);
-                if let Ok(id) = model.open_file_in(active, path) {
-                    // Open on the matching column, not at column 0.
-                    let col = hit
-                        .line_text
-                        .get(..hit.start)
-                        .map(|prefix| prefix.chars().count())
-                        .unwrap_or(0);
-                    if let Some(tab) = model.projects[active].tab_mut_by_id(id) {
-                        if let TabKind::File(file) = &mut tab.kind {
-                            file.doc.set_cursor(
-                                lazecode_text::Cursor {
-                                    line: hit.line.saturating_sub(1),
-                                    col,
-                                },
-                                false,
-                            );
-                            file.doc.scroll_line = hit.line.saturating_sub(6) as f32;
-                        }
+    // Clone only the activated hit, then return the full result set to the
+    // runtime so `rt` is no longer blocked by the `state` borrow below.
+    let activated_hit = activate.and_then(|index| results.get(index).cloned());
+    state.results = results;
+    if let Some(hit) = activated_hit {
+        if let Some(active) = model.active_project {
+            let path = model.projects[active].active_root().join(&hit.path);
+            if let Ok(id) = model.open_file_in(active, path) {
+                // Open on the matching column, not at column 0.
+                let col = hit
+                    .line_text
+                    .get(..hit.start)
+                    .map(|prefix| prefix.chars().count())
+                    .unwrap_or(0);
+                if let Some(tab) = model.projects[active].tab_mut_by_id(id) {
+                    if let TabKind::File(file) = &mut tab.kind {
+                        file.doc.set_cursor(
+                            lazecode_text::Cursor {
+                                line: hit.line.saturating_sub(1),
+                                col,
+                            },
+                            false,
+                        );
+                        file.doc.scroll_line = hit.line.saturating_sub(6) as f32;
                     }
-                    rt.set_editor_focus(id);
                 }
+                rt.set_editor_focus(id);
             }
-            rt.search.open = false;
         }
+        rt.search.open = false;
     }
     let escape_pressed = ui.input(|input| input.key_pressed(egui::Key::Escape));
     if (escape_pressed && !esc_overlay_owns_key)
@@ -691,8 +699,7 @@ mod tests {
     #[test]
     fn result_rows_group_by_file_and_track_hit_rows() {
         let hits = vec![hit("a.rs", 1), hit("b.rs", 2), hit("a.rs", 3)];
-        let (rows, hit_rows, visible) =
-            result_rows(&hits, &std::collections::HashSet::new());
+        let (rows, hit_rows, visible) = result_rows(&hits, &std::collections::HashSet::new());
         assert_eq!(rows.len(), 5);
         assert!(matches!(
             &rows[0],
@@ -720,7 +727,10 @@ mod tests {
         assert_eq!(rows.len(), 4);
         assert!(matches!(
             &rows[3],
-            ResultRow::File { collapsed: true, .. }
+            ResultRow::File {
+                collapsed: true,
+                ..
+            }
         ));
         assert_eq!(visible, [0, 2]);
         // Hidden hits keep a placeholder row index; navigation never asks for

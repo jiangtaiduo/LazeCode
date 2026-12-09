@@ -45,9 +45,15 @@ fn delete_paths_to_trash(model: &mut AppModel, paths: &[std::path::PathBuf]) {
                 format!("Deleted {name} (moved to the trash, ⌘Z to undo)")
             }
         } else if zh {
-            format!("已删除 {} 个文件（已移入废纸篓，可按 ⌘Z 撤销）", paths.len())
+            format!(
+                "已删除 {} 个文件（已移入废纸篓，可按 ⌘Z 撤销）",
+                paths.len()
+            )
         } else {
-            format!("Deleted {} files (moved to the trash, ⌘Z to undo)", paths.len())
+            format!(
+                "Deleted {} files (moved to the trash, ⌘Z to undo)",
+                paths.len()
+            )
         };
         model.toast(message, ToastKind::Info);
     } else {

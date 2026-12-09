@@ -421,14 +421,8 @@ pub(super) fn draw_commit_menu(
                 8,
             ),
             CommitMenuEntry::Sep,
-            CommitMenuEntry::Row(
-                crate::tr!(model, "Go to parent commit", "跳转到父提交"),
-                2,
-            ),
-            CommitMenuEntry::Row(
-                crate::tr!(model, "Go to child commit", "跳转到子提交"),
-                3,
-            ),
+            CommitMenuEntry::Row(crate::tr!(model, "Go to parent commit", "跳转到父提交"), 2),
+            CommitMenuEntry::Row(crate::tr!(model, "Go to child commit", "跳转到子提交"), 3),
             CommitMenuEntry::Sep,
             CommitMenuEntry::Row(
                 crate::tr!(model, "Cherry-pick commit", "Cherry-pick 该提交"),
@@ -575,7 +569,9 @@ pub(super) fn draw_commit_menu(
                     // from the clicked row to HEAD and reverse.
                     let mut todos = Vec::new();
                     if let Some(project) = model.projects.get(index) {
-                        if let Some(position) = project.log.iter().position(|row| row.id == commit.id) {
+                        if let Some(position) =
+                            project.log.iter().position(|row| row.id == commit.id)
+                        {
                             for row in project.log[..position].iter().rev() {
                                 if row.parents.len() > 1 || row.in_head != Some(true) {
                                     continue;
@@ -675,8 +671,12 @@ pub(super) fn draw_commit_menu(
                         Ok(patch) => {
                             ui.ctx().copy_text(patch);
                             model.toast(
-                                crate::tr!(model, "Patch copied to clipboard", "已复制补丁到剪贴板")
-                                    .to_string(),
+                                crate::tr!(
+                                    model,
+                                    "Patch copied to clipboard",
+                                    "已复制补丁到剪贴板"
+                                )
+                                .to_string(),
                                 ToastKind::Info,
                             );
                         }

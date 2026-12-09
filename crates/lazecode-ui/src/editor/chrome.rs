@@ -45,7 +45,13 @@ pub(super) fn draw_tabbar(
                 TabKind::Image(_) => None,
                 TabKind::File(_) => None,
             };
-            (tab.id, crate::widgets::tab_label(&tab.title()), path, tab.is_dirty(), badge)
+            (
+                tab.id,
+                crate::widgets::tab_label(&tab.title()),
+                path,
+                tab.is_dirty(),
+                badge,
+            )
         })
         .collect();
     let active = project.active_tab;

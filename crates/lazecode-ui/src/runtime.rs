@@ -818,7 +818,9 @@ impl UiRuntime {
         let zh = model.settings.language.is_zh();
         let msg = match (mode, paths.len(), zh) {
             (TreeClipboardMode::Cut, 1, true) => "已剪切文件，可在目标目录粘贴".to_string(),
-            (TreeClipboardMode::Cut, 1, false) => "Cut 1 item — paste in destination folder".to_string(),
+            (TreeClipboardMode::Cut, 1, false) => {
+                "Cut 1 item — paste in destination folder".to_string()
+            }
             (TreeClipboardMode::Cut, n, true) => format!("已剪切 {n} 项，可在目标目录粘贴"),
             (TreeClipboardMode::Cut, n, false) => {
                 format!("Cut {n} items — paste in destination folder")
@@ -929,11 +931,7 @@ impl UiRuntime {
 
     /// Execute Copy/Cut Paste into `dest_dir`, recording workspace Undo/Redo &
     /// Local History entries cleanly.
-    pub fn paste_tree_clipboard(
-        &mut self,
-        model: &mut AppModel,
-        dest_dir: &std::path::Path,
-    ) {
+    pub fn paste_tree_clipboard(&mut self, model: &mut AppModel, dest_dir: &std::path::Path) {
         let Some(clip) = self.tree_clipboard.clone() else {
             return;
         };

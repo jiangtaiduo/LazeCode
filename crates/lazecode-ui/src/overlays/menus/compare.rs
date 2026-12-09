@@ -124,10 +124,8 @@ pub(super) fn draw_compare_user_menu(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (i, author) in authors.iter().enumerate() {
-                    let (row, response) = ui.allocate_exact_size(
-                        Vec2::new(inner.width(), 22.0),
-                        Sense::click(),
-                    );
+                    let (row, response) =
+                        ui.allocate_exact_size(Vec2::new(inner.width(), 22.0), Sense::click());
                     if response.hovered() {
                         ui.painter()
                             .rect_filled(row, egui::CornerRadius::same(3), p.hover);
@@ -269,9 +267,19 @@ pub(super) fn draw_compare_ref_menu(
                 sides.right.commits.clone()
             };
             let active = if side == 0 {
-                model.ui.compare_branches.left_view.selected_ref_filter.clone()
+                model
+                    .ui
+                    .compare_branches
+                    .left_view
+                    .selected_ref_filter
+                    .clone()
             } else {
-                model.ui.compare_branches.right_view.selected_ref_filter.clone()
+                model
+                    .ui
+                    .compare_branches
+                    .right_view
+                    .selected_ref_filter
+                    .clone()
             };
             (commits, active)
         }
@@ -290,10 +298,8 @@ pub(super) fn draw_compare_ref_menu(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (i, name) in refs.iter().enumerate() {
-                    let (row, response) = ui.allocate_exact_size(
-                        Vec2::new(inner.width(), 22.0),
-                        Sense::click(),
-                    );
+                    let (row, response) =
+                        ui.allocate_exact_size(Vec2::new(inner.width(), 22.0), Sense::click());
                     if response.hovered() {
                         ui.painter()
                             .rect_filled(row, egui::CornerRadius::same(3), p.hover);
@@ -326,11 +332,7 @@ pub(super) fn draw_compare_ref_menu(
                         Align2::LEFT_CENTER,
                     );
                     if response.clicked() {
-                        picked = Some(if i == 0 {
-                            None
-                        } else {
-                            Some(name.to_string())
-                        });
+                        picked = Some(if i == 0 { None } else { Some(name.to_string()) });
                     }
                 }
             });

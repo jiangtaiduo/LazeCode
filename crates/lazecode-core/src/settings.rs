@@ -388,17 +388,6 @@ impl Settings {
         self.commit_history.truncate(10);
     }
 
-    /// Fill endpoint/key defaults left empty by older settings so signed
-    /// updates work without a hand edit.
-    fn migrate_updater_defaults(&mut self) {
-        if self.update_endpoint.trim().is_empty() {
-            self.update_endpoint = Self::default().update_endpoint;
-        }
-        if self.update_public_key.trim().is_empty() {
-            self.update_public_key = Self::default().update_public_key;
-        }
-    }
-
     /// `true` when both the endpoint and the pinned signing key are set.
     /// The UI disables every updater control while this is `false`.
     pub fn updates_configured(&self) -> bool {
@@ -423,15 +412,24 @@ impl Settings {
     }
 
     pub fn load() -> (Self, Option<String>) {
-        let path = Self::path();
+        Self::load_from(&Self::path())
+    }
+
+    /// Load `settings.toml` from an explicit directory. Used by the
+    /// per-window config isolation path and its tests; every window reads its
+    /// own copy instead of the shared default location.
+    pub fn load_from_dir(dir: &Path) -> (Self, Option<String>) {
+        Self::load_from(&dir.join("settings.toml"))
+    }
+
+    fn load_from(path: &Path) -> (Self, Option<String>) {
         if !path.exists() {
             return (Self::default(), None);
         }
-        match std::fs::read_to_string(&path) {
+        match std::fs::read_to_string(path) {
             Ok(text) => match toml::from_str::<Settings>(&text) {
                 Ok(mut settings) => {
                     settings.normalise();
-                    settings.migrate_updater_defaults();
                     (settings, None)
                 }
                 Err(err) => (
@@ -447,11 +445,14 @@ impl Settings {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        let dir = Self::config_dir();
-        std::fs::create_dir_all(&dir)?;
+        self.save_to_dir(&Self::config_dir())
+    }
+
+    /// Write `settings.toml` into an explicit directory (per-window config).
+    pub fn save_to_dir(&self, dir: &Path) -> anyhow::Result<()> {
+        std::fs::create_dir_all(dir)?;
         let text = toml::to_string_pretty(self)?;
-        let path = Self::path();
-        lazecode_fs::file::write_atomic(&path, text.as_bytes())
+        lazecode_fs::file::write_atomic(&dir.join("settings.toml"), text.as_bytes())
             .map_err(|err| anyhow::anyhow!("{err}"))?;
         Ok(())
     }
@@ -581,11 +582,14 @@ impl WorkspaceFile {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        let dir = Settings::config_dir();
-        std::fs::create_dir_all(&dir)?;
+        self.save_to_dir(&Settings::config_dir())
+    }
+
+    /// Write `workspace.toml` into an explicit directory (per-window config).
+    pub fn save_to_dir(&self, dir: &Path) -> anyhow::Result<()> {
+        std::fs::create_dir_all(dir)?;
         let text = toml::to_string_pretty(self)?;
-        let path = Self::path();
-        lazecode_fs::file::write_atomic(&path, text.as_bytes())
+        lazecode_fs::file::write_atomic(&dir.join("workspace.toml"), text.as_bytes())
             .map_err(|err| anyhow::anyhow!("{err}"))?;
         Ok(())
     }
@@ -636,22 +640,34 @@ mod tests {
     }
 
     #[test]
-    fn empty_updater_fields_migrate_to_defaults() {
-        // Pre-updater installs saved empty strings; promote them to defaults.
-        let mut settings: Settings = toml::from_str(
-            "update_endpoint = \"\"
-update_public_key = \"\"\n",
-        )
-        .unwrap();
-        settings.migrate_updater_defaults();
-        assert!(settings.updates_configured());
-        assert!(settings.update_endpoint.starts_with("https://"));
-        assert!(!settings.update_public_key.is_empty());
-        // An operator-set endpoint is left untouched.
-        let mut settings: Settings =
-            toml::from_str("update_endpoint = \"https://example.test/m.json\"\n").unwrap();
-        settings.migrate_updater_defaults();
-        assert_eq!(settings.update_endpoint, "https://example.test/m.json");
+    fn explicitly_cleared_updater_fields_stay_empty_across_loads() {
+        // Clearing the endpoint/key is a deliberate "disable updates"; the
+        // next launch must not re-enable the defaults.
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            update_endpoint: String::new(),
+            update_public_key: String::new(),
+            ..Settings::default()
+        };
+        settings.save_to_dir(dir.path()).unwrap();
+        let (loaded, warning) = Settings::load_from_dir(dir.path());
+        assert!(warning.is_none());
+        assert!(loaded.update_endpoint.is_empty());
+        assert!(loaded.update_public_key.is_empty());
+        assert!(!loaded.updates_configured());
+
+        // Saving and loading again keeps them empty.
+        loaded.save_to_dir(dir.path()).unwrap();
+        let (reloaded, warning) = Settings::load_from_dir(dir.path());
+        assert!(warning.is_none());
+        assert!(reloaded.update_endpoint.is_empty());
+        assert!(reloaded.update_public_key.is_empty());
+        assert!(!reloaded.updates_configured());
+
+        // Absent fields still fall back to the shipped defaults.
+        let (defaults, _) = Settings::load_from_dir(&dir.path().join("missing"));
+        assert!(defaults.update_endpoint.starts_with("https://"));
+        assert!(defaults.updates_configured());
     }
 
     #[test]

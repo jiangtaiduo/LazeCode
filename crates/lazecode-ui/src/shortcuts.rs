@@ -234,8 +234,7 @@ pub fn handle(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
                             name: tab.title(),
                         };
                     } else {
-                        let was_compare =
-                            matches!(tab.kind, lazecode_core::TabKind::Compare(_));
+                        let was_compare = matches!(tab.kind, lazecode_core::TabKind::Compare(_));
                         model.close_tab(index, id);
                         if was_compare {
                             model.ui.compare_branches =

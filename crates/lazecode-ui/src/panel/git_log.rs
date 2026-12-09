@@ -1029,10 +1029,8 @@ pub(super) fn draw_git_log(
         || query.date != lazecode_core::DatePreset::All
         || !query.path.is_empty();
     if filters_active && button_x + 22.0 <= max_chip_right {
-        let clear_rect = Rect::from_min_size(
-            Pos2::new(button_x, filter.top() + 5.0),
-            Vec2::splat(20.0),
-        );
+        let clear_rect =
+            Rect::from_min_size(Pos2::new(button_x, filter.top() + 5.0), Vec2::splat(20.0));
         let clear_resp = icon_button(ui, clear_rect, Icon::X, false, theme);
         if clear_resp.hovered() {
             clear_resp.show_tooltip_text(crate::tr!(model, "Clear all filters", "清除全部筛选"));

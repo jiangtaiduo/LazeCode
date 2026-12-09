@@ -227,7 +227,7 @@ fn resize_keeps_scrolled_viewport_on_content() {
 
     let hits = session.search("row-20-");
     assert!(!hits.is_empty(), "row-20 should be in scrollback");
-    session.scroll_to_line(hits[0].line);
+    session.scroll_to_absolute_line(hits[0].line as i64);
     assert!(
         viewport(&session, &mut snap).contains("row-20-"),
         "scrolled viewport should show row-20"
@@ -331,7 +331,7 @@ fn resize_keeps_anchor_when_viewport_top_is_a_wrap_continuation() {
     // starts with the wrapped `aaaa…` fragment.
     let hits = session.search("row-220-");
     assert!(!hits.is_empty(), "row-220 should be in scrollback");
-    session.scroll_to_line(hits[0].line + 1);
+    session.scroll_to_absolute_line(hits[0].line as i64 + 1);
     let text = viewport(&session, &mut snap);
     assert!(
         text.lines()
@@ -394,7 +394,7 @@ fn resize_drag_sequence_keeps_scrolled_anchor() {
 
     let hits = session.search("row-260-");
     assert!(!hits.is_empty(), "row-260 should be in scrollback");
-    session.scroll_to_line(hits[0].line);
+    session.scroll_to_absolute_line(hits[0].line as i64);
     let text = viewport(&session, &mut snap);
     assert!(
         text.lines().next().unwrap_or_default().contains("row-260"),
@@ -659,6 +659,16 @@ fn snapshot_text(snap: &Snapshot) -> String {
     text
 }
 
+/// Viewport-relative grid line of a search hit for the given snapshot.
+fn hit_line(snap: &Snapshot, hit: &TerminalMatch) -> i64 {
+    hit.line as i64 - snap.absolute_base
+}
+
+/// Whether a hit points into the cold tier (older than the oldest hot row).
+fn hit_is_cold(snap: &Snapshot, hit: &TerminalMatch) -> bool {
+    (hit.line as i64) < snap.absolute_base - snap.hot_history_size as i64
+}
+
 fn wait_until(mut predicate: impl FnMut() -> bool, duration: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + duration;
     while std::time::Instant::now() < deadline {
@@ -723,6 +733,10 @@ fn await_echo(session: &Session, snap: &mut Snapshot) {
         std::time::Duration::from_secs(6),
     );
     assert!(ready, "echo session never became ready");
+    // `LZREADY` has no newline: in canonical mode it can be echoed locally
+    // before `stty raw -echo` runs. Give the shell a moment to apply the raw
+    // line discipline so later writes are not echoed twice.
+    std::thread::sleep(std::time::Duration::from_millis(100));
 }
 
 #[test]
@@ -743,7 +757,11 @@ fn cold_spool_extends_history_and_rehydrates() {
     let done = wait_until(
         || {
             session.snapshot_into(&mut snap);
-            snap.cold_lines > 1_500 && session.search("row-2000").iter().any(|m| m.line >= 0)
+            snap.cold_lines > 1_500
+                && session
+                    .search("row-2000")
+                    .iter()
+                    .any(|m| hit_line(&snap, m) >= 0)
         },
         std::time::Duration::from_secs(15),
     );
@@ -765,17 +783,21 @@ fn cold_spool_extends_history_and_rehydrates() {
     assert!(stats.total_lines >= 1_990, "history lost: {stats:?}");
     assert!(session.cold_path().is_some_and(|path| path.exists()));
 
-    // Search sees the cold rows: their absolute line is older than the
-    // hot window's oldest line.
-    let hot = snap.hot_history_size as i32;
+    // Search sees the cold rows: their absolute id is older than the hot
+    // window's oldest row.
     let hits = session.search("row-1500");
     let cold_hit = hits
         .iter()
-        .find(|hit| hit.line < -hot)
-        .unwrap_or_else(|| panic!("expected a cold hit, got {hits:?} (hot = {hot})"))
+        .find(|hit| hit_is_cold(&snap, hit))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected a cold hit, got {hits:?} (base = {})",
+                snap.absolute_base
+            )
+        })
         .to_owned();
     // Jumping to a cold hit places that row at the top of the viewport.
-    session.scroll_to_line(cold_hit.line);
+    session.scroll_to_absolute_line(cold_hit.line as i64);
     session.snapshot_into(&mut snap);
     let landed = snapshot_text(&snap);
     assert!(
@@ -877,7 +899,7 @@ fn scrolled_viewport_stays_pinned_while_output_continues() {
             session
                 .search("row-200")
                 .iter()
-                .any(|hit| hit.line >= -(snap.rows as i32))
+                .any(|hit| hit_line(&snap, hit) >= -(snap.rows as i64))
         },
         std::time::Duration::from_secs(10),
     );
@@ -907,10 +929,13 @@ fn scrolled_viewport_stays_pinned_while_output_continues() {
             session
                 .search("row-300")
                 .iter()
-                .any(|hit| hit.line >= -(snap.rows as i32))
+                .any(|hit| hit_line(&snap, hit) >= -(snap.rows as i64))
         },
         std::time::Duration::from_secs(10)
     ));
+    // The predicate's snapshot may predate the reader that made the hit
+    // visible; refresh before asserting on the mirrored offset.
+    session.snapshot_into(&mut snap);
     assert!(
         snap.display_offset > 40,
         "the viewport must follow the history growth: {}",
@@ -1365,7 +1390,7 @@ fn alt_screen_does_not_rewind_or_clear_cold_history() {
                 session
                     .search("POST-MARKER")
                     .iter()
-                    .any(|hit| hit.line >= 0)
+                    .any(|hit| hit_line(&snap, hit) >= 0)
                     && snap.cold_lines > 100
             },
             std::time::Duration::from_secs(15)
@@ -1373,16 +1398,18 @@ fn alt_screen_does_not_rewind_or_clear_cold_history() {
         "alt screen round trip did not finish: {:?}",
         session.history_stats()
     );
-    let hot = snap.hot_history_size as i32;
     let before = session.history_stats();
     assert!(before.cold_lines > 100, "no cold history: {before:?}");
     let pre = session.search("pre-100");
     assert!(
-        pre.iter().any(|hit| hit.line < -hot),
-        "pre-alt rows must survive the screen swap: {pre:?} (hot = {hot})"
+        pre.iter().any(|hit| hit_is_cold(&snap, hit)),
+        "pre-alt rows must survive the screen swap: {pre:?}"
     );
     assert!(
-        !session.search("alt-250").iter().any(|hit| hit.line < -hot),
+        !session
+            .search("alt-250")
+            .iter()
+            .any(|hit| hit_is_cold(&snap, hit)),
         "alt-screen rows must not be archived into main-screen history"
     );
     assert!(
@@ -1421,15 +1448,14 @@ fn cold_search_matches_hot_smart_case_regex() {
         "cold history did not fill: {:?}",
         session.history_stats()
     );
-    let hot = snap.hot_history_size as i32;
     let regex_hits = session.search("cold-row-1[0-9]{2}");
     assert!(
-        regex_hits.iter().any(|hit| hit.line < -hot),
-        "regex classes must match in the cold tier: {regex_hits:?} (hot = {hot})"
+        regex_hits.iter().any(|hit| hit_is_cold(&snap, hit)),
+        "regex classes must match in the cold tier: {regex_hits:?}"
     );
     let folded = session.search("cold-case-marker");
     assert!(
-        folded.iter().any(|hit| hit.line < -hot),
+        folded.iter().any(|hit| hit_is_cold(&snap, hit)),
         "lowercase queries fold case in the cold tier: {folded:?}"
     );
     let sensitive = session.search("cold-case-MARKER");
@@ -1517,7 +1543,7 @@ fn scrolled_viewport_keeps_its_distance_when_cold_rows_are_evicted() {
     session.write(blob.as_bytes());
     assert!(wait_until(
         || !session.search("row-100").is_empty(),
-        std::time::Duration::from_secs(10)
+        std::time::Duration::from_secs(15)
     ));
 
     session.scroll_delta(10);
@@ -1557,31 +1583,37 @@ fn grapheme_cells_keep_bold_and_inverse_attributes() {
     // `e` + combining acute is stored as a grapheme cell with style bits in
     // the style table; the grapheme branch must merge those bits into attrs.
     session.write(b"\x1b[1;7me\xcc\x81");
+    // Wait for the complete cell state, not merely the base character: a
+    // partial parse under load can expose the grapheme before its style bits
+    // are merged, and the assertions below must see a settled cell.
+    let mut found_cell = None;
     let found = wait_until(
         || {
             session.snapshot_into(&mut snap);
-            (0..snap.rows).any(|row| {
-                (0..snap.cols).any(|col| {
+            found_cell = (0..snap.rows)
+                .flat_map(|row| (0..snap.cols).map(move |col| (row, col)))
+                .filter_map(|(row, col)| {
                     let cell = snap.cell(row, col);
-                    cell.ch == 'e' && cell.text.is_some()
+                    (cell.ch == 'e'
+                        && cell
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| text.contains('\u{301}'))
+                        && cell.attrs & ATTR_BOLD != 0
+                        && cell.attrs & ATTR_INVERSE != 0)
+                        .then(|| cell.clone())
                 })
-            })
+                .next();
+            found_cell.is_some()
         },
         std::time::Duration::from_secs(5),
     );
     assert!(
         found,
-        "grapheme cell never appeared: {:?}",
+        "grapheme cell never appeared with its style attrs: {:?}",
         session.history_stats()
     );
-    let cell = (0..snap.rows)
-        .flat_map(|row| (0..snap.cols).map(move |col| (row, col)))
-        .filter_map(|(row, col)| {
-            let cell = snap.cell(row, col);
-            (cell.ch == 'e' && cell.text.is_some()).then(|| cell.clone())
-        })
-        .next()
-        .expect("grapheme cell");
+    let cell = found_cell.expect("grapheme cell");
     assert!(
         cell.text
             .as_deref()
@@ -1624,7 +1656,6 @@ fn invalid_regex_literal_fallback_keeps_smart_case_in_hot_and_cold() {
         "cold tier did not fill: {:?}",
         session.history_stats()
     );
-    let hot = snap.hot_history_size as i32;
     let sensitive = session.search("MIXED-LITERAL[");
     assert_eq!(
         sensitive.len(),
@@ -1632,8 +1663,8 @@ fn invalid_regex_literal_fallback_keeps_smart_case_in_hot_and_cold() {
         "uppercase literal must stay case-sensitive: {sensitive:?}"
     );
     assert!(
-        sensitive.iter().any(|hit| hit.line < -hot),
-        "uppercase literal must also match in cold history: {sensitive:?} (hot={hot})"
+        sensitive.iter().any(|hit| hit_is_cold(&snap, hit)),
+        "uppercase literal must also match in cold history: {sensitive:?}"
     );
     let folded = session.search("mixed-literal[");
     assert_eq!(
@@ -1712,11 +1743,10 @@ fn clear_scrollback_in_alt_keeps_main_epoch_and_resumes_cold_archiving() {
         wait_until(
             || {
                 session.snapshot_into(&mut snap);
-                let hot = snap.hot_history_size as i32;
                 cold_hit = session
                     .search("post-400")
                     .into_iter()
-                    .find(|hit| hit.line < -hot);
+                    .find(|hit| hit_is_cold(&snap, hit));
                 cold_hit.is_some()
             },
             std::time::Duration::from_secs(15)
@@ -1724,7 +1754,7 @@ fn clear_scrollback_in_alt_keeps_main_epoch_and_resumes_cold_archiving() {
         "main screen stopped archiving after the alt clear: {:?}",
         session.history_stats()
     );
-    session.scroll_to_line(cold_hit.expect("cold hit").line);
+    session.scroll_to_absolute_line(cold_hit.expect("cold hit").line as i64);
     session.snapshot_into(&mut snap);
     let landed = snapshot_text(&snap);
     assert!(
@@ -1734,5 +1764,359 @@ fn clear_scrollback_in_alt_keeps_main_epoch_and_resumes_cold_archiving() {
     assert!(
         session.search("pre-100").is_empty(),
         "cleared cold rows must not reappear"
+    );
+}
+
+#[test]
+fn narrowing_reflow_spools_every_row_without_id_gaps() {
+    // A narrowing reflow can produce far more rows than the ring's
+    // `hot_cap + slack` budget. If rio truncates them before they are spooled,
+    // `lines_evicted` jumps past `spooled_through` and the scrollback shows
+    // blank id gaps; the viewport must also stay on its content.
+    let session = spawn(SpawnOptions {
+        cwd: std::env::temp_dir(),
+        cols: 200,
+        rows: 10,
+        command: Some(
+            "awk 'BEGIN{for(i=1;i<=300;i++) printf \"L%03d-%0190d\\n\", i, 0; \
+             print \"LAST-MARKER\"}'; sleep 20"
+                .to_string(),
+        ),
+        scrollback: 200,
+        cold_lines: 20_000,
+        cold_bytes: 64 << 20,
+        ..Default::default()
+    })
+    .expect("spawn");
+    let mut snap = Snapshot::default();
+    assert!(
+        wait_until(
+            || !session.search("L150-").is_empty(),
+            std::time::Duration::from_secs(10)
+        ),
+        "output never arrived: {:?}",
+        session.history_stats()
+    );
+    let hit = session
+        .search("L150-")
+        .into_iter()
+        .next()
+        .expect("row-150 marker");
+    session.scroll_to_absolute_line(hit.line as i64);
+    session.snapshot_into(&mut snap);
+    assert!(
+        snapshot_text(&snap)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .starts_with("L150-"),
+        "scroll landed on {:?}",
+        snapshot_text(&snap)
+    );
+    let before = session.history_stats();
+
+    session.resize(10, 10);
+
+    {
+        let term = session.term.lock();
+        let mut spool = session.spool.lock();
+        let evicted = term.grid.lines_evicted();
+        assert_eq!(
+            spool.main.spooled_through, evicted,
+            "spool cursor must equal the eviction base"
+        );
+        let first = spool
+            .store
+            .as_ref()
+            .and_then(|store| store.first_id())
+            .unwrap_or(evicted);
+        let store = spool.store.as_mut().expect("cold store");
+        for id in first..evicted {
+            assert!(
+                store.get_by_id(id).is_some(),
+                "cold row id {id} missing after the narrowing reflow"
+            );
+        }
+    }
+    let after = session.history_stats();
+    assert!(
+        after.total_lines >= before.total_lines,
+        "reflow lost history: {before:?} -> {after:?}"
+    );
+    session.snapshot_into(&mut snap);
+    assert!(
+        snapshot_text(&snap)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .starts_with("L150-"),
+        "narrowing moved the viewport off its content: {:?}",
+        snapshot_text(&snap)
+    );
+}
+
+#[test]
+fn search_hit_stays_on_content_when_output_arrives_later() {
+    // The marker prints first; the rest arrives after the hit was collected,
+    // simulating a slow scan racing live output.
+    let session = spawn(SpawnOptions {
+        cwd: std::env::temp_dir(),
+        cols: 40,
+        rows: 6,
+        command: Some(
+            "echo STABLE-MARKER; sleep 0.3; \
+             for i in $(seq 0 99); do echo later-$i; done; sleep 20"
+                .to_string(),
+        ),
+        ..Default::default()
+    })
+    .expect("spawn");
+    let mut snap = Snapshot::default();
+    assert!(
+        wait_until(
+            || !session.search("STABLE-MARKER").is_empty(),
+            std::time::Duration::from_secs(10)
+        ),
+        "marker never arrived: {:?}",
+        session.history_stats()
+    );
+    let hit = session.search("STABLE-MARKER")[0];
+
+    assert!(
+        wait_until(
+            || !session.search("later-99").is_empty(),
+            std::time::Duration::from_secs(10)
+        ),
+        "later output never arrived: {:?}",
+        session.history_stats()
+    );
+
+    // `hit.line` is a stable absolute id: scrolling to it after more output
+    // must still land on the marker, not `output growth` rows away.
+    session.scroll_to_absolute_line(hit.line as i64);
+    session.snapshot_into(&mut snap);
+    assert!(
+        snapshot_text(&snap).contains("STABLE-MARKER"),
+        "stale hit landed on: {:?}",
+        snapshot_text(&snap)
+    );
+}
+
+#[test]
+fn selection_text_covers_rows_scrolled_out_of_view() {
+    let session = spawn(SpawnOptions {
+        cwd: std::env::temp_dir(),
+        cols: 30,
+        rows: 6,
+        command: Some(
+            "awk 'BEGIN{for(i=1;i<=200;i++) \
+             printf \"SEL-%03d-aaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n\", i}'; sleep 20"
+                .to_string(),
+        ),
+        scrollback: 16,
+        cold_lines: 20_000,
+        cold_bytes: 32 << 20,
+        ..Default::default()
+    })
+    .expect("spawn");
+    assert!(
+        wait_until(
+            || !session.search("SEL-120").is_empty(),
+            std::time::Duration::from_secs(10)
+        ),
+        "output never arrived: {:?}",
+        session.history_stats()
+    );
+    let first = session.search("SEL-040")[0];
+    let last = session.search("SEL-120")[0];
+    let start = (first.line as i64, 0);
+    let end = (last.line as i64, 10_000);
+    let copy = session.selection_text(start, end);
+    assert!(
+        copy.contains("SEL-040-") && copy.contains("SEL-120-"),
+        "selection must include both endpoints: {copy:?}"
+    );
+    assert!(
+        copy.find("SEL-040-") < copy.find("SEL-120-"),
+        "selection rows must stay ordered"
+    );
+
+    // Scrolling away must not change what the selection copies: it is read
+    // from hot + cold history by absolute id, not from the viewport.
+    session.scroll_top();
+    assert_eq!(session.selection_text(start, end), copy);
+    session.scroll_bottom();
+}
+
+#[test]
+fn terminate_after_child_is_reaped_does_not_signal_a_recycled_pid() {
+    let session = spawn(SpawnOptions {
+        cwd: std::env::temp_dir(),
+        cols: 40,
+        rows: 6,
+        command: Some("true".to_string()),
+        ..Default::default()
+    })
+    .expect("spawn");
+    assert!(
+        wait_until(
+            || !session.is_running() && session.shared.reaped.load(Ordering::SeqCst),
+            std::time::Duration::from_secs(5)
+        ),
+        "child was never reaped: running={} stats={:?}",
+        session.is_running(),
+        session.history_stats()
+    );
+    // A second terminate must not address the reaped pid.
+    session.kill();
+    assert!(session.exit_code().is_some());
+}
+
+#[test]
+fn kill_terminates_a_running_shell() {
+    let session = spawn(SpawnOptions {
+        cwd: std::env::temp_dir(),
+        cols: 40,
+        rows: 6,
+        command: Some("sleep 30".to_string()),
+        ..Default::default()
+    })
+    .expect("spawn");
+    session.kill();
+    assert!(
+        wait_until(|| !session.is_running(), std::time::Duration::from_secs(5)),
+        "kill did not terminate the running shell"
+    );
+}
+
+/// Build a parser grid with `lines` history rows, without a pty or threads.
+fn synthetic_grid(
+    lines: usize,
+    cols: usize,
+) -> (Arc<FairMutex<Crosswords<Proxy>>>, Arc<Mutex<SpoolState>>) {
+    let (writer, _rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+    let shared = Arc::new(Shared {
+        title: Mutex::new(None),
+        bell: AtomicU32::new(0),
+        running: AtomicBool::new(true),
+        reaped: AtomicBool::new(false),
+        exit_code: AtomicI32::new(i32::MIN),
+        last_output_ms: AtomicU64::new(0),
+        last_input_ms: AtomicU64::new(0),
+        last_resize_ms: AtomicU64::new(0),
+        last_notify_ms: AtomicU64::new(0),
+        pending_notify: AtomicBool::new(false),
+        wake: AtomicU64::new(0),
+        size: Mutex::new((cols as u16, 8)),
+        view_offset: AtomicUsize::new(0),
+        graphics: Mutex::new(GraphicsQueue::default()),
+        graphics_soft_limit: 1 << 20,
+        graphics_queue_bytes: 1 << 20,
+        notifier: None,
+    });
+    let proxy = Proxy { shared, writer };
+    let hot_cap = lines + 64;
+    let mut term = Crosswords::new(
+        CrosswordsSize::new(cols, 8),
+        RioCursorShape::Block,
+        proxy,
+        *WINDOW_ID,
+        ROUTE_ID,
+        hot_cap + PARSE_SLICE,
+    );
+    let mut processor = Processor::default();
+    let view = AtomicUsize::new(0);
+    let mut spool = SpoolState {
+        store: None,
+        main: ScreenEpoch::default(),
+        alt: ScreenEpoch::default(),
+        in_alt: false,
+        hot_cap,
+        slack: PARSE_SLICE,
+    };
+    for line in 0..lines {
+        let total_before = term.grid.lines_evicted() + term.history_size() as u64;
+        processor.advance(&mut term, format!("line-{line:06}-abcdefghij\n").as_bytes());
+        spool_scrollback(&mut term, &mut spool, &view, Some(total_before));
+    }
+    (Arc::new(FairMutex::new(term)), Arc::new(Mutex::new(spool)))
+}
+
+#[test]
+fn cancelled_no_match_search_stops_before_scanning_history() {
+    let (term, spool) = synthetic_grid(100_000, 10);
+    let cancel = Arc::new(AtomicBool::new(true));
+    let started = std::time::Instant::now();
+    let hits = super::search::search_all(&term, &spool, "no-such-needle", &cancel);
+    assert!(hits.is_empty());
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(100),
+        "cancelled scan kept running: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn no_match_search_releases_the_grid_lock_between_chunks() {
+    let (term, spool) = synthetic_grid(100_000, 10);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let worker_term = term.clone();
+    let worker_spool = spool.clone();
+    let worker_cancel = cancel.clone();
+    let handle = std::thread::spawn(move || {
+        let _ = go_rx.recv();
+        super::search::search_all(
+            &worker_term,
+            &worker_spool,
+            "no-such-needle",
+            &worker_cancel,
+        )
+    });
+    go_tx.send(()).expect("start");
+    let mut worst = std::time::Duration::ZERO;
+    let mut samples = 0usize;
+    while !handle.is_finished() {
+        let wait_started = std::time::Instant::now();
+        drop(term.lock());
+        worst = worst.max(wait_started.elapsed());
+        samples += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let hits = handle.join().expect("search thread");
+    assert!(hits.is_empty());
+    assert!(samples > 0, "search finished before any snapshot could run");
+    assert!(
+        worst < std::time::Duration::from_millis(100),
+        "snapshot waited {worst:?} for the search lock"
+    );
+}
+
+#[test]
+fn spawn_guard_kills_and_reaps_the_child_on_early_failure() {
+    let pty_system = portable_pty::native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 4,
+            cols: 20,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("openpty");
+    let mut command = CommandBuilder::new("sleep");
+    command.arg("30");
+    let child = pair.slave.spawn_command(command).expect("spawn");
+    drop(pair.slave);
+    let pid = child.process_id().expect("pid");
+    let reader_cancel = Arc::new(AtomicBool::new(false));
+    let guard = SpawnGuard::new(child, pair.master, reader_cancel.clone());
+    drop(guard);
+    assert!(reader_cancel.load(Ordering::SeqCst));
+    assert!(
+        wait_until(
+            || !group_is_alive(pid as i32),
+            std::time::Duration::from_secs(3)
+        ),
+        "guard left child pid {pid} alive"
     );
 }

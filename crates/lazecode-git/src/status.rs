@@ -620,7 +620,7 @@ fn counts_until(
     Ok(counts)
 }
 
-fn upstream_ref(repo: &gix::Repository, branch: &str) -> Option<String> {
+pub(crate) fn upstream_ref(repo: &gix::Repository, branch: &str) -> Option<String> {
     let config = repo.config_snapshot();
     let remote = config
         .string(&format!("branch.{branch}.remote"))?

@@ -318,10 +318,15 @@ fn switch_worktree(
     target: &TreeMap,
     old: &TreeMap,
 ) -> Result<()> {
+    let old_paths: std::collections::BTreeSet<String> = old.keys().cloned().collect();
+    let mut owned: std::collections::BTreeSet<String> = old_paths.clone();
+    let switched =
+        crate::ops::plan_file_directory_switches(workdir, &old_paths, &mut owned, target.keys())?;
     for path in old.keys().chain(target.keys()) {
-        safe_worktree_join(workdir, path)?;
+        crate::ops::ensure_safe_ancestors_ignoring(workdir, path, &switched)?;
     }
-    let backup = CheckoutBackup::capture(repo, workdir, old.keys().chain(target.keys()))?;
+    let backup =
+        CheckoutBackup::capture_with(repo, workdir, old.keys().chain(target.keys()), &switched)?;
     let result = (|| -> Result<()> {
         for path in old.keys() {
             if target.contains_key(path) {
@@ -329,6 +334,10 @@ fn switch_worktree(
             }
             let absolute = safe_worktree_join(workdir, path)?;
             match std::fs::symlink_metadata(&absolute) {
+                Ok(metadata) if metadata.is_dir() && switched.contains(path) => {
+                    std::fs::remove_dir_all(&absolute)?;
+                    remove_empty_parents(workdir, Path::new(path));
+                }
                 Ok(metadata) if metadata.is_dir() => {
                     anyhow::bail!("refusing to remove directory {}", absolute.display());
                 }
@@ -778,10 +787,29 @@ pub fn stash_apply_with(root: &Path, stash: &str, options: &StashApplyOptions) -
             theirs: new_entry.copied(),
         });
     }
-    if actions.is_empty() && conflicts.is_empty() {
+    // Index-only stashed changes (staged content whose worktree matches the
+    // base) produce no worktree actions. Reinstatement must still run, so the
+    // candidate set is derived from base vs the stash's index tree rather
+    // than from the paths the worktree rewrite happened to touch.
+    let mut reinstate_paths: Vec<String> = Vec::new();
+    if options.reinstate_index {
+        let mut seen: std::collections::BTreeSet<&String> = std::collections::BTreeSet::new();
+        let requested: Box<dyn Iterator<Item = &String> + '_> = match &options.paths {
+            Some(paths) => Box::new(paths.iter()),
+            None => Box::new(index.keys().chain(base.keys()).chain(new.keys())),
+        };
+        for path in requested {
+            if !seen.insert(path) {
+                continue;
+            }
+            if base.get(path) != index.get(path) {
+                reinstate_paths.push(path.clone());
+            }
+        }
+    }
+    if actions.is_empty() && conflicts.is_empty() && reinstate_paths.is_empty() {
         return Ok("stash applied".to_string());
     }
-    let applied_paths: Vec<String> = actions.iter().map(|(path, _)| path.clone()).collect();
     // Conflicts/index reinstatement need index.lock. Take it before any
     // worktree write so a lock failure cannot leave a half-applied stash.
     let index_lock = if !conflicts.is_empty() || options.reinstate_index {
@@ -859,14 +887,8 @@ pub fn stash_apply_with(root: &Path, stash: &str, options: &StashApplyOptions) -
         return Err(error);
     }
     if let Some(lock) = index_lock {
-        if let Err(error) = commit_applied_index(
-            lock,
-            &base,
-            &index,
-            &conflicts,
-            &applied_paths,
-            options.reinstate_index,
-        ) {
+        if let Err(error) = commit_applied_index(lock, &base, &index, &conflicts, &reinstate_paths)
+        {
             if let Err(restore_error) = backup.restore() {
                 log::error!("stash apply rollback failed: {restore_error}");
             }
@@ -897,22 +919,17 @@ fn commit_applied_index(
     base: &TreeMap,
     stash_index: &TreeMap,
     conflicts: &[StashConflict],
-    applied_paths: &[String],
-    reinstate_index: bool,
+    reinstate_paths: &[String],
 ) -> Result<()> {
     let conflicted: std::collections::BTreeSet<&str> = conflicts
         .iter()
         .map(|conflict| conflict.path.as_str())
         .collect();
-    let relevant: Vec<&String> = if reinstate_index {
-        applied_paths
-            .iter()
-            .filter(|path| !conflicted.contains(path.as_str()))
-            .filter(|path| base.get(*path) != stash_index.get(*path))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let relevant: Vec<&String> = reinstate_paths
+        .iter()
+        .filter(|path| !conflicted.contains(path.as_str()))
+        .filter(|path| base.get(*path) != stash_index.get(*path))
+        .collect();
     if conflicts.is_empty() && relevant.is_empty() {
         // Nothing to write; dropping the lock leaves the index untouched.
         return Ok(());
@@ -1088,12 +1105,30 @@ pub fn stash_drop(root: &Path, stash: &str) -> Result<String> {
     ref_lock
         .write_all(format!("{top}\n").as_bytes())
         .map_err(|error| anyhow!("cannot write refs/stash: {error}"))?;
-    log_lock
-        .commit()
-        .map_err(|error| anyhow!("cannot publish stash reflog: {error}"))?;
+    // Publish the ref first: if the reflog publish then fails, the reflog is
+    // still the pre-drop version, so putting the old oid back leaves both
+    // files describing the same state. The reverse order would publish a
+    // reflog that no longer matches the ref.
     ref_lock
         .commit()
         .map_err(|error| anyhow!("cannot publish refs/stash: {error}"))?;
+    if let Err(error) = log_lock.commit() {
+        let rollback = (|| -> Result<()> {
+            let mut lock = gix::lock::File::acquire_to_update_resource(
+                &ref_path,
+                gix::lock::acquire::Fail::Immediately,
+                None,
+                0,
+            )?;
+            lock.write_all(format!("{current}\n").as_bytes())?;
+            lock.commit().map_err(|error| error.error)?;
+            Ok(())
+        })();
+        if let Err(rollback_error) = rollback {
+            log::error!("stash ref rollback failed after reflog error: {rollback_error}");
+        }
+        return Err(anyhow!("cannot publish stash reflog: {error}"));
+    }
     Ok(format!("Dropped {stash}"))
 }
 
@@ -1258,10 +1293,35 @@ pub fn diff_patch_paths(root: &Path, paths: &[String]) -> Result<String> {
             continue;
         }
         let relative = crate::ops::validate_repo_path(raw)?;
-        let path = relative.to_string_lossy().replace('\\', "/");
-        let absolute = safe_worktree_join(&workdir, &path)?;
+        // Never translate a filename byte: on Unix `\` is a normal character
+        // and rewriting it would point the patch at a different file.
+        let path = relative
+            .to_str()
+            .ok_or_else(|| anyhow!("path {raw:?} cannot be represented in a shelf patch"))?
+            .to_string();
+        let new = match safe_worktree_join(&workdir, &path) {
+            Ok(absolute) => worktree_entry(&repo, &path, &absolute, &mut filters)?,
+            Err(error) => {
+                // A tracked file replaced by a directory is a deletion, and
+                // a path whose ancestor is now a file is likewise absent.
+                // `safe_worktree_join` refuses both; probe without writing.
+                let probe = workdir.join(&path);
+                let metadata = std::fs::symlink_metadata(&probe);
+                let absent = metadata
+                    .as_ref()
+                    .map(|metadata| metadata.is_dir())
+                    .unwrap_or(false)
+                    || metadata
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| error.raw_os_error() == Some(20));
+                if !absent {
+                    return Err(error);
+                }
+                None
+            }
+        };
         let old = head_map.get(&path).copied();
-        let new = worktree_entry(&repo, &path, &absolute, &mut filters)?;
         if old == new {
             continue;
         }
@@ -1276,8 +1336,10 @@ fn render_patch_section(
     old: Option<TreeEntry>,
     new: Option<TreeEntry>,
 ) -> Result<String> {
+    let old_token = crate::patch::quote_path_token(&format!("a/{path}"));
+    let new_token = crate::patch::quote_path_token(&format!("b/{path}"));
     let mut out = String::new();
-    out.push_str(&format!("diff --git a/{path} b/{path}\n"));
+    out.push_str(&format!("diff --git {old_token} {new_token}\n"));
     match (old, new) {
         (None, Some(entry)) => out.push_str(&format!("new file mode {:06o}\n", entry.mode)),
         (Some(entry), None) => out.push_str(&format!("deleted file mode {:06o}\n", entry.mode)),
@@ -1290,11 +1352,11 @@ fn render_patch_section(
         _ => {}
     }
     match old {
-        Some(_) => out.push_str(&format!("--- a/{path}\n")),
+        Some(_) => out.push_str(&format!("--- {old_token}\n")),
         None => out.push_str("--- /dev/null\n"),
     }
     match new {
-        Some(_) => out.push_str(&format!("+++ b/{path}\n")),
+        Some(_) => out.push_str(&format!("+++ {new_token}\n")),
         None => out.push_str("+++ /dev/null\n"),
     }
 
@@ -1374,10 +1436,15 @@ pub fn shelf_files(root: &Path, name: &str) -> Result<Vec<String>> {
 fn patch_paths(patch: &str) -> Vec<String> {
     let mut paths = Vec::new();
     for line in patch.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git a/") {
-            if let Some((_, right)) = rest.split_once(" b/") {
-                paths.push(right.to_string());
-            }
+        if !line.starts_with("diff --git ") {
+            continue;
+        }
+        let Some((old, new)) = crate::patch::patch_header_paths(line) else {
+            continue;
+        };
+        match new.or(old) {
+            Some(path) if !path.is_empty() => paths.push(path),
+            _ => {}
         }
     }
     paths

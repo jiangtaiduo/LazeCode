@@ -3,24 +3,29 @@
 use super::prelude::*;
 use lazecode_terminal::TerminalMatch;
 
-/// Search hits address absolute lines of the main grid. In the alternate
-/// screen the drawn grid is a separate epoch and cold hits still carry line
-/// numbers from the alt grid's zero base, so neither can be highlighted or
-/// scrolled to without jumping to an unrelated row. Main-screen hits are
-/// accepted only when the line is actually addressable in this snapshot.
+/// Search hits address stable absolute row ids. A hit collected while output
+/// was still arriving may no longer be in the viewport (or may have scrolled
+/// into history), so every use rebases it against the current snapshot and
+/// rejects rows that are no longer addressable. Negative `line` values are
+/// legacy viewport-relative coordinates and pass through.
 pub fn presentable_search_hit(
     hit: Option<TerminalMatch>,
     snapshot: &Snapshot,
 ) -> Option<TerminalMatch> {
-    let hit = hit?;
+    let mut hit = hit?;
     if snapshot.modes.alt_screen {
         return None;
     }
-    let oldest = -i32::try_from(snapshot.history_size).unwrap_or(i32::MAX);
-    let newest = i32::try_from(snapshot.rows)
-        .unwrap_or(i32::MAX)
+    let line = snapshot.line_for_id(hit.line as i64);
+    let oldest = -i64::try_from(snapshot.history_size).unwrap_or(i64::MAX);
+    let newest = i64::try_from(snapshot.rows)
+        .unwrap_or(i64::MAX)
         .saturating_sub(1);
-    (hit.line >= oldest && hit.line <= newest).then_some(hit)
+    if line < oldest || line > newest {
+        return None;
+    }
+    hit.line = line.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    Some(hit)
 }
 
 /// Geometry of the in-terminal search bar. Shared by drawing and the pane's
@@ -95,10 +100,8 @@ pub(super) fn draw_search(
         state.query_changed();
     }
     if state.pump_search(session, ui.ctx()) {
-        if let Some(hit) = state.matches.first().copied() {
-            if presentable_search_hit(Some(hit), snapshot).is_some() {
-                session.scroll_to_line(hit.line);
-            }
+        if let Some(hit) = presentable_search_hit(state.matches.first().copied(), snapshot) {
+            session.scroll_to_line(hit.line);
         }
     }
     if ui.input(|input| input.key_pressed(Key::Escape)) {

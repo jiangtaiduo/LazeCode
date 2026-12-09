@@ -17,7 +17,10 @@ pub struct LocalHistoryDialogState {
     pub tab: HistoryDialogTab,
     pub compare_with_current: bool,
     pub filter: String,
-    pub entries: Vec<(lazecode_core::LocalHistoryEntry, lazecode_core::FileChangeRecord)>,
+    pub entries: Vec<(
+        lazecode_core::LocalHistoryEntry,
+        lazecode_core::FileChangeRecord,
+    )>,
     pub selected: usize,
     pub loaded: bool,
     /// Memoized result of `resolve_diff_texts` for the selected row: blob inflate

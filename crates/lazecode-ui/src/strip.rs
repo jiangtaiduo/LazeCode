@@ -271,8 +271,8 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         // Same short-track hazard as `widgets::scrollbar`: a squeeze must
         // never invert the clamp bounds.
         let track_h = track.height().max(0.0);
-        let thumb_h = (viewport.height() / content_height * track_h)
-            .clamp(20.0_f32.min(track_h), track_h);
+        let thumb_h =
+            (viewport.height() / content_height * track_h).clamp(20.0_f32.min(track_h), track_h);
         let t = (scroll / max_scroll).clamp(0.0, 1.0);
         let thumb = Rect::from_min_size(
             pos2(track.left(), track.top() + (track_h - thumb_h) * t),

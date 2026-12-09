@@ -569,9 +569,7 @@ impl JobQueue {
                 }
                 if !root.as_os_str().is_empty() {
                     let settings = model.settings.clone();
-                    if let Some(project) = model.project_mut_for_git_root(&root) {
-                        project.reload_tree(&settings);
-                    }
+                    self.refresh_tree(root.clone(), Arc::new(settings.ignored_patterns.clone()));
                     let log_query = model
                         .project_for_git_root(&root)
                         .map(|project| project.log_query.clone())
@@ -822,6 +820,7 @@ impl JobQueue {
                     self.dispatch_save(pending.root, path.clone(), pending.data, pending.revision);
                 }
                 if saved {
+                    self.clear_conflict(&path);
                     self.refresh_open_local_diffs(model, &root, Some(&path));
                     let commit = model
                         .project_mut_for_git_root(&root)
@@ -920,22 +919,22 @@ impl JobQueue {
                 name,
                 result,
             } => match result {
-                Ok(path) => {
-                    let ignored_patterns = model.settings.ignored_patterns.clone();
+                Ok((path, state)) => {
+                    // The worker already took a fresh Git snapshot; only retry
+                    // the refresh when that snapshot failed, otherwise the
+                    // same scan would run twice.
+                    let has_git = state.git.is_some();
                     if let Some(project) = model
                         .projects
                         .iter_mut()
                         .find(|project| project.root == project_root)
                     {
-                        project.attach_worktree(WorktreeState::load(
-                            name.clone(),
-                            path.clone(),
-                            false,
-                            &ignored_patterns,
-                        ));
+                        project.attach_worktree(*state);
                         project.log_loading = true;
                     }
-                    self.refresh_git(path.clone(), None);
+                    if !has_git {
+                        self.refresh_git(path.clone(), None);
+                    }
                     if path != project_root {
                         self.refresh_git(project_root.clone(), None);
                     }

@@ -46,9 +46,7 @@ pub(super) fn finish_dialog(
                         ),
                     };
                     close = true;
-                } else if let Some(reason) =
-                    super::branch::invalid_branch_name_reason(&value, zh)
-                {
+                } else if let Some(reason) = super::branch::invalid_branch_name_reason(&value, zh) {
                     rt.dialog = DialogState::NewBranch {
                         value,
                         start_point: start_point.clone(),
@@ -150,11 +148,9 @@ pub(super) fn finish_dialog(
                     };
                     close = true;
                 } else {
-                    let is_local_branch = model.active_project().is_some_and(|p| {
-                        p.branches
-                            .iter()
-                            .any(|b| !b.remote && b.name == value)
-                    });
+                    let is_local_branch = model
+                        .active_project()
+                        .is_some_and(|p| p.branches.iter().any(|b| !b.remote && b.name == value));
                     if is_local_branch {
                         model.queue(Command::CheckoutBranch(value));
                     } else {
@@ -519,11 +515,13 @@ pub(super) fn finish_dialog(
                                     format!("Deleted shelf {name} (restorable)")
                                 }
                             }
-                            Ok(_) => if zh {
-                                "已彻底清除".to_string()
-                            } else {
-                                "Purged".to_string()
-                            },
+                            Ok(_) => {
+                                if zh {
+                                    "已彻底清除".to_string()
+                                } else {
+                                    "Purged".to_string()
+                                }
+                            }
                             Err(err) => err.to_string(),
                         },
                         if result.is_ok() {

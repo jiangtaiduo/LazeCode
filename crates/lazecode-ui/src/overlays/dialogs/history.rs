@@ -1,6 +1,8 @@
 //! Local History & Workspace Operation Stack modal dialog (PyCharm-style).
 
-use egui::{Align2, Color32, FontId, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2};
+use egui::{
+    Align2, Color32, FontId, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
+};
 use lazecode_core::{
     AppModel, Command, FileChangeRecord, HistoryActionKind, SnapshotState, ToastKind,
 };
@@ -82,9 +84,16 @@ pub(super) fn draw_local_history_dialog(
     ];
     let mut tx = header.right() - 280.0;
     for (tab_kind, label) in tabs {
-        let tab_rect = Rect::from_min_size(Pos2::new(tx, header.top() + 4.0), Vec2::new(96.0, header.height() - 8.0));
+        let tab_rect = Rect::from_min_size(
+            Pos2::new(tx, header.top() + 4.0),
+            Vec2::new(96.0, header.height() - 8.0),
+        );
         let active = state.tab == tab_kind;
-        let resp = ui.interact(tab_rect, ui.scope_id().with(("lh-tab", label)), Sense::click());
+        let resp = ui.interact(
+            tab_rect,
+            ui.scope_id().with(("lh-tab", label)),
+            Sense::click(),
+        );
         if resp.hovered() && !active {
             ui.painter()
                 .rect_filled(tab_rect, egui::CornerRadius::same(4), p.hover);
@@ -137,7 +146,9 @@ pub(super) fn draw_local_history_dialog(
 
     match state.tab {
         HistoryDialogTab::Timeline => {
-            draw_timeline_body(ui, model, theme, &store, state, left_rect, right_rect, rect, close);
+            draw_timeline_body(
+                ui, model, theme, &store, state, left_rect, right_rect, rect, close,
+            );
         }
         HistoryDialogTab::OperationStack => {
             draw_op_stack_body(ui, model, rt, theme, state, left_rect, right_rect);
@@ -206,7 +217,9 @@ fn draw_timeline_body(
         .then_some(state.selected);
 
     if let Some(mv) = crate::list_nav::modal_move(ui) {
-        let cur_pos = filtered_indices.iter().position(|&idx| idx == state.selected);
+        let cur_pos = filtered_indices
+            .iter()
+            .position(|&idx| idx == state.selected);
         if let Some(next_pos) = crate::list_nav::stepped(cur_pos, filtered_indices.len(), mv) {
             state.selected = filtered_indices[next_pos];
         }
@@ -236,7 +249,8 @@ fn draw_timeline_body(
                 for &idx in &filtered_indices {
                     let (entry, change) = &state.entries[idx];
                     let is_sel = state.selected == idx;
-                    let (row, resp) = ui.allocate_exact_size(Vec2::new(row_w, 42.0), Sense::click());
+                    let (row, resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, 42.0), Sense::click());
                     if is_sel {
                         ui.painter()
                             .rect_filled(row, egui::CornerRadius::same(4), p.accent_soft);
@@ -319,8 +333,16 @@ fn draw_timeline_body(
         .rect_filled(diff_area, egui::CornerRadius::same(4), p.surface_sunken);
 
     if let Some((entry, change)) = visible_selection.and_then(|idx| state.entries.get(idx)) {
-        let key = (entry.id, change.rel_path.clone(), state.compare_with_current);
-        if state.diff_cache.as_ref().is_none_or(|cache| cache.key != key) {
+        let key = (
+            entry.id,
+            change.rel_path.clone(),
+            state.compare_with_current,
+        );
+        if state
+            .diff_cache
+            .as_ref()
+            .is_none_or(|cache| cache.key != key)
+        {
             let (left, right, note) =
                 resolve_diff_texts(store, &state.root, change, state.compare_with_current, zh);
             state.diff_cache = Some(DiffCache {
@@ -347,7 +369,10 @@ fn draw_timeline_body(
         let can_restore_before = !matches!(change.before, SnapshotState::TooLarge { .. });
         if primary_button(
             ui,
-            Rect::from_min_size(Pos2::new(right_rect.left(), bottom_y), Vec2::new(146.0, 26.0)),
+            Rect::from_min_size(
+                Pos2::new(right_rect.left(), bottom_y),
+                Vec2::new(146.0, 26.0),
+            ),
             if change.old_rel_path.is_some() {
                 // Rename/move entries revert by moving the path, not by removing it.
                 if zh {
@@ -383,7 +408,10 @@ fn draw_timeline_body(
         }
 
         let has_after = change.old_rel_path.is_some()
-            || !matches!(change.after, SnapshotState::Missing | SnapshotState::TooLarge { .. });
+            || !matches!(
+                change.after,
+                SnapshotState::Missing | SnapshotState::TooLarge { .. }
+            );
         if has_after
             && secondary_button(
                 ui,
@@ -666,12 +694,14 @@ fn resolve_diff_texts(
             String::new()
         };
         let note = if !abs.exists() {
-            Some(if zh {
-                "当前工作区中该路径不存在"
-            } else {
-                "Path does not currently exist on disk"
-            }
-            .to_string())
+            Some(
+                if zh {
+                    "当前工作区中该路径不存在"
+                } else {
+                    "Path does not currently exist on disk"
+                }
+                .to_string(),
+            )
         } else {
             before_note
         };
@@ -706,10 +736,21 @@ fn draw_diff_preview(
                 if diff.hunks.is_empty() {
                     let preview_lines: Vec<&str> = new_text.lines().take(200).collect();
                     if preview_lines.is_empty() {
-                        ui.label(egui::RichText::new("(no text diff)").color(p.text3).size(11.5));
+                        ui.label(
+                            egui::RichText::new("(no text diff)")
+                                .color(p.text3)
+                                .size(11.5),
+                        );
                     } else {
                         for (i, line) in preview_lines.iter().enumerate() {
-                            paint_diff_row(ui, theme, None, Some((i + 1) as u32), DiffLineKind::Context, line);
+                            paint_diff_row(
+                                ui,
+                                theme,
+                                None,
+                                Some((i + 1) as u32),
+                                DiffLineKind::Context,
+                                line,
+                            );
                         }
                     }
                     return;
@@ -780,9 +821,9 @@ fn paint_diff_row(
 fn action_color(kind: HistoryActionKind, theme: &Theme) -> Color32 {
     let p = theme.palette;
     match kind {
-        HistoryActionKind::Delete | HistoryActionKind::BeforeDiscard | HistoryActionKind::BeforeRollback => {
-            p.rose
-        }
+        HistoryActionKind::Delete
+        | HistoryActionKind::BeforeDiscard
+        | HistoryActionKind::BeforeRollback => p.rose,
         HistoryActionKind::CreateFile | HistoryActionKind::CreateDir | HistoryActionKind::Copy => {
             p.green
         }

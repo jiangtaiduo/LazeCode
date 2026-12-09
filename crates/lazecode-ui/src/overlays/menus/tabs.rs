@@ -214,12 +214,10 @@ pub(super) fn draw_tree_context_menu(
                 ("File Name", "文件名", 202),
             ],
             "git" => {
-                let staged = matching_tree_paths(
-                    &model.projects[project_idx],
-                    rel_path,
-                    is_dir,
-                    |c| c.staged.is_some(),
-                );
+                let staged =
+                    matching_tree_paths(&model.projects[project_idx], rel_path, is_dir, |c| {
+                        c.staged.is_some()
+                    });
                 let all_added = !staged.is_empty()
                     && model.projects[project_idx].active_git().is_some_and(|git| {
                         staged.iter().all(|p| {
@@ -615,20 +613,15 @@ pub(super) fn draw_tree_context_menu(
                 }
             }
             107 => {
-                let settings = model.settings.clone();
-                if let Some(project) = model.projects.get_mut(project_idx) {
-                    project.reload_tree(&settings);
-                    model.queue(Command::ReloadGit);
-                }
+                model.queue(Command::ReloadTree);
+                model.queue(Command::ReloadGit);
             }
             210 => {
                 if is_dir {
-                    let paths = matching_tree_paths(
-                        &model.projects[project_idx],
-                        rel_path,
-                        true,
-                        |c| c.unstaged.is_some() || c.untracked || c.conflicted,
-                    );
+                    let paths =
+                        matching_tree_paths(&model.projects[project_idx], rel_path, true, |c| {
+                            c.unstaged.is_some() || c.untracked || c.conflicted
+                        });
                     if paths.is_empty() {
                         model.toast(
                             crate::tr!(
@@ -647,12 +640,10 @@ pub(super) fn draw_tree_context_menu(
                 }
             }
             212 => {
-                let paths = matching_tree_paths(
-                    &model.projects[project_idx],
-                    rel_path,
-                    is_dir,
-                    |c| c.staged.is_some(),
-                );
+                let paths =
+                    matching_tree_paths(&model.projects[project_idx], rel_path, is_dir, |c| {
+                        c.staged.is_some()
+                    });
                 if !paths.is_empty() {
                     model.queue(Command::Unstage(paths));
                 }
@@ -741,6 +732,7 @@ fn matching_tree_paths(
         .unwrap_or_default()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_editor_tab_context_menu(
     ui: &mut Ui,
     model: &mut AppModel,
@@ -1152,7 +1144,14 @@ pub(super) fn draw_editor_context_menu(
         ),
         ("", u8::MAX),
         (if zh { "文件历史" } else { "File History" }, 6),
-        (if zh { "本地历史…" } else { "Local History…" }, 10),
+        (
+            if zh {
+                "本地历史…"
+            } else {
+                "Local History…"
+            },
+            10,
+        ),
         (
             if zh {
                 "显示 Git 追溯标注"

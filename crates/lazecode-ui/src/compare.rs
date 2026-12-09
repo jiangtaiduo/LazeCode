@@ -564,9 +564,10 @@ pub fn draw_page(
                 };
                 let visible = filter_commits(commits, view, now);
                 if !visible.is_empty() {
-                    let current = view.selected.first().and_then(|id| {
-                        visible.iter().position(|&idx| &commits[idx].id == id)
-                    });
+                    let current = view
+                        .selected
+                        .first()
+                        .and_then(|id| visible.iter().position(|&idx| &commits[idx].id == id));
                     let next_pos = match current {
                         Some(index) => (index as i64 + if down { 1 } else { -1 })
                             .clamp(0, visible.len() as i64 - 1)

@@ -346,12 +346,14 @@ pub(super) fn draw_conflict_tool(
                     let _ = store.record(
                         lazecode_core::HistoryActionKind::ConflictResolved,
                         rel.clone(),
-                        vec![lazecode_core::local_history::PendingHistoryChange::for_bytes(
-                            rel,
-                            None,
-                            before_bytes,
-                            after_bytes,
-                        )],
+                        vec![
+                            lazecode_core::local_history::PendingHistoryChange::for_bytes(
+                                rel,
+                                None,
+                                before_bytes,
+                                after_bytes,
+                            ),
+                        ],
                     );
                     model.queue(Command::ReloadGit);
                     model.queue(Command::RefreshLog);
@@ -436,7 +438,10 @@ pub(super) fn draw_conflict_tool(
     );
 
     let mut nx = nav_bar.left() + 12.0;
-    let prev_rect = Rect::from_min_size(Pos2::new(nx, nav_bar.center().y - 10.0), Vec2::new(72.0, 20.0));
+    let prev_rect = Rect::from_min_size(
+        Pos2::new(nx, nav_bar.center().y - 10.0),
+        Vec2::new(72.0, 20.0),
+    );
     let can_nav = total_conflicts > 1;
     let f7_prev = ui.input(|i| i.modifiers.shift && i.key_pressed(Key::F7));
     let f7_next = !f7_prev && ui.input(|i| i.key_pressed(Key::F7));
@@ -458,14 +463,16 @@ pub(super) fn draw_conflict_tool(
         } else {
             active_idx - 1
         };
-        jump_frac = Some(
-            blocks[active_idx].start_line as f32 / worktree.lines().count().max(1) as f32,
-        );
+        jump_frac =
+            Some(blocks[active_idx].start_line as f32 / worktree.lines().count().max(1) as f32);
     }
     let _ = can_nav;
     nx += 78.0;
 
-    let next_rect = Rect::from_min_size(Pos2::new(nx, nav_bar.center().y - 10.0), Vec2::new(72.0, 20.0));
+    let next_rect = Rect::from_min_size(
+        Pos2::new(nx, nav_bar.center().y - 10.0),
+        Vec2::new(72.0, 20.0),
+    );
     if (secondary_button(
         ui,
         next_rect,
@@ -478,9 +485,8 @@ pub(super) fn draw_conflict_tool(
         && total_conflicts > 0
     {
         active_idx = (active_idx + 1) % total_conflicts;
-        jump_frac = Some(
-            blocks[active_idx].start_line as f32 / worktree.lines().count().max(1) as f32,
-        );
+        jump_frac =
+            Some(blocks[active_idx].start_line as f32 / worktree.lines().count().max(1) as f32);
     }
     nx += 82.0;
 
@@ -500,7 +506,11 @@ pub(super) fn draw_conflict_tool(
         Align2::LEFT_CENTER,
         &badge_text,
         FontId::proportional(10.5),
-        if total_conflicts == 0 { p.green } else { p.amber },
+        if total_conflicts == 0 {
+            p.green
+        } else {
+            p.amber
+        },
     );
 
     if let Some(block) = blocks.get(active_idx) {

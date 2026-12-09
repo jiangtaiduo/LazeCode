@@ -14,6 +14,16 @@ env:
 jobs:
   macos:
     runs-on: macos-15
+    env:
+      # Signing/notarization credentials. Secrets cannot be used directly in
+      # `if:` expressions, so they are mirrored into job env first.
+      CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
 
@@ -24,6 +34,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target
+
       - name: Verify the signed update manifest
         run: |
           python3 - "$GITHUB_REF_NAME" <<'PY'
@@ -60,13 +71,79 @@ jobs:
             exit "$status"
           fi
 
+      - name: Require release signing credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            echo "::error::APPLE_SIGNING_IDENTITY is required; refusing to publish an unsigned release"
+            exit 1
+          fi
+          if [[ -z "${APPLE_CERTIFICATE_P12:-}" ]]; then
+            echo "::error::APPLE_CERTIFICATE_P12 is required; refusing to publish an unsigned release"
+            exit 1
+          fi
+
+      - name: Import Developer ID certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/lazecode-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+          CERTIFICATE="$RUNNER_TEMP/lazecode-signing.p12"
+          echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$CERTIFICATE"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERTIFICATE" -k "$KEYCHAIN" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" \
+            $(security list-keychains -d user | tr -d '"')
+          rm -f "$CERTIFICATE"
+
       - name: Build app bundle
-        env:
-          CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: ./scripts/build-app.sh
+
+      - name: Verify the Developer ID signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          codesign --verify --deep --strict --verbose=2 dist/LazeCode.app
+          if ! codesign -dv --verbose=2 dist/LazeCode.app 2>&1 \
+              | grep -q "Authority=Developer ID Application"; then
+            echo "::error::dist/LazeCode.app is not signed with a Developer ID"
+            exit 1
+          fi
+
+      - name: Notarize and staple the app bundle
+        if: ${{ env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ditto -c -k --keepParent dist/LazeCode.app "$RUNNER_TEMP/LazeCode.app.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/LazeCode.app.zip" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple dist/LazeCode.app
+          xcrun stapler validate dist/LazeCode.app
 
       - name: Build DMG
         run: ./scripts/build-dmg.sh
+
+      - name: Sign, notarize and staple the DMG
+        if: ${{ env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DMG="$(ls dist/LazeCode_*_*.dmg)"
+          codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
+          xcrun notarytool submit "$DMG" \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
 
       - name: Collect and verify release artifacts
         run: |
@@ -75,7 +152,8 @@ jobs:
           TARBALL="releases/LazeCode-${VERSION}-macos-aarch64.app.tar.gz"
           export VERSION TARBALL
           python3 - <<'PY'
-          import hashlib, json, os, sys, tarfile
+          import hashlib, json, os, plistlib, sys, tarfile
+          from pathlib import Path
 
           version = os.environ["VERSION"]
           tarball = os.environ["TARBALL"]
@@ -92,6 +170,12 @@ jobs:
           # AppleDouble sidecars unless the release script suppresses them.
           with tarfile.open(tarball) as archive:
               names = archive.getnames()
+              committed_binary = archive.extractfile(
+                  "LazeCode.app/Contents/MacOS/LazeCode"
+              ).read()
+              committed_plist = plistlib.loads(
+                  archive.extractfile("LazeCode.app/Contents/Info.plist").read()
+              )
           roots = {name.split("/", 1)[0] for name in names if name.strip()}
           metadata = [
               name
@@ -101,7 +185,27 @@ jobs:
           assert roots == {"LazeCode.app"}, f"unexpected archive roots: {sorted(roots)}"
           assert not metadata, f"archive carries AppleDouble metadata: {metadata[:3]}"
 
-          print("manifest version and archive shape verified")
+          # The updater downloads this committed tarball, so it must be the
+          # same binary this tag builds. Byte equality is deliberate: a build
+          # from different sources/signatures cannot be published as an update
+          # for the code in this commit. Re-run scripts/release-update.sh with
+          # the same CODESIGN_IDENTITY as CI if this check fails.
+          built_binary = Path("dist/LazeCode.app/Contents/MacOS/LazeCode").read_bytes()
+          if committed_binary != built_binary:
+              sys.exit(
+                  "committed updater binary does not match dist/LazeCode.app; "
+                  "regenerate releases/*.tar.gz + latest.json from this build"
+              )
+          built_plist = plistlib.loads(
+              Path("dist/LazeCode.app/Contents/Info.plist").read_bytes()
+          )
+          for label, plist in (("committed", committed_plist), ("built", built_plist)):
+              assert plist.get("CFBundleShortVersionString") == version, (
+                  f"{label} Info.plist version {plist.get('CFBundleShortVersionString')!r} "
+                  f"!= tag {version!r}"
+              )
+
+          print("manifest, archive shape and committed binary verified")
           PY
           # Verify with the app's own ring-based verifier: the runner's
           # default OpenSSL 1.1.1 cannot do Ed25519 through pkeyutl.

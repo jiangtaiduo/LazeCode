@@ -186,6 +186,30 @@ pub fn parse(patch: &str) -> Result<Vec<FilePatch>> {
 
 fn parse_diff_header(rest: &str) -> Result<(Option<String>, Option<String>)> {
     let rest = rest.trim_end();
+    // Unquoted Git headers keep spaces verbatim (`a/a b.txt b/a b.txt`);
+    // only truly special bytes are C-quoted. Split on ` b/` boundaries and
+    // prefer the split whose two sides name the same path, which resolves a
+    // filename that itself contains ` b/`.
+    if !rest.starts_with('"') {
+        let mut fallback: Option<(Option<String>, Option<String>)> = None;
+        for (index, _) in rest.match_indices(" b/") {
+            let old = &rest[..index];
+            let new = &rest[index + 1..];
+            if !old.starts_with("a/") || !new.starts_with("b/") {
+                continue;
+            }
+            let parsed_old = parse_header_path(old)?;
+            let parsed_new = parse_header_path(new)?;
+            if parsed_old == parsed_new && parsed_old.is_some() {
+                return Ok((parsed_old, parsed_new));
+            }
+            fallback.get_or_insert((parsed_old, parsed_new));
+        }
+        if let Some(result) = fallback {
+            return Ok(result);
+        }
+        bail!("malformed diff --git header");
+    }
     let mut tokens: Vec<&str> = Vec::with_capacity(2);
     let mut offset = 0usize;
     while tokens.len() < 2 {
@@ -258,33 +282,49 @@ fn parse_header_path(rest: &str) -> Result<Option<String>> {
     Ok(Some(path))
 }
 
+/// Decode a Git C-style quoted path. Octal escapes denote raw bytes (Git
+/// quotes each UTF-8 byte separately), not Unicode code points.
 fn unquote_c(text: &str) -> Result<String> {
-    let mut chars = text[1..].chars().peekable();
-    let mut out = String::new();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Ok(out),
-            '\\' => {
-                let Some(escaped) = chars.next() else {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        bail!("quoted patch path must start with '\"'");
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 1usize;
+    while let Some(&byte) = bytes.get(index) {
+        index += 1;
+        match byte {
+            b'"' => {
+                return String::from_utf8(out)
+                    .map_err(|_| anyhow!("patch path is not valid UTF-8"));
+            }
+            b'\\' => {
+                let Some(&escaped) = bytes.get(index) else {
                     bail!("unterminated quoted path in patch");
                 };
+                index += 1;
                 match escaped {
-                    '\\' => out.push('\\'),
-                    '"' => out.push('"'),
-                    't' => out.push('\t'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    '0'..='7' => {
-                        let mut value = escaped.to_digit(8).unwrap_or(0);
+                    b'\\' => out.push(b'\\'),
+                    b'"' => out.push(b'"'),
+                    b't' => out.push(b'\t'),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b'a' => out.push(0x07),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'v' => out.push(0x0b),
+                    b'0'..=b'7' => {
+                        let mut value = u32::from(escaped - b'0');
                         for _ in 0..2 {
-                            if let Some(next) = chars.peek().copied().filter(|c| c.is_digit(8)) {
-                                chars.next();
-                                value = value * 8 + next.to_digit(8).unwrap_or(0);
+                            match bytes.get(index) {
+                                Some(&next) if (b'0'..=b'7').contains(&next) => {
+                                    index += 1;
+                                    value = value * 8 + u32::from(next - b'0');
+                                }
+                                _ => break,
                             }
                         }
-                        if let Some(ch) = char::from_u32(value) {
-                            out.push(ch);
-                        }
+                        out.push(value as u8);
                     }
                     other => out.push(other),
                 }
@@ -293,6 +333,39 @@ fn unquote_c(text: &str) -> Result<String> {
         }
     }
     bail!("unterminated quoted path in patch")
+}
+
+/// Quote a header path token (`a/<path>` / `b/<path>`) the way Git does when
+/// the name contains spaces, tabs, quotes, backslashes or non-ASCII bytes.
+pub(crate) fn quote_path_token(token: &str) -> String {
+    let needs_quotes = token
+        .bytes()
+        .any(|byte| byte <= b' ' || byte == b'"' || byte == b'\\' || byte >= 0x7f);
+    if !needs_quotes {
+        return token.to_string();
+    }
+    let mut out = String::with_capacity(token.len() + 2);
+    out.push('"');
+    for byte in token.bytes() {
+        match byte {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            b'\t' => out.push_str("\\t"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            0x20..=0x7e => out.push(byte as char),
+            other => out.push_str(&format!("\\{other:03o}")),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Parse the two paths of a `diff --git <a> <b>` header line without applying
+/// the patch. Used by the shelf to map sections back to repository paths.
+pub(crate) fn patch_header_paths(line: &str) -> Option<(Option<String>, Option<String>)> {
+    let rest = line.strip_prefix("diff --git ")?;
+    parse_diff_header(rest).ok()
 }
 
 fn parse_hunk_header(rest: &str) -> Result<Hunk> {

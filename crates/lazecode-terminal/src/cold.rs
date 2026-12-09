@@ -663,7 +663,7 @@ impl ColdSearchSnapshot {
     }
 }
 
-fn scratch_terminal(cols: usize) -> Crosswords<VoidListener> {
+pub(crate) fn scratch_terminal(cols: usize) -> Crosswords<VoidListener> {
     Crosswords::new(
         CrosswordsSize::new(cols.max(1), 1),
         RioCursorShape::Block,
@@ -678,7 +678,7 @@ fn scratch_terminal(cols: usize) -> Crosswords<VoidListener> {
 /// cells are written at their original columns (without wide/spacer flags,
 /// which `row_text` already removed), so reported columns and lengths stay in
 /// the terminal's grid coordinate space.
-fn regex_spans(
+pub(crate) fn regex_spans(
     cells: &[CellData],
     scratch: &mut Crosswords<VoidListener>,
     regex: &mut RegexSearch,

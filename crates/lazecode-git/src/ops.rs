@@ -173,7 +173,7 @@ fn ensure_safe_ancestors(workdir: &Path, path: &str) -> Result<()> {
 
 /// Like [`ensure_safe_ancestors`], but skips components that the checkout
 /// itself will remove as part of a file↔directory switch.
-fn ensure_safe_ancestors_ignoring(
+pub(crate) fn ensure_safe_ancestors_ignoring(
     workdir: &Path,
     path: &str,
     ignored: &BTreeSet<String>,
@@ -257,6 +257,50 @@ fn directory_only_tracked(workdir: &Path, dir: &str, tracked: &BTreeSet<String>)
         Err(error) => return Err(error.into()),
     }
     walk(workdir, &start, tracked)
+}
+
+/// Compute the file↔directory flips for a materialisation (reset, merge,
+/// conflict write, stash cleanup). `old_paths` are the entries the operation
+/// removes; `owned` starts with every path the operation may replace and is
+/// extended with target directories whose on-disk contents are entirely
+/// owned. A tracked file can become a directory (and vice versa); the
+/// returned set names paths whose ancestor checks must be skipped because the
+/// operation itself removes/creates them.
+pub(crate) fn plan_file_directory_switches<'a>(
+    workdir: &Path,
+    old_paths: &BTreeSet<String>,
+    owned: &mut BTreeSet<String>,
+    target_paths: impl Iterator<Item = &'a String>,
+) -> Result<BTreeSet<String>> {
+    let mut switched = BTreeSet::new();
+    for target in target_paths {
+        for old in owned.iter() {
+            if old.len() < target.len()
+                && target.starts_with(old)
+                && target.as_bytes()[old.len()] == b'/'
+                && match std::fs::symlink_metadata(workdir.join(old)) {
+                    Ok(metadata) => metadata.file_type().is_file(),
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                }
+            {
+                // A tracked symlink is not a plain file: replacing it with a
+                // directory must still trip the symlink ancestor guard.
+                switched.insert(old.clone());
+            }
+        }
+        if !owned.contains(target) && directory_only_tracked(workdir, target, owned)? {
+            owned.insert(target.clone());
+            for old in old_paths {
+                if old.len() > target.len()
+                    && old.starts_with(target)
+                    && old.as_bytes()[target.len()] == b'/'
+                {
+                    switched.insert(target.clone());
+                }
+            }
+        }
+    }
+    Ok(switched)
 }
 
 pub(crate) fn remove_empty_parents(workdir: &Path, relative: &Path) {
@@ -976,7 +1020,7 @@ impl CheckoutBackup {
         Self::capture_with(repo, workdir, paths, &BTreeSet::new())
     }
 
-    fn capture_with<'a>(
+    pub(crate) fn capture_with<'a>(
         repo: &gix::Repository,
         workdir: &Path,
         paths: impl Iterator<Item = &'a String>,
@@ -1184,14 +1228,22 @@ pub fn checkout_branch(root: &Path, name: &str) -> Result<()> {
                     );
                 }
                 create_local_ref(&repo, short, target, name)?;
-                if let Err(error) = checkout_branch(root, short)
-                    .and_then(|_| crate::push::write_upstream(&repo, short, remote))
-                {
+                if let Err(error) = checkout_branch(root, short) {
+                    // Only the checkout itself justifies deleting the branch;
+                    // a config failure below must never leave HEAD dangling.
                     let _ = repo.edit_reference(RefEdit::delete(
                         format!("refs/heads/{short}").try_into()?,
                         PreviousValue::MustExist,
                     ));
                     return Err(error);
+                }
+                if let Err(error) = crate::push::write_upstream(&repo, short, remote) {
+                    // The branch is checked out and usable; losing the
+                    // upstream setting is not worth a dangling HEAD or a
+                    // failure the caller would read as "nothing happened".
+                    log::warn!(
+                        "checked out {short} but could not record upstream {remote}: {error}"
+                    );
                 }
                 return Ok(());
             }
@@ -1224,6 +1276,10 @@ pub fn checkout_branch(root: &Path, name: &str) -> Result<()> {
         .try_id()
         .map(|id| id.to_owned())
         .ok_or_else(|| anyhow::anyhow!("branch '{name}' has no target"))?;
+    // Hold the index lock for the whole read-modify-write sequence: a
+    // concurrent stage must not slip in between the dirty check and the index
+    // rewrite we publish below.
+    let lock = IndexLock::acquire(&repo)?;
     let snapshot = crate::status::snapshot(&workdir)?;
     if snapshot.has_tracked_changes() {
         anyhow::bail!("cannot switch branches: the worktree has staged or unstaged changes");
@@ -1239,7 +1295,7 @@ pub fn checkout_branch(root: &Path, name: &str) -> Result<()> {
     }
     let target_map = commit_tree_map(&repo, target_id)?;
     let head_map = head_tree_map(&repo)?;
-    let old_index = open_index(&repo)?;
+    let old_index = lock.open()?;
     if old_index
         .entries()
         .iter()
@@ -1253,44 +1309,15 @@ pub fn checkout_branch(root: &Path, name: &str) -> Result<()> {
     // must not trip the ancestor/overwrite guards: the checkout removes the
     // old files first, but only when everything inside a replaced directory
     // is tracked, so untracked content is never discarded.
+    let old_paths: BTreeSet<String> = old_map.keys().cloned().collect();
     let mut owned: BTreeSet<String> = old_map.keys().chain(head_map.keys()).cloned().collect();
-    let mut switched = BTreeSet::new();
-    for target in target_map.keys() {
-        for old in &owned {
-            if old.len() < target.len()
-                && target.starts_with(old)
-                && target.as_bytes()[old.len()] == b'/'
-                && match std::fs::symlink_metadata(workdir.join(old)) {
-                    Ok(metadata) => metadata.file_type().is_file(),
-                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-                }
-            {
-                // A tracked symlink is not a plain file: replacing it with a
-                // directory must still trip the symlink ancestor guard so a
-                // tracked link cannot redirect writes outside the worktree.
-                switched.insert(old.clone());
-            }
-        }
-        if !owned.contains(target) && directory_only_tracked(&workdir, target, &owned)? {
-            owned.insert(target.clone());
-            for old in old_map.keys() {
-                if old.len() > target.len()
-                    && old.starts_with(target)
-                    && old.as_bytes()[target.len()] == b'/'
-                {
-                    switched.insert(target.clone());
-                }
-            }
-        }
-    }
+    let switched =
+        plan_file_directory_switches(&workdir, &old_paths, &mut owned, target_map.keys())?;
     for path in target_map.keys().chain(old_map.keys()) {
         ensure_safe_ancestors_ignoring(&workdir, path, &switched)?;
     }
     ensure_no_untracked_overwrite(&workdir, &target_map, |path| owned.contains(path))?;
 
-    // Hold the index lock from here through the index write: a concurrent
-    // stage must not be folded into this checkout from a stale snapshot.
-    let lock = IndexLock::acquire(&repo)?;
     let backup = CheckoutBackup::capture_with(
         &repo,
         &workdir,
@@ -1370,6 +1397,56 @@ fn _blob(repo: &gix::Repository, id: ObjectId) -> Vec<u8> {
     blob_bytes(repo, id).unwrap_or_default()
 }
 
+/// Move every `branch.<from>.*` value to `branch.<to>.*` in `.git/config`.
+/// Returns the previous config bytes so a failed ref transaction can restore
+/// the file. Git stores `remote`/`merge` (and rebase/description) here; losing
+/// them on rename silently detaches the branch from its upstream.
+fn rename_branch_config(repo: &gix::Repository, from: &str, to: &str) -> Result<Option<Vec<u8>>> {
+    let path = repo.common_dir().join("config");
+    let old = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut config =
+        gix::config::File::from_path_no_includes(path.clone(), gix::config::Source::Local)?;
+    let values: Vec<(String, Vec<gix::bstr::BString>)> = {
+        let Some(mut sections) = config.sections_by_name("branch") else {
+            return Ok(None);
+        };
+        let Some(section) = sections.find(|section| {
+            section
+                .header()
+                .subsection_name()
+                .map(|name| name.to_str().ok() == Some(from))
+                .unwrap_or(false)
+        }) else {
+            return Ok(None);
+        };
+        let names: Vec<String> = section.value_names().collect();
+        names
+            .into_iter()
+            .map(|name| {
+                let values = section.values(&name);
+                (name, values)
+            })
+            .collect()
+    };
+    config.remove_section("branch", from);
+    {
+        let mut target = config.new_section("branch", to)?;
+        for (name, values) in values {
+            for value in values {
+                target.push(name.as_str(), value.as_bstr())?;
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    config.write_to(&mut bytes)?;
+    lazecode_fs::file::write_atomic(&path, &bytes)?;
+    Ok(Some(old))
+}
+
 /// Rename a local branch in place (`branch -m`). Refuses if the target exists.
 /// Every ref edit is prepared in one transaction, so a failed lock on any of
 /// them leaves the old branch, the new branch and HEAD untouched.
@@ -1415,7 +1492,16 @@ pub fn rename_branch(root: &Path, from: &str, to: &str) -> Result<String> {
         edit.deref = false;
         edits.push(edit);
     }
-    repo.edit_references(edits)?;
+    let previous_config = rename_branch_config(&repo, from, to)?;
+    if let Err(error) = repo.edit_references(edits) {
+        if let Some(bytes) = previous_config {
+            let config_path = repo.common_dir().join("config");
+            if let Err(restore_error) = lazecode_fs::file::write_atomic(&config_path, &bytes) {
+                log::error!("branch config rollback failed: {restore_error}");
+            }
+        }
+        return Err(error.into());
+    }
     Ok(to.to_string())
 }
 
@@ -1549,11 +1635,34 @@ pub fn apply_patch(root: &Path, patch: &str, cached: bool, reverse: bool) -> Res
     // Shelf patches are generated from canonical blobs, so compare and apply
     // them to cleaned bytes, then convert the result back for the worktree.
     let mut filters = crate::filter::FilterContext::new(&repo)?;
+    // Paths this patch removes. A create like `foo/bar` can legitimately sit
+    // behind a tracked file `foo` that the same patch deletes first.
+    let mut deleted_paths: BTreeSet<String> = BTreeSet::new();
+    for file in &files {
+        let (path, _, delete) = file.operation(reverse)?;
+        if delete {
+            deleted_paths.insert(path.to_string());
+        }
+    }
     for file in &files {
         let (path, create, delete) = file.operation(reverse)?;
         let relative = validate_repo_path_in(&repo, path)?;
         let path = relative.to_string_lossy().to_string();
-        let abs = safe_worktree_join(&worktree, &path)?;
+        let abs = match safe_worktree_join(&worktree, &path) {
+            Ok(abs) => abs,
+            Err(error) => {
+                let behind_deleted_ancestor = deleted_paths.iter().any(|old| {
+                    path.len() > old.len()
+                        && path.starts_with(old)
+                        && path.as_bytes()[old.len()] == b'/'
+                });
+                if behind_deleted_ancestor {
+                    worktree.join(&relative)
+                } else {
+                    return Err(error);
+                }
+            }
+        };
         let metadata = std::fs::symlink_metadata(&abs);
         if create && metadata.is_ok() {
             anyhow::bail!("patch creates '{path}', which already exists");
@@ -1606,33 +1715,48 @@ pub fn apply_patch(root: &Path, patch: &str, cached: bool, reverse: bool) -> Res
     }
 
     let paths: Vec<String> = planned.iter().map(|item| item.path.clone()).collect();
-    let backup = CheckoutBackup::capture(&repo, &worktree, paths.iter())?;
+    let old_paths: BTreeSet<String> = paths.iter().cloned().collect();
+    let mut owned = old_paths.clone();
+    let target_paths: Vec<String> = planned
+        .iter()
+        .filter(|item| matches!(item.update, Update::Write { .. }))
+        .map(|item| item.path.clone())
+        .collect();
+    let switched =
+        plan_file_directory_switches(&worktree, &old_paths, &mut owned, target_paths.iter())?;
+    for path in &paths {
+        ensure_safe_ancestors_ignoring(&worktree, path, &switched)?;
+    }
+    let backup = CheckoutBackup::capture_with(&repo, &worktree, paths.iter(), &switched)?;
     let result = (|| -> Result<()> {
-        for item in planned {
-            let abs = safe_worktree_join(&worktree, &item.path)?;
-            match item.update {
-                Update::Delete => {
-                    std::fs::remove_file(&abs)?;
-                    remove_empty_parents(&worktree, Path::new(&item.path));
-                }
-                Update::Write { data, mode } => {
-                    if let Some(parent) = abs.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    if mode == 0o120000 {
-                        let _ = std::fs::remove_file(&abs);
-                        std::os::unix::fs::symlink(
-                            String::from_utf8_lossy(&data).to_string(),
-                            &abs,
-                        )?;
-                        continue;
-                    }
-                    lazecode_fs::file::write_atomic(&abs, &data)?;
-                    use std::os::unix::fs::PermissionsExt;
-                    let perms = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
-                    std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(perms))?;
-                }
+        // Delete first: a file→directory switch cannot create `foo/bar`
+        // while `foo` is still a file, and a directory→file switch cannot
+        // write `foo` while the directory is non-empty.
+        for item in &planned {
+            if !matches!(item.update, Update::Delete) {
+                continue;
             }
+            let abs = safe_worktree_join(&worktree, &item.path)?;
+            std::fs::remove_file(&abs)?;
+            remove_empty_parents(&worktree, Path::new(&item.path));
+        }
+        for item in &planned {
+            let Update::Write { data, mode } = &item.update else {
+                continue;
+            };
+            let abs = safe_worktree_join(&worktree, &item.path)?;
+            if let Some(parent) = abs.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if *mode == 0o120000 {
+                let _ = std::fs::remove_file(&abs);
+                std::os::unix::fs::symlink(String::from_utf8_lossy(data).to_string(), &abs)?;
+                continue;
+            }
+            lazecode_fs::file::write_atomic(&abs, data)?;
+            use std::os::unix::fs::PermissionsExt;
+            let perms = if *mode & 0o111 != 0 { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(perms))?;
         }
         Ok(())
     })();

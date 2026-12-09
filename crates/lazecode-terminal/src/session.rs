@@ -32,7 +32,7 @@ use rio_vt::ansi::KeyboardModes as RioKeyboardModes;
 use rio_vt::config::colors::{AnsiColor, NamedColor};
 use rio_vt::crosswords::grid::row::Row;
 use rio_vt::crosswords::grid::{Dimensions, ExtrasTable, Scroll};
-use rio_vt::crosswords::pos::{Column, Line, Pos};
+use rio_vt::crosswords::pos::{Column, Line};
 use rio_vt::crosswords::search::RegexSearch;
 use rio_vt::crosswords::square::{CellFlags, ContentTag, Square, Wide};
 use rio_vt::crosswords::style::Style;
@@ -282,6 +282,10 @@ pub struct Snapshot {
     /// Lines available from the disk spool.
     pub cold_lines: usize,
     pub display_offset: usize,
+    /// Absolute row id of grid line 0 (the top of the live screen). Row ids
+    /// are stable while output scrolls, so search hits and selections may be
+    /// stored as ids and rebased against the current snapshot later.
+    pub absolute_base: i64,
     pub modes: Modes,
     pub title: Option<String>,
     pub bell: u32,
@@ -312,11 +316,28 @@ impl Snapshot {
     pub fn absolute_line(&self, row: usize) -> i32 {
         row as i32 - self.display_offset as i32
     }
+
+    /// Stable absolute row id for a visible row.
+    pub fn absolute_id(&self, row: usize) -> i64 {
+        self.absolute_base + self.absolute_line(row) as i64
+    }
+
+    /// Grid-relative line for a stable absolute row id. Negative ids are
+    /// legacy viewport-relative coordinates and pass through unchanged.
+    pub fn line_for_id(&self, id: i64) -> i64 {
+        if id < 0 {
+            id
+        } else {
+            id - self.absolute_base
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct TerminalMatch {
-    /// Absolute grid line (negative = scrollback).
+    /// Stable absolute row id (see [`Snapshot::absolute_id`]). Stable while
+    /// output scrolls, so a hit stays on its content when applied later;
+    /// negative values are legacy viewport-relative coordinates.
     pub line: i32,
     pub col: usize,
     pub len: usize,
@@ -370,6 +391,9 @@ pub(crate) struct Shared {
     title: Mutex<Option<String>>,
     bell: AtomicU32,
     running: AtomicBool,
+    /// Set by the wait thread once `child.wait()` returned and the pid was
+    /// reaped. `terminate` must not signal a pid the OS may have recycled.
+    reaped: AtomicBool,
     exit_code: AtomicI32,
     last_output_ms: AtomicU64,
     /// Last user write to the PTY (keystrokes/paste/IME). Busy polling uses
@@ -707,7 +731,7 @@ fn spool_scrollback(
     term: &mut Crosswords<Proxy>,
     spool: &mut SpoolState,
     view_offset: &AtomicUsize,
-    total_before: u64,
+    total_before: Option<u64>,
 ) {
     let evicted = term.grid.lines_evicted();
     let in_alt = term.mode().contains(RioMode::ALT_SCREEN);
@@ -770,6 +794,13 @@ fn spool_scrollback(
     }
     let hot_after = term.history_size();
     let total_after = term.grid.lines_evicted() + hot_after as u64;
+    // Reader-path growth: the grid's own scroll keeps `display_offset` at the
+    // same content, and the mirrored offset must follow. The resize path
+    // passes `None` because it has already re-anchored the viewport on the
+    // rewrapped content; adding the growth there double-compensates.
+    let Some(total_before) = total_before else {
+        return;
+    };
     let offset = view_offset.load(Ordering::Relaxed);
     if offset > 0 && total_after > total_before {
         let span = spool
@@ -1095,7 +1126,6 @@ impl Session {
             // position back.
             let view = self.shared.view_offset.load(Ordering::Relaxed);
             let hot_before = term.history_size();
-            let total_before = term.grid.lines_evicted() + hot_before as u64;
             let pinned = view.min(hot_before);
             let current = term.grid.display_offset();
             if pinned != current {
@@ -1118,6 +1148,25 @@ impl Session {
             } else {
                 None
             };
+            // A narrowing reflow wraps rows and can overflow the ring's
+            // `hot_cap + slack` capacity. rio-vt then drops the oldest rows
+            // and advances `lines_evicted` before the spool has captured
+            // them, leaving blank id gaps in the cold history. Raise the
+            // history cap for the duration of the reflow so nothing is
+            // dropped; the spool below trims back to the configured budget
+            // once the rows are safely captured at the new width.
+            let narrowing = (cols as usize) < term.grid.columns();
+            let mut limit_raised = false;
+            if narrowing && !term.mode().contains(RioMode::ALT_SCREEN) {
+                let has_store = self.spool.lock().store.is_some();
+                if has_store {
+                    let total_rows = term.history_size() + term.grid.screen_lines();
+                    let factor = term.grid.columns().div_ceil(cols as usize).max(1);
+                    let bound = total_rows.saturating_mul(factor).saturating_add(8);
+                    term.grid.update_history(bound);
+                    limit_raised = true;
+                }
+            }
             term.resize(CrosswordsSize::new_with_dimensions(
                 cols as usize,
                 rows as usize,
@@ -1157,12 +1206,13 @@ impl Session {
             }
             let mut spool = self.spool.lock();
             if term.history_size() > spool.hot_cap {
-                spool_scrollback(
-                    &mut term,
-                    &mut spool,
-                    &self.shared.view_offset,
-                    total_before,
-                );
+                spool_scrollback(&mut term, &mut spool, &self.shared.view_offset, None);
+            }
+            if limit_raised {
+                // `spool_scrollback` trims to the hot budget when it ran; make
+                // the temporary reflow headroom permanent only if it did not.
+                term.grid.update_history(spool.hot_cap);
+                term.grid.update_history(spool.hot_cap + spool.slack);
             }
             // Re-render everything once the grid is reflowed.
             *self.dirty_rows.lock() = Vec::new();
@@ -1236,6 +1286,7 @@ impl Session {
         snap.cold_lines = cold_lines;
         snap.history_size = total_history;
         snap.display_offset = offset;
+        snap.absolute_base = hot_base as i64;
         snap.bell = self.shared.bell.load(Ordering::Relaxed);
         snap.title = self.shared.title.lock().clone();
         snap.modes = modes_from(term);
@@ -1370,8 +1421,101 @@ impl Session {
         self.store_view_offset(target);
     }
 
-    /// Case-insensitive search over hot grid plus cold spool; hits map to
-    /// absolute line indices (negative = history).
+    /// Scroll so the row with stable absolute id `absolute` is at the top of
+    /// the viewport. Search hits and selections use this coordinate space, so
+    /// they stay on their content while new output arrives.
+    pub fn scroll_to_absolute_line(&self, absolute: i64) {
+        let (base, total) = {
+            let term = self.term.lock();
+            let hot = term.history_size();
+            let base = term.grid.lines_evicted() as i64 + hot as i64;
+            let in_alt = term.mode().contains(RioMode::ALT_SCREEN);
+            let total = if in_alt {
+                hot
+            } else {
+                let spool = self.spool.lock();
+                spool
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.first_id())
+                    .map(|first| base.saturating_sub(first as i64) as usize)
+                    .unwrap_or(hot)
+            };
+            (base, total)
+        };
+        let target = (base - absolute).clamp(0, total as i64) as usize;
+        self.store_view_offset(target);
+    }
+
+    /// Text of a selection whose endpoints are stable absolute row ids (as
+    /// produced by [`Snapshot::absolute_id`]), read from the hot grid and the
+    /// disk spool. Unlike a viewport snapshot this includes rows scrolled out
+    /// of view, so a copy after scrolling still returns every selected row.
+    pub fn selection_text(&self, start: (i64, usize), end: (i64, usize)) -> String {
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        if start == end {
+            return String::new();
+        }
+        let term = self.term.lock();
+        let evicted = term.grid.lines_evicted() as i64;
+        let hot = term.history_size() as i64;
+        let rows = term.grid.screen_lines() as i64;
+        let base = evicted + hot;
+        let cols = term.grid.columns();
+        let in_alt = term.mode().contains(RioMode::ALT_SCREEN);
+        let styles = term.grid.styles();
+        let extras = &term.grid.extras_table;
+        let mut spool = self.spool.lock();
+        let mut cells = vec![CellData::default(); cols];
+        let mut cold: Vec<CellData> = Vec::new();
+        let mut out = String::new();
+        for id in start.0..=end.0 {
+            let line = id - base;
+            let cells: &[CellData] = if line >= -hot && line < rows {
+                fill_row(&term.grid[Line(line as i32)], styles, extras, &mut cells);
+                &cells
+            } else if !in_alt && id < evicted {
+                cold = spool
+                    .store
+                    .as_mut()
+                    .and_then(|store| store.get_by_id(id.max(0) as u64))
+                    .unwrap_or_default();
+                &cold
+            } else {
+                cold.clear();
+                &cold
+            };
+            let first_col = if id == start.0 { start.1 } else { 0 };
+            let last_col = if id == end.0 {
+                (end.1 + 1).min(cells.len())
+            } else {
+                cells.len()
+            };
+            let mut text = String::new();
+            for cell in cells.iter().take(last_col).skip(first_col.min(last_col)) {
+                if cell.attrs & ATTR_SPACER != 0 || cell.attrs & ATTR_LEADING_SPACER != 0 {
+                    continue;
+                }
+                if let Some(cluster) = &cell.text {
+                    text.push_str(cluster);
+                } else if cell.ch != '\0' {
+                    text.push(cell.ch);
+                }
+            }
+            out.push_str(text.trim_end());
+            if id != end.0 {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Case-insensitive search over hot grid plus cold spool; hits carry
+    /// stable absolute row ids (see [`TerminalMatch::line`]).
     pub fn search(&self, query: &str) -> Vec<TerminalMatch> {
         let cancel = AtomicBool::new(false);
         search_all(&self.term, &self.spool, query, &cancel)
@@ -1572,22 +1716,28 @@ impl Session {
     fn terminate(&self) {
         let was_running = self.shared.running.swap(false, Ordering::SeqCst);
         self.reader_cancel.store(true, Ordering::SeqCst);
+        // The wait thread reaps the child and then sets `reaped`. Signalling a
+        // pid after the kernel reaped it can hit an unrelated process that
+        // reused the number, so every pid/pgid signal is gated on this.
+        let reaped = self.shared.reaped.load(Ordering::SeqCst);
+        let signal = was_running && !reaped;
         let mut groups = Vec::new();
-        if let Some(pgid) = self.pgid.filter(|pgid| *pgid > 1) {
-            groups.push(pgid);
+        // Prefer the live master's process group; it is authoritative for the
+        // pty the child actually owns. The stored spawn-time pgid is only a
+        // fallback when the master is already gone.
+        if let Some(master) = self.master.lock().as_ref() {
+            if let Some(pgid) = master.process_group_leader().filter(|pgid| *pgid > 1) {
+                groups.push(pgid);
+            }
         }
-        if let Some(pgid) = self
-            .master
-            .lock()
-            .as_ref()
-            .and_then(|master| master.process_group_leader())
-            .filter(|pgid| *pgid > 1)
-        {
-            groups.push(pgid);
+        if groups.is_empty() {
+            if let Some(pgid) = self.pgid.filter(|pgid| *pgid > 1) {
+                groups.push(pgid);
+            }
         }
         groups.sort_unstable();
         groups.dedup();
-        if !groups.is_empty() {
+        if signal && !groups.is_empty() {
             // Polite first: give the shell a window to handle SIGHUP and save history.
             for pgid in &groups {
                 unsafe {
@@ -1596,9 +1746,14 @@ impl Session {
             }
         }
         // Closing the master forces a terminal hangup for processes that
-        // ignored SIGHUP; the reader has its own cancellation flag.
+        // ignored SIGHUP; the reader has its own cancellation flag. Dropping
+        // the pty is safe even when the child is already reaped: it releases
+        // our handle instead of addressing a pid.
         let _ = self.master.lock().take();
-        if !groups.is_empty() && (was_running || groups.iter().any(|pgid| group_is_alive(*pgid))) {
+        if signal
+            && !groups.is_empty()
+            && (was_running || groups.iter().any(|pgid| group_is_alive(*pgid)))
+        {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
             while std::time::Instant::now() < deadline
                 && groups.iter().any(|pgid| group_is_alive(*pgid))
@@ -1611,7 +1766,9 @@ impl Session {
                 }
             }
         }
-        let _ = self.killer.lock().kill();
+        if signal {
+            let _ = self.killer.lock().kill();
+        }
         self.shared.notify();
     }
 
@@ -1701,6 +1858,55 @@ fn is_executable(path: &std::path::Path) -> bool {
     }
 }
 
+/// Cleans up a spawned child when session construction fails after the fork.
+/// The child lives in a shared slot so the wait thread (once spawned) owns the
+/// reap; until then this guard can kill and reap it directly. Disarmed only
+/// after every fallible setup step succeeded.
+struct SpawnGuard {
+    child: Arc<Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>>,
+    killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    reader_cancel: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl SpawnGuard {
+    fn new(
+        child: Box<dyn portable_pty::Child + Send + Sync>,
+        master: Box<dyn MasterPty + Send>,
+        reader_cancel: Arc<AtomicBool>,
+    ) -> Self {
+        let killer = Some(child.clone_killer());
+        Self {
+            child: Arc::new(Mutex::new(Some(child))),
+            killer,
+            master: Some(master),
+            reader_cancel,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.reader_cancel.store(true, Ordering::SeqCst);
+        // Drop the master first so the pty hangs up, then reap a child the
+        // wait thread never took ownership of.
+        let _ = self.master.take();
+        if let Some(mut child) = self.child.lock().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 pub fn spawn(options: SpawnOptions) -> anyhow::Result<Session> {
     let cols = options.cols.max(10);
     let rows = options.rows.max(2);
@@ -1751,18 +1957,29 @@ pub fn spawn(options: SpawnOptions) -> anyhow::Result<Session> {
         command.env_remove(key);
     }
 
-    let mut child = pair.slave.spawn_command(command)?;
+    let child = pair.slave.spawn_command(command)?;
     drop(pair.slave);
-    let shell_pid = child.process_id();
-    let tty_name = pair.master.tty_name();
-    let killer = child.clone_killer();
-    let pgid = pair.master.process_group_leader();
+    let reader_cancel = Arc::new(AtomicBool::new(false));
+    // Everything below up to `disarm` is fallible. The guard cancels the
+    // reader, closes the pty and reaps the child if setup fails midway.
+    let mut guard = SpawnGuard::new(child, pair.master, reader_cancel.clone());
+    let shell_pid = guard
+        .child
+        .lock()
+        .as_mut()
+        .and_then(|child| child.process_id());
+    let tty_name = guard.master.as_ref().and_then(|master| master.tty_name());
+    let pgid = guard
+        .master
+        .as_ref()
+        .and_then(|master| master.process_group_leader());
 
     #[cfg(unix)]
     let reader_fd = {
-        let fd = pair
+        let fd = guard
             .master
-            .as_raw_fd()
+            .as_ref()
+            .and_then(|master| master.as_raw_fd())
             .ok_or_else(|| anyhow::anyhow!("PTY has no file descriptor"))?;
         let dup = unsafe { libc::dup(fd) };
         if dup < 0 {
@@ -1779,9 +1996,17 @@ pub fn spawn(options: SpawnOptions) -> anyhow::Result<Session> {
     #[cfg(unix)]
     let reader = unsafe { std::fs::File::from_raw_fd(reader_fd) };
     #[cfg(not(unix))]
-    let reader = pair.master.try_clone_reader()?;
+    let reader = guard
+        .master
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("PTY master missing"))?
+        .try_clone_reader()?;
 
-    let writer: Box<dyn Write + Send> = pair.master.take_writer()?;
+    let writer: Box<dyn Write + Send> = guard
+        .master
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("PTY master missing"))?
+        .take_writer()?;
     let (writer_tx, writer_rx) = crossbeam_channel::bounded::<Vec<u8>>(1_024);
     std::thread::Builder::new()
         .name("lazecode-term-write".into())
@@ -1814,6 +2039,7 @@ pub fn spawn(options: SpawnOptions) -> anyhow::Result<Session> {
         title: Mutex::new(None),
         bell: AtomicU32::new(0),
         running: AtomicBool::new(true),
+        reaped: AtomicBool::new(false),
         exit_code: AtomicI32::new(i32::MIN),
         last_output_ms: AtomicU64::new(0),
         last_input_ms: AtomicU64::new(0),
@@ -1829,7 +2055,32 @@ pub fn spawn(options: SpawnOptions) -> anyhow::Result<Session> {
         notifier: options.notifier.clone(),
     });
 
-    let reader_cancel = Arc::new(AtomicBool::new(false));
+    // Wait thread: reaps the child so no zombie survives a closed session.
+    // Spawned before the remaining fallible setup so a later failure still
+    // gets the child reaped (the guard's master drop hangs it up, or the slot
+    // still hands it over for a direct kill when this thread never started).
+    let wait_slot = guard.child.clone();
+    let wait_shared = shared.clone();
+    std::thread::Builder::new()
+        .name("lazecode-term-wait".into())
+        .spawn(move || {
+            let child = wait_slot.lock().take();
+            let code = match child {
+                Some(mut child) => match child.wait() {
+                    Ok(status) => status.exit_code() as i32,
+                    Err(_) => -1,
+                },
+                None => -1,
+            };
+            wait_shared.exit_code.store(code, Ordering::Relaxed);
+            // Disarm pid signalling before flipping `running`: a terminate
+            // racing the reap then sees the reaped flag and never sends a
+            // signal to a pid the OS may hand out again.
+            wait_shared.reaped.store(true, Ordering::SeqCst);
+            wait_shared.running.store(false, Ordering::SeqCst);
+            wait_shared.notify();
+        })?;
+
     let proxy = Proxy {
         shared: shared.clone(),
         writer: writer_tx.clone(),
@@ -1968,7 +2219,7 @@ pub fn spawn(options: SpawnOptions) -> anyhow::Result<Session> {
                                         &mut term,
                                         &mut spool,
                                         &reader_shared.view_offset,
-                                        total_before,
+                                        Some(total_before),
                                     );
                                     if is_ris {
                                         reset_history_for_ris(
@@ -2002,21 +2253,6 @@ pub fn spawn(options: SpawnOptions) -> anyhow::Result<Session> {
             reader_shared.notify();
         })?;
 
-    // Wait thread: reaps the child so no zombie survives a closed session.
-    let wait_shared = shared.clone();
-    std::thread::Builder::new()
-        .name("lazecode-term-wait".into())
-        .spawn(move || {
-            let status = child.wait();
-            let code = match status {
-                Ok(status) => status.exit_code() as i32,
-                Err(_) => -1,
-            };
-            wait_shared.exit_code.store(code, Ordering::Relaxed);
-            wait_shared.running.store(false, Ordering::Relaxed);
-            wait_shared.notify();
-        })?;
-
     let command_label = options.command.clone().unwrap_or_else(|| {
         std::path::Path::new(&shell)
             .file_name()
@@ -2024,7 +2260,12 @@ pub fn spawn(options: SpawnOptions) -> anyhow::Result<Session> {
             .unwrap_or_else(|| "shell".to_string())
     });
 
-    let master: Box<dyn MasterPty + Send> = pair.master;
+    let master: Box<dyn MasterPty + Send> =
+        guard.master.take().expect("master present until disarmed");
+    let killer = guard.killer.take().expect("killer present until disarmed");
+    // All fallible setup succeeded and every piece has an owner; a later
+    // failure is impossible, so stop the guard from touching the child.
+    guard.disarm();
     Ok(Session {
         id: next_id(),
         kind: options.kind,

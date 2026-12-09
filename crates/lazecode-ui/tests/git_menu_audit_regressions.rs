@@ -47,7 +47,10 @@ fn git_ok(dir: &std::path::Path, args: &[&str]) -> String {
 }
 
 fn init_fixture(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lazecode-git-menu-reg-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "lazecode-git-menu-reg-{}-{name}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("notes")).unwrap();
     git_ok(&dir, &["init", "-q", "-b", "main"]);
@@ -193,7 +196,13 @@ fn tree_git_add_expands_directory_to_pending_files() {
         .unwrap()
         .1
         .center();
-    let sub = step_frame(&ctx, &mut model, &mut rt, &mut step, vec![Event::PointerMoved(git_pos)]);
+    let sub = step_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        vec![Event::PointerMoved(git_pos)],
+    );
     let add_pos = sub
         .iter()
         .rev()
@@ -201,7 +210,14 @@ fn tree_git_add_expands_directory_to_pending_files() {
         .unwrap()
         .1
         .center();
-    click_pos(&ctx, &mut model, &mut rt, &mut step, add_pos, PointerButton::Primary);
+    click_pos(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        add_pos,
+        PointerButton::Primary,
+    );
 
     let staged_paths = model.commands.iter().find_map(|c| match c {
         Command::Stage(paths) => Some(paths.clone()),
@@ -250,7 +266,14 @@ fn log_commit_menu_compare_versions_respects_log_order_not_click_order() {
         .unwrap()
         .1
         .center();
-    click_pos(&ctx, &mut model, &mut rt, &mut step, cmp_pos, PointerButton::Primary);
+    click_pos(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        cmp_pos,
+        PointerButton::Primary,
+    );
 
     let opened = model.commands.iter().find_map(|c| match c {
         Command::CompareOpen { from, to } => Some((from.clone(), to.clone())),
@@ -304,7 +327,14 @@ fn confirm_delete_shelf_copy_and_return_path_follow_purge_and_origin() {
         .unwrap()
         .1
         .center();
-    click_pos(&ctx, &mut model, &mut rt, &mut step, del_pos, PointerButton::Primary);
+    click_pos(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        del_pos,
+        PointerButton::Primary,
+    );
     assert!(
         matches!(rt.dialog, DialogState::None),
         "sidebar delete must not open ShelfManager"
@@ -324,7 +354,14 @@ fn confirm_delete_shelf_copy_and_return_path_follow_purge_and_origin() {
         .unwrap()
         .1
         .center();
-    click_pos(&ctx, &mut model, &mut rt, &mut step, del_pos2, PointerButton::Primary);
+    click_pos(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        del_pos2,
+        PointerButton::Primary,
+    );
     assert!(
         matches!(rt.dialog, DialogState::ShelfManager { .. }),
         "manager delete must return to ShelfManager"
@@ -407,9 +444,22 @@ fn zh_git_menus_and_dialogs_have_no_mixed_english_leaks() {
     let anchor = Rect::from_min_size(Pos2::new(240.0, 32.0), Vec2::new(140.0, 24.0));
     rt.open_menu(MenuKind::Branch, anchor, None);
     let bm = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
-    if let Some(pos) = bm.iter().rev().find(|(s, _)| s == "main").map(|(_, r)| r.center()) {
-        let sub = step_frame(&ctx, &mut model, &mut rt, &mut step, vec![Event::PointerMoved(pos)]);
-        assert!(!sub.iter().any(|(s, _)| s.contains(" onto ") || s.contains(" into ")));
+    if let Some(pos) = bm
+        .iter()
+        .rev()
+        .find(|(s, _)| s == "main")
+        .map(|(_, r)| r.center())
+    {
+        let sub = step_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            vec![Event::PointerMoved(pos)],
+        );
+        assert!(!sub
+            .iter()
+            .any(|(s, _)| s.contains(" onto ") || s.contains(" into ")));
     }
     rt.menu = None;
 
@@ -464,7 +514,14 @@ fn shelf_sidebar_right_click_isolates_cross_shelf_selection() {
         .expect("alpha file row rendered")
         .1
         .center();
-    click_pos(&ctx, &mut model, &mut rt, &mut step, alpha_pos, PointerButton::Primary);
+    click_pos(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        alpha_pos,
+        PointerButton::Primary,
+    );
     assert_eq!(rt.shelf_selected.as_deref(), Some("alpha"));
     assert_eq!(rt.shelf_file_sel, vec!["README.md".to_string()]);
 
@@ -475,14 +532,24 @@ fn shelf_sidebar_right_click_isolates_cross_shelf_selection() {
         .expect("beta file row rendered")
         .1
         .center();
-    click_pos(&ctx, &mut model, &mut rt, &mut step, beta_pos, PointerButton::Secondary);
+    click_pos(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        beta_pos,
+        PointerButton::Secondary,
+    );
 
     let payload = rt
         .menu
         .as_ref()
         .and_then(|m| m.payload.as_deref())
         .expect("ShelfContext menu opened");
-    assert!(payload.starts_with("beta\u{1}0\u{1}other.txt"), "got '{payload}'");
+    assert!(
+        payload.starts_with("beta\u{1}0\u{1}other.txt"),
+        "got '{payload}'"
+    );
     assert!(
         !payload.contains("README.md"),
         "right-clicking beta file must never include alpha selection: '{payload}'"
@@ -614,8 +681,16 @@ fn worktree_popup_lists_all_registered_worktrees_switches_and_removes() {
         rt.open_menu(MenuKind::Worktree, anchor, None);
         let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
 
-        let expected_title = if lang.is_zh() { "工作树" } else { "Worktrees" };
-        let expected_attached = if lang.is_zh() { "4 个工作树" } else { "4 attached" };
+        let expected_title = if lang.is_zh() {
+            "工作树"
+        } else {
+            "Worktrees"
+        };
+        let expected_attached = if lang.is_zh() {
+            "4 个工作树"
+        } else {
+            "4 attached"
+        };
         let expected_new = if lang.is_zh() {
             "新建工作树…"
         } else {
@@ -624,7 +699,12 @@ fn worktree_popup_lists_all_registered_worktrees_switches_and_removes() {
         assert!(texts.iter().any(|(s, _)| s == expected_title));
         assert!(texts.iter().any(|(s, _)| s == expected_attached));
         assert!(texts.iter().any(|(s, _)| s == expected_new));
-        for branch in ["pick-test", "conflict-b", "new-branch-test", "temp-worktree"] {
+        for branch in [
+            "pick-test",
+            "conflict-b",
+            "new-branch-test",
+            "temp-worktree",
+        ] {
             assert!(
                 texts.iter().any(|(s, _)| s == branch),
                 "missing worktree branch '{branch}'"
@@ -633,7 +713,14 @@ fn worktree_popup_lists_all_registered_worktrees_switches_and_removes() {
 
         // Clicking an unattached linked worktree switches to its checkout by name.
         let target = find_label(&texts, "conflict-b");
-        click_pos(&ctx, &mut model, &mut rt, &mut step, target.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            target.center(),
+            PointerButton::Primary,
+        );
         assert!(
             model.commands.iter().any(|cmd| matches!(
                 cmd,
@@ -744,7 +831,14 @@ fn branch_popup_actions_and_submenus_work_in_en_and_zh() {
             let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
             let label = if lang.is_zh() { zh } else { en };
             let r = find_label(&texts, label);
-            click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+            click_pos(
+                &ctx,
+                &mut model,
+                &mut rt,
+                &mut step,
+                r.center(),
+                PointerButton::Primary,
+            );
             match check {
                 "pull" => assert!(matches!(rt.dialog, DialogState::Pull { .. })),
                 "push" => assert!(matches!(rt.dialog, DialogState::Push { .. })),
@@ -759,9 +853,20 @@ fn branch_popup_actions_and_submenus_work_in_en_and_zh() {
         model.ui.sidebar_visible = false;
         rt.open_menu(MenuKind::Branch, anchor, None);
         let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
-        let commit_lbl = if lang.is_zh() { "提交..." } else { "Commit..." };
+        let commit_lbl = if lang.is_zh() {
+            "提交..."
+        } else {
+            "Commit..."
+        };
         let r = find_label(&texts, commit_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            r.center(),
+            PointerButton::Primary,
+        );
         assert!(model.ui.sidebar_visible);
         assert_eq!(rt.commit_tab, CommitTab::Commit);
 
@@ -771,7 +876,14 @@ fn branch_popup_actions_and_submenus_work_in_en_and_zh() {
         if !bm.iter().any(|(s, _)| s == "docs-only") {
             let origin_r = find_label(&bm, "origin");
             bm = {
-                click_pos(&ctx, &mut model, &mut rt, &mut step, origin_r.center(), PointerButton::Primary);
+                click_pos(
+                    &ctx,
+                    &mut model,
+                    &mut rt,
+                    &mut step,
+                    origin_r.center(),
+                    PointerButton::Primary,
+                );
                 step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new())
             };
         }
@@ -793,11 +905,25 @@ fn branch_popup_actions_and_submenus_work_in_en_and_zh() {
             rt.open_menu(MenuKind::Branch, anchor, None);
             let bm = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
             let row = find_label(&bm, "docs-only");
-            click_pos(&ctx, &mut model, &mut rt, &mut step, row.center(), PointerButton::Primary);
+            click_pos(
+                &ctx,
+                &mut model,
+                &mut rt,
+                &mut step,
+                row.center(),
+                PointerButton::Primary,
+            );
             let sub = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
             let item_lbl = if lang.is_zh() { zh } else { en };
             let item = find_label(&sub, item_lbl);
-            click_pos(&ctx, &mut model, &mut rt, &mut step, item.center(), PointerButton::Primary);
+            click_pos(
+                &ctx,
+                &mut model,
+                &mut rt,
+                &mut step,
+                item.center(),
+                PointerButton::Primary,
+            );
             assert!(
                 model.commands.iter().any(|cmd| matches!(
                     cmd,
@@ -813,7 +939,14 @@ fn branch_popup_actions_and_submenus_work_in_en_and_zh() {
         rt.open_menu(MenuKind::Branch, anchor, None);
         let bm = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
         let row = find_label(&bm, "docs-only");
-        click_pos(&ctx, &mut model, &mut rt, &mut step, row.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            row.center(),
+            PointerButton::Primary,
+        );
         let sub = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
         let cr_lbl = if lang.is_zh() {
             "检出并变基到 'pick-test'..."
@@ -822,7 +955,14 @@ fn branch_popup_actions_and_submenus_work_in_en_and_zh() {
         };
         let cr = find_label(&sub, cr_lbl);
         model.commands.clear();
-        click_pos(&ctx, &mut model, &mut rt, &mut step, cr.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            cr.center(),
+            PointerButton::Primary,
+        );
         assert!(model.commands.iter().any(|cmd| matches!(
             cmd,
             Command::CheckoutAndRebase { branch, onto }
@@ -834,11 +974,25 @@ fn branch_popup_actions_and_submenus_work_in_en_and_zh() {
         rt.open_menu(MenuKind::Branch, anchor, None);
         let bm = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
         let row = find_label(&bm, "conflict-b");
-        click_pos(&ctx, &mut model, &mut rt, &mut step, row.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            row.center(),
+            PointerButton::Primary,
+        );
         let sub = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
         let upd_lbl = if lang.is_zh() { "更新" } else { "Update" };
         let upd = find_label(&sub, upd_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, upd.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            upd.center(),
+            PointerButton::Primary,
+        );
         assert!(
             model.commands.iter().any(|cmd| matches!(
                 cmd,
@@ -851,7 +1005,11 @@ fn branch_popup_actions_and_submenus_work_in_en_and_zh() {
         // Tag submenu `v0.1.1`: Checkout, Merge, Push to origin, Delete
         for (en, zh, check) in [
             ("Checkout", "检出", "checkout"),
-            ("Merge 'v0.1.1' into 'pick-test'", "将 'v0.1.1' 合并到 'pick-test'", "merge"),
+            (
+                "Merge 'v0.1.1' into 'pick-test'",
+                "将 'v0.1.1' 合并到 'pick-test'",
+                "merge",
+            ),
             ("Push to origin", "推送到 origin", "push_tag"),
             ("Delete", "删除", "delete_tag"),
         ] {
@@ -859,11 +1017,25 @@ fn branch_popup_actions_and_submenus_work_in_en_and_zh() {
             rt.open_menu(MenuKind::Branch, anchor, None);
             let bm = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
             let row = find_label(&bm, "v0.1.1");
-            click_pos(&ctx, &mut model, &mut rt, &mut step, row.center(), PointerButton::Primary);
+            click_pos(
+                &ctx,
+                &mut model,
+                &mut rt,
+                &mut step,
+                row.center(),
+                PointerButton::Primary,
+            );
             let sub = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
             let lbl = if lang.is_zh() { zh } else { en };
             let r = find_label(&sub, lbl);
-            click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+            click_pos(
+                &ctx,
+                &mut model,
+                &mut rt,
+                &mut step,
+                r.center(),
+                PointerButton::Primary,
+            );
             match check {
                 "checkout" => assert!(model.commands.iter().any(|cmd| matches!(
                     cmd,
@@ -949,11 +1121,23 @@ fn branch_context_single_and_multi_select_consistency_and_confirmation() {
 
         // Single select on `b1`
         model.projects[0].ref_selection = vec!["b1".into()];
-        let fav_en = if lang.is_zh() { "取消收藏" } else { "Mark favorite" };
-        let fav_zh = if lang.is_zh() { "取消收藏" } else { "Mark favorite" };
+        let fav_en = if lang.is_zh() {
+            "取消收藏"
+        } else {
+            "Mark favorite"
+        };
+        let fav_zh = if lang.is_zh() {
+            "取消收藏"
+        } else {
+            "Mark favorite"
+        };
         for (en, zh, kind) in [
             ("Checkout branch", "检出分支", "checkout"),
-            ("Show Diff with Working Tree", "与工作区比较差异", "diff_local"),
+            (
+                "Show Diff with Working Tree",
+                "与工作区比较差异",
+                "diff_local",
+            ),
             ("Merge into current", "合并到当前分支", "merge"),
             ("Rebase current onto", "变基当前分支到此处", "rebase"),
             ("Set log filter", "设为日志过滤", "filter"),
@@ -967,32 +1151,53 @@ fn branch_context_single_and_multi_select_consistency_and_confirmation() {
             );
             let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
             let r = find_label(&texts, if lang.is_zh() { zh } else { en });
-            click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+            click_pos(
+                &ctx,
+                &mut model,
+                &mut rt,
+                &mut step,
+                r.center(),
+                PointerButton::Primary,
+            );
             match kind {
                 "checkout" => assert!(
-                    model.commands.iter().any(|c| matches!(c, Command::CheckoutBranch(b) if b == "b1")),
+                    model
+                        .commands
+                        .iter()
+                        .any(|c| matches!(c, Command::CheckoutBranch(b) if b == "b1")),
                     "got commands: {:?}",
                     model.commands
                 ),
                 "diff_local" => assert!(
-                    model.commands.iter().any(|c| matches!(c, Command::OpenCompareWithLocal { commit } if commit == "b1")),
+                    model.commands.iter().any(
+                        |c| matches!(c, Command::OpenCompareWithLocal { commit } if commit == "b1")
+                    ),
                     "got commands: {:?}",
                     model.commands
                 ),
                 "merge" => assert!(
-                    model.commands.iter().any(|c| matches!(c, Command::Merge { ref_name } if ref_name == "b1")),
+                    model
+                        .commands
+                        .iter()
+                        .any(|c| matches!(c, Command::Merge { ref_name } if ref_name == "b1")),
                     "got commands: {:?}",
                     model.commands
                 ),
                 "rebase" => assert!(
-                    model.commands.iter().any(|c| matches!(c, Command::Rebase { onto } if onto == "b1")),
+                    model
+                        .commands
+                        .iter()
+                        .any(|c| matches!(c, Command::Rebase { onto } if onto == "b1")),
                     "got commands: {:?}",
                     model.commands
                 ),
                 "filter" => {
                     assert_eq!(model.projects[0].log_query.branch, "b1");
                     assert!(
-                        model.commands.iter().any(|c| matches!(c, Command::LogFilterChanged)),
+                        model
+                            .commands
+                            .iter()
+                            .any(|c| matches!(c, Command::LogFilterChanged)),
                         "got commands: {:?}",
                         model.commands
                     );
@@ -1022,12 +1227,17 @@ fn branch_context_single_and_multi_select_consistency_and_confirmation() {
             "Compare branches…"
         };
         let cmp_r = find_label(&texts, cmp_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, cmp_r.center(), PointerButton::Primary);
-        assert!(model
-            .projects[0]
-            .tabs
-            .iter()
-            .any(|t| matches!(&t.kind, TabKind::Compare(cmp) if cmp.left == "b1" && cmp.right == "b2")));
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            cmp_r.center(),
+            PointerButton::Primary,
+        );
+        assert!(model.projects[0].tabs.iter().any(
+            |t| matches!(&t.kind, TabKind::Compare(cmp) if cmp.left == "b1" && cmp.right == "b2")
+        ));
 
         model.commands.clear();
         rt.open_menu(
@@ -1036,9 +1246,20 @@ fn branch_context_single_and_multi_select_consistency_and_confirmation() {
             Some("b1\u{1}local".into()),
         );
         let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
-        let files_diff_lbl = if lang.is_zh() { "显示文件差异…" } else { "Show files diff…" };
+        let files_diff_lbl = if lang.is_zh() {
+            "显示文件差异…"
+        } else {
+            "Show files diff…"
+        };
         let fd_r = find_label(&texts, files_diff_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, fd_r.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            fd_r.center(),
+            PointerButton::Primary,
+        );
         assert!(
             model.commands.iter().any(|c| matches!(
                 c,
@@ -1056,9 +1277,20 @@ fn branch_context_single_and_multi_select_consistency_and_confirmation() {
             Some("b1\u{1}local".into()),
         );
         let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
-        let upd_lbl = if lang.is_zh() { "更新选中项" } else { "Update selected" };
+        let upd_lbl = if lang.is_zh() {
+            "更新选中项"
+        } else {
+            "Update selected"
+        };
         let u_r = find_label(&texts, upd_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, u_r.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            u_r.center(),
+            PointerButton::Primary,
+        );
         assert!(
             model.commands.iter().any(|c| matches!(
                 c,
@@ -1083,9 +1315,19 @@ fn branch_context_single_and_multi_select_consistency_and_confirmation() {
             "Delete selected branches"
         };
         let d_r = find_label(&texts, del_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, d_r.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            d_r.center(),
+            PointerButton::Primary,
+        );
         assert!(
-            !model.commands.iter().any(|c| matches!(c, Command::DeleteBranches { .. })),
+            !model
+                .commands
+                .iter()
+                .any(|c| matches!(c, Command::DeleteBranches { .. })),
             "deleting selected branches must require confirmation first"
         );
         assert!(matches!(
@@ -1097,7 +1339,14 @@ fn branch_context_single_and_multi_select_consistency_and_confirmation() {
         let dlg_texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
         let confirm_lbl = if lang.is_zh() { "删除" } else { "Delete" };
         let ok_r = find_label(&dlg_texts, confirm_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, ok_r.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            ok_r.center(),
+            PointerButton::Primary,
+        );
         assert!(
             model.commands.iter().any(|c| matches!(
                 c,
@@ -1169,9 +1418,17 @@ fn change_file_context_menu_all_items_and_focus_guard_en_and_zh() {
         for (en, zh, expect) in [
             ("Commit File...", "提交文件…", "commit_dlg"),
             ("Show Diff", "查看差异", "open_diff"),
-            ("Show Diff in a New Tab", "在新标签页查看差异", "open_diff_tab"),
+            (
+                "Show Diff in a New Tab",
+                "在新标签页查看差异",
+                "open_diff_tab",
+            ),
             ("Compare with Local", "与本地比较", "index_diff"),
-            ("Compare Before with Local", "与本地的前一版本比较", "before_local"),
+            (
+                "Compare Before with Local",
+                "与本地的前一版本比较",
+                "before_local",
+            ),
             ("Jump to Source", "跳转到源代码", "jump"),
             ("Open Repository Version", "打开仓库版本", "repo_ver"),
             ("Revert Selected Changes", "还原选中更改", "revert_dlg"),
@@ -1181,7 +1438,11 @@ fn change_file_context_menu_all_items_and_focus_guard_en_and_zh() {
                 "提取选中更改到独立提交…",
                 "extract_dlg",
             ),
-            ("Create Patch from Local Changes...", "从本地更改创建补丁…", "patch"),
+            (
+                "Create Patch from Local Changes...",
+                "从本地更改创建补丁…",
+                "patch",
+            ),
             ("Get from Revision…", "从版本获取…", "get_rev_dlg"),
             ("History Up to Here", "到此为止的历史", "history_dlg"),
             ("Show Changes to Parents", "显示与父提交的差异", "parents"),
@@ -1199,7 +1460,14 @@ fn change_file_context_menu_all_items_and_focus_guard_en_and_zh() {
             let menu_texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
             let lbl = if lang.is_zh() { zh } else { en };
             let r = find_label(&menu_texts, lbl);
-            click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+            click_pos(
+                &ctx,
+                &mut model,
+                &mut rt,
+                &mut step,
+                r.center(),
+                PointerButton::Primary,
+            );
 
             match expect {
                 "commit_dlg" => assert!(matches!(rt.dialog, DialogState::CommitFiles { .. })),
@@ -1304,7 +1572,10 @@ fn change_file_context_menu_all_items_and_focus_guard_en_and_zh() {
         }],
     );
     let after_tab_focus = ctx.memory(|m| m.focused());
-    assert_ne!(after_tab_focus, initial_focus, "Tab should move focus out of TextEdit");
+    assert_ne!(
+        after_tab_focus, initial_focus,
+        "Tab should move focus out of TextEdit"
+    );
     let _ = run_ui_frame_output(&ctx, &mut model, &mut rt, &mut step, Vec::new());
     assert_eq!(
         ctx.memory(|m| m.focused()),
@@ -1424,7 +1695,14 @@ fn log_commit_menu_single_and_multi_select_en_and_zh() {
                     egui::OutputCommand::CopyText(s) if s.contains(&c2) && s.contains(&c3)
                 )));
             } else {
-                click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+                click_pos(
+                    &ctx,
+                    &mut model,
+                    &mut rt,
+                    &mut step,
+                    r.center(),
+                    PointerButton::Primary,
+                );
                 match kind {
                     "cmp" => assert!(matches!(
                         model.commands.as_slice(),
@@ -1459,7 +1737,11 @@ fn log_commit_menu_single_and_multi_select_en_and_zh() {
         model.projects[0].selected_commit = Some(c1.clone());
         model.toasts.clear();
         rt.dialog = DialogState::None;
-        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c1.clone()));
+        rt.open_menu(
+            MenuKind::LogCommitMenu { project: 0 },
+            anchor,
+            Some(c1.clone()),
+        );
         let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
         let rebase_lbl = if lang.is_zh() {
             "从此提交开始变基…"
@@ -1467,7 +1749,14 @@ fn log_commit_menu_single_and_multi_select_en_and_zh() {
             "Interactive rebase from here…"
         };
         let rr = find_label(&texts, rebase_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, rr.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            rr.center(),
+            PointerButton::Primary,
+        );
         assert!(matches!(rt.dialog, DialogState::None));
         let expected_warn = if lang.is_zh() {
             "只能从当前分支历史中的提交开始交互式变基"
@@ -1477,16 +1766,31 @@ fn log_commit_menu_single_and_multi_select_en_and_zh() {
         assert!(
             model.toasts.iter().any(|t| t.message == expected_warn),
             "expected warning '{expected_warn}', got {:?}",
-            model.toasts.iter().map(|t| t.message.as_str()).collect::<Vec<_>>()
+            model
+                .toasts
+                .iter()
+                .map(|t| t.message.as_str())
+                .collect::<Vec<_>>()
         );
 
         // Single-select on HEAD commit (`c3`): opens InteractiveRebase with empty-todos explanation
         model.projects[0].selected_commits = vec![c3.clone()];
         model.projects[0].selected_commit = Some(c3.clone());
-        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c3.clone()));
+        rt.open_menu(
+            MenuKind::LogCommitMenu { project: 0 },
+            anchor,
+            Some(c3.clone()),
+        );
         let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
         let rr = find_label(&texts, rebase_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, rr.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            rr.center(),
+            PointerButton::Primary,
+        );
         assert!(matches!(
             &rt.dialog,
             DialogState::InteractiveRebase { onto, todos } if onto == &c3 && todos.is_empty()
@@ -1507,25 +1811,65 @@ fn log_commit_menu_single_and_multi_select_en_and_zh() {
         model.projects[0].selected_commits = vec![c2.clone()];
         model.projects[0].selected_commit = Some(c2.clone());
         model.commands.clear();
-        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c2.clone()));
+        rt.open_menu(
+            MenuKind::LogCommitMenu { project: 0 },
+            anchor,
+            Some(c2.clone()),
+        );
         let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
-        let parent_lbl = if lang.is_zh() { "跳转到父提交" } else { "Go to parent commit" };
+        let parent_lbl = if lang.is_zh() {
+            "跳转到父提交"
+        } else {
+            "Go to parent commit"
+        };
         let pr = find_label(&texts, parent_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, pr.center(), PointerButton::Primary);
-        assert_eq!(model.projects[0].selected_commit.as_deref(), Some(c1.as_str()));
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            pr.center(),
+            PointerButton::Primary,
+        );
+        assert_eq!(
+            model.projects[0].selected_commit.as_deref(),
+            Some(c1.as_str())
+        );
 
         model.projects[0].selected_commits = vec![c2.clone()];
         model.projects[0].selected_commit = Some(c2.clone());
-        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c2.clone()));
+        rt.open_menu(
+            MenuKind::LogCommitMenu { project: 0 },
+            anchor,
+            Some(c2.clone()),
+        );
         let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
-        let child_lbl = if lang.is_zh() { "跳转到子提交" } else { "Go to child commit" };
+        let child_lbl = if lang.is_zh() {
+            "跳转到子提交"
+        } else {
+            "Go to child commit"
+        };
         let cr = find_label(&texts, child_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, cr.center(), PointerButton::Primary);
-        assert_eq!(model.projects[0].selected_commit.as_deref(), Some(c3.as_str()));
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            cr.center(),
+            PointerButton::Primary,
+        );
+        assert_eq!(
+            model.projects[0].selected_commit.as_deref(),
+            Some(c3.as_str())
+        );
 
         model.projects[0].selected_commits = vec![c2.clone()];
         model.projects[0].selected_commit = Some(c2.clone());
-        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c2.clone()));
+        rt.open_menu(
+            MenuKind::LogCommitMenu { project: 0 },
+            anchor,
+            Some(c2.clone()),
+        );
         let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
         let reset_lbl = if lang.is_zh() {
             "重置分支到此处…"
@@ -1533,22 +1877,48 @@ fn log_commit_menu_single_and_multi_select_en_and_zh() {
             "Reset current branch to here…"
         };
         let rsr = find_label(&texts, reset_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, rsr.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            rsr.center(),
+            PointerButton::Primary,
+        );
         assert!(matches!(&rt.dialog, DialogState::Reset { hash, .. } if hash == &c2));
         rt.dialog = DialogState::None;
 
         model.commands.clear();
-        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c2.clone()));
+        rt.open_menu(
+            MenuKind::LogCommitMenu { project: 0 },
+            anchor,
+            Some(c2.clone()),
+        );
         let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
-        let drop_lbl = if lang.is_zh() { "Drop 该提交" } else { "Drop commit" };
+        let drop_lbl = if lang.is_zh() {
+            "Drop 该提交"
+        } else {
+            "Drop commit"
+        };
         let dr = find_label(&texts, drop_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, dr.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            dr.center(),
+            PointerButton::Primary,
+        );
         assert!(matches!(
             model.commands.as_slice(),
             [Command::DropCommit { hash, force: false }] if hash == &c2
         ));
 
-        rt.open_menu(MenuKind::LogCommitMenu { project: 0 }, anchor, Some(c2.clone()));
+        rt.open_menu(
+            MenuKind::LogCommitMenu { project: 0 },
+            anchor,
+            Some(c2.clone()),
+        );
         let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
         let patch_lbl = if lang.is_zh() {
             "复制提交补丁"
@@ -1575,11 +1945,7 @@ fn collect_small_shapes_in(shape: &egui::Shape, region: Rect, out: &mut Vec<Rect
         }
         other => {
             let b = other.visual_bounding_rect();
-            if b.is_positive()
-                && b.width() <= 22.0
-                && b.height() <= 22.0
-                && region.intersects(b)
-            {
+            if b.is_positive() && b.width() <= 22.0 && b.height() <= 22.0 && region.intersects(b) {
                 out.push(b);
             }
         }
@@ -1665,7 +2031,14 @@ fn commit_row_rollback_icon_stays_visible_without_flickering_under_hover() {
     }
 
     // Clicking the steady rollback icon opens ConfirmDiscard for README.md.
-    click_pos(&ctx, &mut model, &mut rt, &mut step, undo_pos, PointerButton::Primary);
+    click_pos(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        undo_pos,
+        PointerButton::Primary,
+    );
     assert!(
         matches!(
             &rt.dialog,
@@ -1723,7 +2096,14 @@ fn added_file_unstage_menu_moves_back_to_unversioned_without_deleting_file() {
             "Remove from VCS (Unstage)"
         };
         let r = find_label(&texts, remove_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, r.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            r.center(),
+            PointerButton::Primary,
+        );
         assert!(
             model.commands.iter().any(|c| matches!(
                 c,
@@ -1740,7 +2120,9 @@ fn added_file_unstage_menu_moves_back_to_unversioned_without_deleting_file() {
             Some("README.md".into()),
         );
         let texts_mod = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
-        assert!(!texts_mod.iter().any(|(s, _)| s == remove_lbl || s == "Unstage" || s == "取消暂存"));
+        assert!(!texts_mod
+            .iter()
+            .any(|(s, _)| s == remove_lbl || s == "Unstage" || s == "取消暂存"));
         rt.menu = None;
 
         // 3. TreeContext -> Git on `testee.txt` also exposes Remove from VCS (Unstage).
@@ -1763,7 +2145,14 @@ fn added_file_unstage_menu_moves_back_to_unversioned_without_deleting_file() {
             vec![Event::PointerMoved(git_r.center())],
         );
         let sub_r = find_label(&sub, remove_lbl);
-        click_pos(&ctx, &mut model, &mut rt, &mut step, sub_r.center(), PointerButton::Primary);
+        click_pos(
+            &ctx,
+            &mut model,
+            &mut rt,
+            &mut step,
+            sub_r.center(),
+            PointerButton::Primary,
+        );
         assert!(
             model.commands.iter().any(|c| matches!(
                 c,

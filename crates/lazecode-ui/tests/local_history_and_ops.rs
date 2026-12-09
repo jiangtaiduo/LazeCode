@@ -156,9 +156,25 @@ fn init_fixture(name: &str, language: Language) -> (TempRepo, AppModel, UiRuntim
     let ctx = egui::Context::default();
     install_fonts(&ctx, &settings);
     let mut step = 0u64;
-    step_frame(&ctx, &mut model, &mut UiRuntime::default(), &mut step, Vec::new());
+    step_frame(
+        &ctx,
+        &mut model,
+        &mut UiRuntime::default(),
+        &mut step,
+        Vec::new(),
+    );
 
-    (TempRepo { root: canon, history, config, config_guard: Some(config_guard) }, model, rt, ctx)
+    (
+        TempRepo {
+            root: canon,
+            history,
+            config,
+            config_guard: Some(config_guard),
+        },
+        model,
+        rt,
+        ctx,
+    )
 }
 
 fn step_frame(
@@ -292,7 +308,7 @@ fn cmd_alt_mod() -> Modifiers {
     }
 }
 
-fn find_text<'a>(texts: &'a [(String, Rect)], needle: &str) -> Rect {
+fn find_text(texts: &[(String, Rect)], needle: &str) -> Rect {
     texts
         .iter()
         .find(|(text, _)| text == needle)
@@ -355,7 +371,9 @@ fn tree_clipboard_copy_cut_paste_and_workspace_undo_redo_shortcuts() {
 
     // Undo and redo Copy cleanly in sandbox without requiring macOS ~/.Trash access.
     model
-        .undo_workspace_operation_with_trash(|path| std::fs::remove_file(path).map_err(|e| e.to_string()))
+        .undo_workspace_operation_with_trash(|path| {
+            std::fs::remove_file(path).map_err(|e| e.to_string())
+        })
         .unwrap();
     assert!(!copied.exists(), "undoing copy removes src/sub/alpha.rs");
     assert_eq!(model.projects[0].op_history.redo.len(), 1);
@@ -388,7 +406,10 @@ fn tree_clipboard_copy_cut_paste_and_workspace_undo_redo_shortcuts() {
         vec![Event::Paste(String::new())],
     );
     let moved_root = repo.root.join("alpha.rs");
-    assert!(moved_root.exists(), "Cut + Paste moves alpha.rs to project root");
+    assert!(
+        moved_root.exists(),
+        "Cut + Paste moves alpha.rs to project root"
+    );
     assert!(!alpha_path.exists());
     assert!(
         rt.tree_clipboard.is_none(),
@@ -422,7 +443,10 @@ fn tree_clipboard_copy_cut_paste_and_workspace_undo_redo_shortcuts() {
         key_event(Key::Enter, Modifiers::NONE),
     );
     assert!(matches!(rt.dialog, DialogState::None));
-    assert!(alpha_path.exists(), "confirming Undo dialog moves alpha.rs back to src/alpha.rs");
+    assert!(
+        alpha_path.exists(),
+        "confirming Undo dialog moves alpha.rs back to src/alpha.rs"
+    );
     assert!(!moved_root.exists());
     let tab_path_after = model.projects[0]
         .tab_by_id(alpha_tab)
@@ -452,7 +476,10 @@ fn tree_clipboard_copy_cut_paste_and_workspace_undo_redo_shortcuts() {
         key_event(Key::Enter, Modifiers::NONE),
     );
     assert!(matches!(rt.dialog, DialogState::None));
-    assert!(moved_root.exists(), "confirming Redo dialog moves alpha.rs back to project root");
+    assert!(
+        moved_root.exists(),
+        "confirming Redo dialog moves alpha.rs back to project root"
+    );
 }
 
 #[test]
@@ -468,7 +495,13 @@ fn tree_drag_drop_move_and_context_menu_local_history_entry() {
     let start = alpha_rect.center();
     let mid = Pos2::new(start.x, start.y + 8.0);
     let dest = sub_rect.center();
-    step_frame(&ctx, &mut model, &mut rt, &mut step, vec![Event::PointerMoved(start)]);
+    step_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        vec![Event::PointerMoved(start)],
+    );
     step_frame(
         &ctx,
         &mut model,
@@ -481,8 +514,20 @@ fn tree_drag_drop_move_and_context_menu_local_history_entry() {
             modifiers: Modifiers::NONE,
         }],
     );
-    step_frame(&ctx, &mut model, &mut rt, &mut step, vec![Event::PointerMoved(mid)]);
-    let drag_texts = step_frame(&ctx, &mut model, &mut rt, &mut step, vec![Event::PointerMoved(dest)]);
+    step_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        vec![Event::PointerMoved(mid)],
+    );
+    let drag_texts = step_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        &mut step,
+        vec![Event::PointerMoved(dest)],
+    );
     assert!(
         rt.tree_drag_paths.is_some(),
         "dragging a tree row populates tree_drag_paths"
@@ -490,7 +535,10 @@ fn tree_drag_drop_move_and_context_menu_local_history_entry() {
     assert!(
         has_text(&drag_texts, "移动 1 项"),
         "ZH drag pill must render while dragging over a valid folder; got {:?}",
-        drag_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>()
+        drag_texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
     );
     step_frame(
         &ctx,
@@ -509,7 +557,10 @@ fn tree_drag_drop_move_and_context_menu_local_history_entry() {
     );
     assert!(rt.tree_drag_paths.is_none());
     let moved = repo.root.join("src/sub/alpha.rs");
-    assert!(moved.exists(), "dropping on folder must move alpha.rs inside");
+    assert!(
+        moved.exists(),
+        "dropping on folder must move alpha.rs inside"
+    );
 
     // Open tree context menu on `src/sub/alpha.rs` in Chinese, verify `本地历史` opens modal.
     let texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
@@ -565,7 +616,10 @@ fn editor_undo_resets_dirty_flag_and_reopen_closed_tab_shortcut_works() {
         key_event(Key::Z, cmd_mod()),
     );
     if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(alpha_id).map(|t| &t.kind) {
-        assert!(!file.doc.dirty, "undoing back to clean baseline clears dirty flag");
+        assert!(
+            !file.doc.dirty,
+            "undoing back to clean baseline clears dirty flag"
+        );
         assert!(!file.doc.can_undo());
     }
 
@@ -578,7 +632,12 @@ fn editor_undo_resets_dirty_flag_and_reopen_closed_tab_shortcut_works() {
             tab_id: alpha_id,
         },
         Rect::from_min_size(Pos2::new(400.0, 50.0), Vec2::splat(1.0)),
-        Some(repo.root.join("src/alpha.rs").to_string_lossy().into_owned()),
+        Some(
+            repo.root
+                .join("src/alpha.rs")
+                .to_string_lossy()
+                .into_owned(),
+        ),
     );
     let tab_menu_texts = step_frame(&ctx, &mut model, &mut rt, &mut step, Vec::new());
     assert!(has_text(&tab_menu_texts, "Reopen closed tab"));
@@ -675,10 +734,16 @@ fn local_history_and_op_stack_dialog_renders_en_zh_diff_and_actions() {
     assert!(has_text(&stack_texts, "Redo Top"));
     let undo_btn = find_text(&stack_texts, "Undo Top");
     let after_undo_texts = click_pos(&ctx, &mut model, &mut rt, &mut step, undo_btn.center());
-    assert!(readme.exists() && !renamed.exists(), "Undo Top inside dialog executes rename undo");
+    assert!(
+        readme.exists() && !renamed.exists(),
+        "Undo Top inside dialog executes rename undo"
+    );
     let redo_btn = find_text(&after_undo_texts, "Redo Top");
     click_pos(&ctx, &mut model, &mut rt, &mut step, redo_btn.center());
-    assert!(renamed.exists() && !readme.exists(), "Redo Top inside dialog executes rename redo");
+    assert!(
+        renamed.exists() && !readme.exists(),
+        "Redo Top inside dialog executes rename redo"
+    );
 
     // Switch to Chinese & back to Timeline -> click 恢复到此操作前 -> queues RestoreLocalHistory.
     model.settings.language = Language::Chinese;

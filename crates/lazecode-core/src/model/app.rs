@@ -27,13 +27,48 @@ fn apply_first_run_layout(model: &mut AppModel) {
 
 impl AppModel {
     pub fn new(settings: Settings, notifier: Option<Arc<dyn Notifier>>) -> Self {
+        let first_run = !WorkspaceFile::exists();
+        let workspace = WorkspaceFile::load();
+        let mut model = Self::build(settings, notifier, &workspace);
+        model.finish_restore(workspace, first_run);
+        model
+    }
+
+    /// Build the model with the saved layout/recent lists but **without**
+    /// opening any saved project. The caller applies [`Self::finish_restore`]
+    /// once the first frame is on screen, so a slow workspace scan cannot
+    /// block window creation.
+    pub fn new_deferred(
+        settings: Settings,
+        notifier: Option<Arc<dyn Notifier>>,
+        workspace: &WorkspaceFile,
+    ) -> Self {
+        Self::build(settings, notifier, workspace)
+    }
+
+    /// Complete a deferred startup: open the saved projects, tabs and
+    /// worktrees, then apply the first-run layout when needed.
+    pub fn finish_restore(&mut self, workspace: WorkspaceFile, first_run: bool) {
+        self.restore_workspace(workspace);
+        self.migrate_favorite_branches();
+        if first_run {
+            apply_first_run_layout(self);
+        } else if self.projects.is_empty() {
+            self.ui.sidebar_visible = false;
+            self.ui.panel_visible = false;
+        }
+    }
+
+    fn build(
+        settings: Settings,
+        notifier: Option<Arc<dyn Notifier>>,
+        workspace: &WorkspaceFile,
+    ) -> Self {
         if let Ok(exe) = std::env::current_exe() {
             if let Err(err) = crate::updater::recover_bundle_install(&exe) {
                 log::warn!("cannot recover an interrupted update: {err}");
             }
         }
-        let first_run = !WorkspaceFile::exists();
-        let workspace = WorkspaceFile::load();
         let lsp = LspManager::new(settings.lsp_enabled, notifier.clone());
         let clamp_dim = |value: Option<f32>, min: f32, max: f32, fallback: f32| -> f32 {
             value
@@ -41,7 +76,7 @@ impl AppModel {
                 .map(|v| v.clamp(min, max))
                 .unwrap_or(fallback)
         };
-        let mut model = Self {
+        Self {
             ui: UiState {
                 sidebar_width: clamp_dim(
                     workspace.sidebar_width,
@@ -92,16 +127,7 @@ impl AppModel {
             version: env!("CARGO_PKG_VERSION"),
             favorite_branches: workspace.favorite_branches.iter().cloned().collect(),
             git_cmd_log: Vec::new(),
-        };
-        model.restore_workspace(workspace);
-        model.migrate_favorite_branches();
-        if first_run {
-            apply_first_run_layout(&mut model);
-        } else if model.projects.is_empty() {
-            model.ui.sidebar_visible = false;
-            model.ui.panel_visible = false;
         }
-        model
     }
 
     fn favorite_branch_key(root: &Path, branch: &str) -> String {

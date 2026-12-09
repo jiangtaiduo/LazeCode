@@ -143,6 +143,9 @@ pub struct UpdateState {
     pub ignore_checked: bool,
     /// Version the local ignore checkbox belongs to.
     ignore_version: Option<String>,
+    /// A restart was requested and the quit probe (unsaved tabs / running
+    /// commands) is deciding whether to show the confirmation dialog.
+    restart_on_quit: bool,
     /// Markdown cache for release notes; reset when the version changes.
     pub notes_cache: egui_commonmark::CommonMarkCache,
 }
@@ -153,6 +156,17 @@ impl UpdateState {
             .as_ref()
             .map(|job| job.snapshot())
             .is_some_and(|progress| progress.phase.is_some() && !progress.done)
+    }
+
+    /// Quitting is only unsafe while the bundle is being renamed. A check or
+    /// download can be abandoned on quit.
+    pub fn install_in_progress(&self) -> bool {
+        self.job
+            .as_ref()
+            .map(|job| job.snapshot())
+            .is_some_and(|progress| {
+                progress.phase == Some(UpdatePhase::Installing) && !progress.done
+            })
     }
 
     /// Start a manual or automatic check, recording it in the persisted
@@ -659,17 +673,47 @@ pub fn checked_label(checked_at: Option<i64>, zh: bool) -> String {
     }
 }
 
+/// Finish a restart the quit probe was gating: annotate the confirmation
+/// dialog so its confirm path relaunches, or relaunch directly when the probe
+/// found nothing unsaved/running.
+fn apply_pending_restart(rt: &mut UiRuntime, model: &mut AppModel) {
+    if !rt.update.restart_on_quit {
+        return;
+    }
+    if let DialogState::Quit { restart_update, .. } = &mut rt.dialog {
+        *restart_update = true;
+        rt.update.restart_on_quit = false;
+        rt.update_open = false;
+        return;
+    }
+    if model.should_quit {
+        rt.update.restart_on_quit = false;
+        match rt.update.relaunch_installed() {
+            Ok(()) => {
+                rt.update_open = false;
+            }
+            Err(err) => {
+                model.should_quit = false;
+                rt.update.error = Some(err);
+                rt.update_open = true;
+            }
+        }
+    }
+}
+
 /// Draw the modal update window. Called by `overlays::draw`.
 pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme, screen: Rect) {
+    apply_pending_restart(rt, model);
     let p = theme.palette;
     let zh = model.settings.language.is_zh();
     let ignored = model.settings.ignored_update_version.clone();
     rt.update.sync_ignore(&ignored);
     let view = rt.update.view(&model.settings);
-    let can_close = !matches!(
-        view,
-        UpdateView::Downloading { .. } | UpdateView::Installing
-    );
+    let can_close = !rt.update.restart_on_quit
+        && !matches!(
+            view,
+            UpdateView::Downloading { .. } | UpdateView::Installing
+        );
 
     if can_close && ui.input(|input| input.key_pressed(Key::Escape)) {
         rt.update_open = false;
@@ -1249,32 +1293,22 @@ fn draw_footer(
         UpdateView::Ready { version, .. } => {
             let primary =
                 Rect::from_min_size(Pos2::new(right - 130.0, y), Vec2::new(130.0, height));
-            if primary_button(
-                ui,
-                primary,
-                crate::tr!(model, "Restart now", "立即重启"),
-                None,
-                true,
-                theme,
-            )
-            .clicked()
+            if !rt.update.restart_on_quit
+                && primary_button(
+                    ui,
+                    primary,
+                    crate::tr!(model, "Restart now", "立即重启"),
+                    None,
+                    true,
+                    theme,
+                )
+                .clicked()
             {
-                let dirty = model
-                    .projects
-                    .iter()
-                    .any(|project| project.tabs.iter().any(|tab| tab.is_dirty()));
-                if dirty {
-                    rt.update_open = false;
-                    rt.dialog = DialogState::Quit {
-                        commands: Vec::new(),
-                        restart_update: true,
-                    };
-                } else {
-                    match rt.update.relaunch_installed() {
-                        Ok(()) => model.should_quit = true,
-                        Err(err) => rt.update.error = Some(err),
-                    }
-                }
+                // Probe unsaved tabs and running terminal commands off-thread;
+                // `poll_quit_probe` shows the Quit dialog when needed and
+                // `apply_pending_restart` converts it into a restart.
+                rt.update.restart_on_quit = true;
+                rt.request_quit_probe(model);
             }
             let later = Rect::from_min_size(
                 Pos2::new(primary.left() - gap - 110.0, y),
@@ -1285,11 +1319,12 @@ fn draw_footer(
                 later,
                 crate::tr!(model, "Restart later", "稍后重启"),
                 None,
-                true,
+                !rt.update.restart_on_quit,
                 theme,
             )
             .clicked()
             {
+                rt.update.restart_on_quit = false;
                 close(rt);
             }
             let _ = version;
@@ -1415,5 +1450,85 @@ mod tests {
         assert!(checked_label(Some(now), false).contains("just now"));
         assert!(checked_label(Some(now - 120), true).contains("2 分钟前"));
         assert!(checked_label(None, false).contains("Not checked"));
+    }
+
+    fn job_with_phase(phase: UpdatePhase, done: bool) -> Arc<UpdateJob> {
+        let job = Arc::new(UpdateJob::default());
+        job.with(|progress| {
+            progress.phase = Some(phase);
+            progress.done = done;
+        });
+        job
+    }
+
+    #[test]
+    fn quit_gate_holds_only_during_install_phase() {
+        for phase in [UpdatePhase::Checking, UpdatePhase::Downloading] {
+            let state = UpdateState {
+                job: Some(job_with_phase(phase, false)),
+                ..Default::default()
+            };
+            assert!(
+                state.busy(),
+                "{phase:?} still blocks updater controls while running"
+            );
+            assert!(
+                !state.install_in_progress(),
+                "{phase:?} may be abandoned on quit"
+            );
+        }
+        let installing = UpdateState {
+            job: Some(job_with_phase(UpdatePhase::Installing, false)),
+            ..Default::default()
+        };
+        assert!(installing.install_in_progress());
+        let done = UpdateState {
+            job: Some(job_with_phase(UpdatePhase::Installing, true)),
+            ..Default::default()
+        };
+        assert!(!done.install_in_progress(), "a finished install may quit");
+    }
+
+    fn empty_model() -> AppModel {
+        AppModel {
+            settings: Settings::default(),
+            projects: Vec::new(),
+            active_project: None,
+            ui: Default::default(),
+            toasts: Vec::new(),
+            recent: Vec::new(),
+            recent_files: Vec::new(),
+            commands: Vec::new(),
+            notifier: None,
+            lsp: lazecode_core::LspManager::new(false, None),
+            should_quit: false,
+            version: "test",
+            favorite_branches: std::collections::HashSet::new(),
+            git_cmd_log: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pending_restart_upgrades_the_quit_dialog_to_restart() {
+        let mut model = empty_model();
+        let mut rt = UiRuntime::default();
+        rt.dialog = DialogState::Quit {
+            commands: vec!["cargo watch".into()],
+            restart_update: false,
+        };
+        rt.update.restart_on_quit = true;
+        apply_pending_restart(&mut rt, &mut model);
+        match rt.dialog {
+            DialogState::Quit {
+                restart_update,
+                ref commands,
+            } => {
+                assert!(restart_update, "confirming must relaunch the new build");
+                assert_eq!(commands, &vec!["cargo watch".to_string()]);
+            }
+            _ => panic!("the quit dialog must survive the restart handoff"),
+        }
+        assert!(!rt.update.restart_on_quit);
+        assert!(!model.should_quit);
     }
 }

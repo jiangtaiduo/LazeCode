@@ -19,7 +19,7 @@ JavaScript, and no bundled runtime.
   derived from the LazeCode design tokens, English/Chinese chrome.
 - **Workspace** — project rail with console-activity indicators, explorer
   with `.gitignore` awareness, file watcher, source-control sidebar, command
-  palette (`⌘K`), find in files, workspace/session persistence.
+  palette (`⇧⌘A` or double Shift), find in files, workspace/session persistence.
 - **Editor** — rope buffer, incremental syntax highlighting, tabs, undo/redo,
   multi-line indent, find/replace, diff view, IME, atomic saves, encoding and
   EOL preservation.
@@ -59,8 +59,9 @@ Build a launchable app bundle:
 ./scripts/build-dmg.sh          # dist/LazeCode_<version>_<arch>.dmg
 ```
 
-The bundle is ad-hoc signed. For distribution it still needs a Developer ID
-signature and notarisation.
+Local bundles are ad-hoc signed. Release CI requires a Developer ID identity
+and certificate secret, signs the bundle, and notarizes/staples it when the
+Apple notarization secrets are configured; signing failures abort the release.
 
 ## Updates
 
@@ -82,18 +83,26 @@ pinned in the app. See `scripts/release-update.sh` for the exact steps.
 
 | Shortcut | Action |
 |---|---|
-| `⌘K` | Command palette |
-| `⌘P` | Quick open |
-| `⇧⌘F` | Find in files |
-| `⌘B` | Toggle sidebar |
-| `⌘J` | Toggle bottom panel |
+| Double Shift / `⇧⌘A` | Search Everywhere (files, actions, `path:line`) |
+| `⇧⌘F` | Find in Files |
+| `⌘K` | Commit |
 | `⌘S` | Save |
 | `⌘Z` / `⇧⌘Z` | Undo / redo |
 | `⌘F` | Find in editor |
+| `⌘L` | Go to line |
+| `⌘N` | New file |
+| `⌘O` | Open project |
 | `⌘W` | Close tab |
+| `⌥⌘T` | Reopen closed tab |
+| `⇧⌘T` | New console |
 | `⌘,` | Settings |
-| `⌘+` / `⌘-` / `⌘0` | Zoom in / out / reset |
 | `⌘Q` | Quit (guards unsaved buffers) |
+| `` ⌘` `` / `⌘1` / `⌘2` / `⌘3` / `⌘4` | Files / Changes / Git Log / Terminal / Consoles |
+| `` ⌃P `` | Toggle the project tree in the explorer |
+| `⌘+` / `⌘-` / `⌘0` | Zoom in / out / reset |
+
+The exact, user-editable bindings live in Settings → Shortcuts; this table
+lists the defaults and may be overridden in `settings.toml`.
 
 ## Architecture
 
@@ -125,8 +134,9 @@ This is a working native release. The editor, terminal, Git read/write
 surface (including branch compare, worktrees, stash and native push/pull),
 LSP client and signed updater are implemented as described above. Known gaps
 are tracked in [`docs/implementation-status.md`](docs/implementation-status.md):
-the app is ad-hoc signed (distribution still needs Developer ID + notarisation),
-only an Apple-silicon build is published, TS/JS/JSON/CSS/HTML stay
+local builds are ad-hoc signed while release CI signs and (when configured)
+notarizes the bundle, only an Apple-silicon build is published,
+TS/JS/JSON/CSS/HTML stay
 highlight-only (no language servers), remote LFS and interactive rebase remain
 porcelain, and the terminal still paints cell runs through egui instead of a
 custom GPU grid.

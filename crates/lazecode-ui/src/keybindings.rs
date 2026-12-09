@@ -651,8 +651,7 @@ pub fn run_tool(
             let no_active_terminal = model
                 .active_project()
                 .is_none_or(|project| project.active_worktree().terminals.is_empty());
-            let terminal_needs_host =
-                single_needs_terminal || !has_project || no_active_terminal;
+            let terminal_needs_host = single_needs_terminal || !has_project || no_active_terminal;
             if active
                 && model.ui.terminal_placement == TerminalPlacement::Bottom
                 && terminal_needs_host

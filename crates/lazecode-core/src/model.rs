@@ -816,6 +816,9 @@ pub struct TerminalTab {
     /// Pane that owns keyboard focus and whose title the tab shows.
     pub active_pane: u64,
     pub split: PaneSplit,
+    /// Tab-level rename. Outlives splits and active-pane changes; when set it
+    /// wins over the active pane's title.
+    pub title_override: Option<String>,
 }
 
 impl TerminalTab {
@@ -831,12 +834,14 @@ impl TerminalTab {
         self.panes.iter_mut().find(|pane| pane.id == id)
     }
 
-    /// Tab label: the active pane's title, like stable's tab `name`.
+    /// Tab label: an explicit tab rename, else the active pane's title.
     pub fn title(&self) -> &str {
-        self.pane(self.active_pane)
-            .or_else(|| self.panes.first())
-            .map(|pane| pane.title.as_str())
-            .unwrap_or_default()
+        self.title_override.as_deref().unwrap_or_else(|| {
+            self.pane(self.active_pane)
+                .or_else(|| self.panes.first())
+                .map(|pane| pane.title.as_str())
+                .unwrap_or_default()
+        })
     }
 }
 

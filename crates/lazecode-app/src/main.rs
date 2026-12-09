@@ -9,7 +9,7 @@ use anyhow::Context as _;
 use crossbeam_channel::{Receiver, Sender};
 use egui_wgpu::winit::Painter;
 use egui_wgpu::{RendererOptions, WgpuConfiguration};
-use lazecode_core::{AppModel, Settings, TabKind};
+use lazecode_core::{AppModel, Settings, TabKind, WorkspaceFile};
 use lazecode_terminal::{probe_busy_many, BusyTarget, Notifier};
 use lazecode_ui::UiRuntime;
 use parking_lot::Mutex;
@@ -526,9 +526,78 @@ fn classify_dropped_paths(paths: Vec<std::path::PathBuf>) -> DroppedPaths {
     }
 }
 
-/// Quit is blocked by queued jobs *and* by the separately threaded updater.
-fn quit_waits_for(jobs: &JobQueue, update_busy: impl Fn() -> bool) -> bool {
-    jobs.has_pending_work() || update_busy()
+/// Quit is blocked by queued jobs *and* by the separately threaded updater,
+/// but only while it is installing (renaming the bundle). A check or download
+/// can be abandoned safely.
+fn quit_waits_for(jobs: &JobQueue, update_installing: impl Fn() -> bool) -> bool {
+    jobs.has_pending_work() || update_installing()
+}
+
+/// Cmd+V belongs to a focused egui text field (find bar, dialogs, rename…)
+/// even while the terminal dock is visible and focused.
+fn attachment_paste_allowed(
+    model: &AppModel,
+    runtime: &UiRuntime,
+    text_edit_focused: bool,
+) -> bool {
+    model.ui.terminal_visible
+        && runtime.editor_focus.is_none()
+        && !runtime.blocks_input(model)
+        && !text_edit_focused
+}
+
+/// Remove and return the root viewport's queued commands. egui emits these
+/// for the custom titlebar (StartDrag) and window actions (Close/Fullscreen);
+/// they must be applied every frame or the controls appear dead.
+fn take_root_viewport_commands(output: &mut egui::FullOutput) -> Vec<egui::ViewportCommand> {
+    output
+        .viewport_output
+        .get_mut(&egui::ViewportId::ROOT)
+        .map(|viewport| std::mem::take(&mut viewport.commands))
+        .unwrap_or_default()
+}
+
+fn viewport_close_requested(info: &egui::ViewportInfo) -> bool {
+    info.events
+        .iter()
+        .any(|event| matches!(event, egui::ViewportEvent::Close))
+}
+
+/// A fresh, per-window config directory under the current one. Keeping each
+/// window's settings/workspace files apart stops last-writer-wins clobbering.
+fn new_window_config_dir(
+    source: &std::path::Path,
+    stamp: std::time::SystemTime,
+) -> std::path::PathBuf {
+    let nanos = stamp
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    source
+        .join("windows")
+        .join(format!("{}-{nanos}", std::process::id()))
+}
+
+/// Seed a new window's isolated config with the current window's settings and
+/// workspace snapshot. The files are copies; later writes do not propagate.
+fn seed_window_config(
+    settings: &Settings,
+    workspace: &WorkspaceFile,
+    dest: &std::path::Path,
+) -> anyhow::Result<()> {
+    settings.save_to_dir(dest)?;
+    workspace.save_to_dir(dest)?;
+    Ok(())
+}
+
+/// Spawn command for a new window pointed at its isolated config directory.
+fn new_window_command(
+    exe: &std::path::Path,
+    config_dir: &std::path::Path,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    command.env("LAZECODE_CONFIG_DIR", config_dir);
+    command
 }
 
 struct LazeApp {
@@ -565,6 +634,18 @@ struct LazeApp {
     menu: Option<Menu>,
     #[cfg(target_os = "macos")]
     menu_locale_zh: bool,
+    /// Saved workspace loaded before the window existed; opened after the
+    /// first frame so project/tree/Git scans cannot delay window creation.
+    pending_restore: Option<(WorkspaceFile, bool)>,
+    /// A `ViewportCommand::Close` arrived from egui (custom titlebar). The
+    /// confirmation probe must run outside `render`'s mutable borrow.
+    viewport_close_requested: bool,
+    /// Set after the first successful paint; deferred workspace restore waits
+    /// for it so startup always shows the window immediately.
+    first_frame_painted: bool,
+    /// Path from the command line, opened after the deferred restore so the
+    /// first-run layout cannot discard it.
+    pending_open: Option<std::path::PathBuf>,
 }
 
 impl LazeApp {
@@ -615,6 +696,10 @@ impl LazeApp {
             menu: None,
             #[cfg(target_os = "macos")]
             menu_locale_zh: false,
+            pending_restore: None,
+            viewport_close_requested: false,
+            first_frame_painted: false,
+            pending_open: None,
         }
     }
 
@@ -770,9 +855,22 @@ impl LazeApp {
                     "quit" => self.request_quit(event_loop),
                     "open-project" => self.model.queue(lazecode_core::Command::OpenProjectDialog),
                     "new-window" => {
-                        let exe = std::env::current_exe();
-                        let spawned =
-                            exe.and_then(|exe| std::process::Command::new(exe).spawn().map(|_| ()));
+                        // Each window gets its own config directory seeded
+                        // with this window's settings/workspace. Sharing the
+                        // default files made the last window to quit win.
+                        let spawned = std::env::current_exe().and_then(|exe| {
+                            if self.pending_restore.is_none() {
+                                self.model.save_workspace();
+                            }
+                            let workspace = WorkspaceFile::load();
+                            let dest = new_window_config_dir(
+                                &Settings::config_dir(),
+                                std::time::SystemTime::now(),
+                            );
+                            seed_window_config(&self.model.settings, &workspace, &dest)
+                                .map_err(|err| std::io::Error::other(err.to_string()))?;
+                            new_window_command(&exe, &dest).spawn().map(|_| ())
+                        });
                         if let Err(error) = spawned {
                             self.model.toast(
                                 format!("Cannot open a new window: {error}"),
@@ -839,7 +937,8 @@ impl LazeApp {
                                 }
                             }
                             if !handled_editor {
-                                self.runtime.request_workspace_undo_dialog(&self.model, false);
+                                self.runtime
+                                    .request_workspace_undo_dialog(&self.model, false);
                             }
                         }
                     }
@@ -880,7 +979,8 @@ impl LazeApp {
                                 }
                             }
                             if !handled_editor {
-                                self.runtime.request_workspace_undo_dialog(&self.model, true);
+                                self.runtime
+                                    .request_workspace_undo_dialog(&self.model, true);
                             }
                         }
                     }
@@ -1167,21 +1267,26 @@ impl LazeApp {
                 }
                 if file.doc.dirty {
                     // Our own atomic save also fires a watcher event; do not
-                    // report it, but stamp the metadata so the fallback poll
-                    // does not repeat it.
+                    // report it. Keep the load-time stamp so a later save
+                    // still detects the external write instead of silently
+                    // overwriting it, and warn only once per conflict.
                     if !self.jobs.is_saving(&file.doc.path) {
-                        warnings.push(format!(
-                            "{} changed on disk; save or reload it",
-                            file.doc.title()
-                        ));
+                        let first_report = !self.jobs.is_conflicted(&file.doc.path);
+                        self.jobs.mark_conflict(&file.doc.path);
+                        if first_report {
+                            warnings.push(format!(
+                                "{} changed on disk; save or reload it",
+                                file.doc.title()
+                            ));
+                        }
                     }
-                    file.stamp_disk();
                 } else {
                     let is_saving = self.jobs.is_saving(&file.doc.path);
                     if let Err(err) = reload_file_with_history(file, is_saving, &store) {
                         warnings.push(format!("Cannot reload {}: {err}", file.doc.title()));
                     } else {
                         file.stamp_disk();
+                        self.jobs.clear_conflict(&file.doc.path);
                     }
                 }
             }
@@ -1210,19 +1315,25 @@ impl LazeApp {
                 if !file.disk_changed() {
                     continue;
                 }
-                file.stamp_disk();
                 had_changes = true;
                 if file.doc.dirty {
                     if !self.jobs.is_saving(&file.doc.path) {
-                        warnings.push(format!(
-                            "{} changed on disk; save or reload it",
-                            file.doc.title()
-                        ));
+                        let first_report = !self.jobs.is_conflicted(&file.doc.path);
+                        self.jobs.mark_conflict(&file.doc.path);
+                        if first_report {
+                            warnings.push(format!(
+                                "{} changed on disk; save or reload it",
+                                file.doc.title()
+                            ));
+                        }
                     }
                 } else {
                     let is_saving = self.jobs.is_saving(&file.doc.path);
                     if let Err(err) = reload_file_with_history(file, is_saving, store) {
                         warnings.push(format!("Cannot reload {}: {err}", file.doc.title()));
+                    } else {
+                        file.stamp_disk();
+                        self.jobs.clear_conflict(&file.doc.path);
                     }
                 }
             }
@@ -1306,11 +1417,13 @@ impl LazeApp {
         changed
     }
 
-    fn autosave(&mut self) {
+    /// Queue dirty buffer saves when auto-save is due. Returns how many
+    /// buffers were handed to the worker pool.
+    fn autosave(&mut self) -> usize {
         if !self.model.settings.editor.auto_save
             || self.last_autosave.elapsed() < Duration::from_secs(2)
         {
-            return;
+            return 0;
         }
         self.last_autosave = Instant::now();
         // Snapshot buffers on the UI thread, but do the fsync/rename in the
@@ -1328,6 +1441,13 @@ impl LazeApp {
                 if self.jobs.saving_revision(&file.doc.path) == Some(file.doc.revision) {
                     continue;
                 }
+                // Auto-save must never overwrite a write made by another
+                // tool: hold the buffer until the user saves or reloads
+                // explicitly. The worker also rejects the save when the
+                // recorded baseline no longer matches the disk.
+                if file.disk_changed() || self.jobs.is_conflicted(&file.doc.path) {
+                    continue;
+                }
                 saves.push((
                     root.clone(),
                     file.doc.path.clone(),
@@ -1336,11 +1456,12 @@ impl LazeApp {
                     file.doc.eol,
                     file.doc.had_bom,
                     file.doc.revision,
+                    file.disk_stamp,
                 ));
             }
         }
-        for (root, path, text, encoding, eol, bom, revision) in saves {
-            let stamp = JobQueue::disk_stamp(&path);
+        let queued = saves.len();
+        for (root, path, text, encoding, eol, bom, revision, stamp) in saves {
             let store = self.model.local_history_for(&root);
             self.jobs.queue_save_with_history(
                 root,
@@ -1354,16 +1475,18 @@ impl LazeApp {
                 Some(store),
             );
         }
+        queued
     }
 
     /// Finder files and screenshot/image clipboards have no usable text
     /// event. Intercept Cmd+V before egui-winit consumes it when the terminal
     /// owns focus, then hand absolute paths to the PTY as a bracketed paste.
     fn try_terminal_attachment_paste(&mut self) -> bool {
-        if !self.model.ui.terminal_visible
-            || self.runtime.editor_focus.is_some()
-            || self.runtime.blocks_input(&self.model)
-        {
+        let text_edit_focused = self
+            .gfx
+            .as_ref()
+            .is_some_and(|gfx| gfx.egui_ctx.text_edit_focused());
+        if !attachment_paste_allowed(&self.model, &self.runtime, text_edit_focused) {
             return false;
         }
         let Some(pane_id) = self.runtime.terminal_focus else {
@@ -1647,6 +1770,13 @@ impl LazeApp {
         if let Some(info) = raw_input.viewports.get_mut(&egui::ViewportId::ROOT) {
             egui_winit::update_viewport_info(info, &gfx.egui_ctx, &window, false);
         }
+        // Keep a mutable copy so viewport commands emitted by this frame can
+        // be applied below (drag/close/fullscreen from the custom titlebar).
+        let mut root_viewport_info = raw_input
+            .viewports
+            .get(&egui::ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default();
         if !self.pending_menu_events.is_empty() {
             raw_input.events.append(&mut self.pending_menu_events);
         }
@@ -1655,13 +1785,45 @@ impl LazeApp {
             lazecode_ui::install_fonts(&ctx, &self.model.settings);
             self.runtime.fonts_dirty = false;
         }
-        let output = ctx.run_ui(raw_input, |ui| {
+        let mut output = ctx.run_ui(raw_input, |ui| {
             lazecode_ui::draw(ui, &mut self.model, &mut self.runtime);
         });
         // `filter_ime_enter` needs to know whether the frame that just ran had
         // an IME-enabled text surface: losing it ends the composition without
         // any event egui can observe.
         self.runtime.ime_focus_seen = output.platform_output.ime.is_some();
+        // Route every root-viewport command through egui-winit. Without this
+        // a custom-titlebar StartDrag (and Close/Fullscreen/…) is silently
+        // dropped: only `repaint_delay` used to be read.
+        let mut viewport_actions = Vec::new();
+        let viewport_commands = take_root_viewport_commands(&mut output);
+        egui_winit::process_viewport_commands(
+            &ctx,
+            &mut root_viewport_info,
+            viewport_commands,
+            &window,
+            &mut viewport_actions,
+        );
+        for action in viewport_actions {
+            match action {
+                egui_winit::ActionRequested::Screenshot(callback) => {
+                    // No offscreen capture pipeline; drop the callback rather
+                    // than leaving it pending forever.
+                    let _ = callback;
+                }
+                egui_winit::ActionRequested::PaintWhileHidden => {
+                    self.wants_frame = true;
+                }
+                egui_winit::ActionRequested::Cut
+                | egui_winit::ActionRequested::Copy
+                | egui_winit::ActionRequested::Paste => {
+                    log::debug!("viewport clipboard command is handled by egui-winit");
+                }
+            }
+        }
+        if viewport_close_requested(&root_viewport_info) {
+            self.viewport_close_requested = true;
+        }
         let repaint_delay = output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -1711,7 +1873,68 @@ impl LazeApp {
             vec![],
             &window,
         );
+        self.first_frame_painted = true;
         true
+    }
+    /// Open the saved workspace once the first frame is on screen. Returns
+    /// true when it ran so the shell requests a repaint.
+    fn apply_pending_restore(&mut self) -> bool {
+        if !self.first_frame_painted {
+            return false;
+        }
+        let Some((workspace, first_run)) = self.pending_restore.take() else {
+            return false;
+        };
+        self.model.finish_restore(workspace, first_run);
+        if let Some(path) = self.pending_open.take() {
+            if let Err(err) = self.model.open_project(path) {
+                self.model.toast(err, lazecode_core::ToastKind::Error);
+            }
+        }
+        self.runtime.clear_terminal_cache();
+        true
+    }
+
+    /// Compute the idle wake deadline, running auto-save when it is due.
+    /// Keeping auto-save here (instead of only on a redraw) is what prevents
+    /// an idle `auto_save = true` app from spinning on a stale 1 ms deadline.
+    fn next_wake(&mut self, now: Instant, frame_pending: bool) -> Instant {
+        self.autosave();
+        let mut deadline = now + std::time::Duration::from_secs(1);
+        if let Some(at) = self.repaint_at {
+            deadline = deadline.min(at);
+        }
+        if frame_pending && !self.pacer.occluded {
+            deadline = deadline.min(self.pacer.next);
+        } else if frame_pending {
+            // Do not turn an occluded window's pending frame into a zero-delay
+            // wait loop: just poll its state at a low cadence until visible.
+            deadline = deadline.max(now + std::time::Duration::from_millis(100));
+        }
+        deadline = deadline.min(self.last_watch_poll + std::time::Duration::from_millis(600));
+        deadline = deadline.min(self.last_vcs_poll + std::time::Duration::from_secs(2));
+        if !self.busy_in_flight {
+            deadline = deadline.min(self.last_busy_poll + std::time::Duration::from_secs(2));
+            if let Some(at) = self.early_busy_probe_at {
+                deadline = deadline
+                    .min(at.max(self.last_busy_poll + std::time::Duration::from_millis(150)));
+            }
+        }
+        if let Some(at) = self.drop_deadline {
+            deadline = deadline.min(at);
+        }
+        deadline = deadline.min(self.last_workspace_save + std::time::Duration::from_secs(30));
+        if self.model.settings.editor.auto_save {
+            deadline = deadline.min(self.last_autosave + std::time::Duration::from_secs(2));
+        }
+        // Every contributor above advances when its poll runs, so a past
+        // deadline now means a deliberately idle poll. Keep the wake bounded
+        // but never collapse it to an immediate 1 ms retry loop.
+        if deadline <= now {
+            log::debug!("idle deadline already passed; retrying shortly");
+            deadline = now + std::time::Duration::from_millis(16);
+        }
+        deadline
     }
 }
 
@@ -1882,7 +2105,7 @@ impl ApplicationHandler<AppEvent> for LazeApp {
                     window.request_redraw();
                 }
                 self.model.tick();
-                self.autosave();
+                let _ = self.autosave();
                 let rendered = self.render();
                 #[cfg(target_os = "macos")]
                 if rendered {
@@ -1890,15 +2113,21 @@ impl ApplicationHandler<AppEvent> for LazeApp {
                 }
                 let had_commands = self.process_commands();
                 self.poll_jobs();
+                if self.viewport_close_requested {
+                    self.viewport_close_requested = false;
+                    self.request_quit(event_loop);
+                }
                 if self.model.should_quit {
                     // The updater runs on its own thread, outside the job
-                    // queue; it renames the app bundle while installing, so
-                    // quitting mid-install can leave a broken app.
-                    if quit_waits_for(&self.jobs, || self.runtime.update.busy()) {
+                    // queue. Only the install/rename phase is unsafe to
+                    // interrupt; checks and downloads can be abandoned.
+                    if quit_waits_for(&self.jobs, || self.runtime.update.install_in_progress()) {
                         self.wants_frame = true;
                         window.request_redraw();
                     } else {
-                        self.model.save_workspace();
+                        if self.pending_restore.is_none() {
+                            self.model.save_workspace();
+                        }
                         self.model.save_settings();
                         self.model.shutdown_lsp();
                         event_loop.exit();
@@ -1929,6 +2158,7 @@ impl ApplicationHandler<AppEvent> for LazeApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
         self.poll_menu(event_loop);
+        let had_restore = self.apply_pending_restore();
         let had_drops = self.finish_drop_batch(Instant::now());
         let had_jobs = self.poll_jobs();
         let had_watcher_changes = self.poll_watchers();
@@ -1937,14 +2167,19 @@ impl ApplicationHandler<AppEvent> for LazeApp {
         let had_close_probe = self.runtime.poll_pending_close_probe(&mut self.model);
         let had_quit_probe = self.runtime.poll_quit_probe(&mut self.model);
         self.start_terminal_busy_poll();
-        if self.last_workspace_save.elapsed() > std::time::Duration::from_secs(30) {
+        // Never overwrite the saved workspace with the empty pre-restore
+        // model; deferred restore runs on the first idle turn.
+        if self.pending_restore.is_none()
+            && self.last_workspace_save.elapsed() > std::time::Duration::from_secs(30)
+        {
             self.last_workspace_save = std::time::Instant::now();
             self.model.save_workspace();
         }
 
         let now = std::time::Instant::now();
         let timer_due = self.repaint_at.is_some_and(|at| at <= now);
-        let frame_pending = self.wants_frame
+        let frame_pending = had_restore
+            || self.wants_frame
             || had_drops
             || had_jobs
             || had_watcher_changes
@@ -1953,39 +2188,7 @@ impl ApplicationHandler<AppEvent> for LazeApp {
             || had_close_probe
             || had_quit_probe
             || timer_due;
-        let mut deadline = now + std::time::Duration::from_secs(1);
-        if let Some(at) = self.repaint_at {
-            deadline = deadline.min(at);
-        }
-        if frame_pending && !self.pacer.occluded {
-            deadline = deadline.min(self.pacer.next);
-        } else if frame_pending {
-            // Do not turn an occluded window's pending frame into a zero-delay
-            // wait loop: just poll its state at a low cadence until visible.
-            deadline = deadline.max(now + std::time::Duration::from_millis(100));
-        }
-        deadline = deadline.min(self.last_watch_poll + std::time::Duration::from_millis(600));
-        deadline = deadline.min(self.last_vcs_poll + std::time::Duration::from_secs(2));
-        if !self.busy_in_flight {
-            deadline = deadline.min(self.last_busy_poll + std::time::Duration::from_secs(2));
-            if let Some(at) = self.early_busy_probe_at {
-                deadline = deadline
-                    .min(at.max(self.last_busy_poll + std::time::Duration::from_millis(150)));
-            }
-        }
-        if let Some(at) = self.drop_deadline {
-            deadline = deadline.min(at);
-        }
-        deadline = deadline.min(self.last_workspace_save + std::time::Duration::from_secs(30));
-        if self.model.settings.editor.auto_save {
-            deadline = deadline.min(self.last_autosave + std::time::Duration::from_secs(2));
-        }
-        // The min() calls above can pull the deadline back into the past when
-        // a poll is intentionally idle (no project, no busy targets). Clamp
-        // last so `WaitUntil` never turns into a zero-delay wake loop.
-        if deadline <= now {
-            deadline = now + std::time::Duration::from_millis(1);
-        }
+        let deadline = self.next_wake(now, frame_pending);
         event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         if frame_pending && self.pacer.due(now) {
             self.wants_frame = false;
@@ -2042,17 +2245,22 @@ fn main() -> anyhow::Result<()> {
     let proxy = event_loop.create_proxy();
     let notifier: Arc<dyn Notifier> = Arc::new(ProxyNotifier(Mutex::new(proxy.clone())));
     let (settings, warning) = Settings::load();
-    let mut model = AppModel::new(settings, Some(notifier.clone()));
+    // Load the layout/recent lists now, but defer opening saved projects
+    // until after the first frame: tree/Git scans must not delay the window.
+    let first_run = !WorkspaceFile::exists();
+    let workspace = WorkspaceFile::load();
+    let mut model = AppModel::new_deferred(settings, Some(notifier.clone()), &workspace);
     if let Some(warning) = warning {
         model.toast(warning, lazecode_core::ToastKind::Warning);
     }
     let jobs = JobQueue::new(notifier.clone());
     let mut app = LazeApp::new(model, jobs);
+    app.pending_restore = Some((workspace, first_run));
     for arg in std::env::args().skip(1) {
         if !arg.starts_with('-') {
             let path = std::path::PathBuf::from(&arg);
             if path.exists() {
-                let _ = app.model.open_project(path);
+                app.pending_open = Some(path);
                 break;
             }
         }
@@ -2357,9 +2565,14 @@ fn reload_file_with_history(
         let _ = store.record(
             lazecode_core::HistoryActionKind::ExternalReload,
             rel.clone(),
-            vec![lazecode_core::local_history::PendingHistoryChange::for_bytes(
-                rel, None, Some(before), after,
-            )],
+            vec![
+                lazecode_core::local_history::PendingHistoryChange::for_bytes(
+                    rel,
+                    None,
+                    Some(before),
+                    after,
+                ),
+            ],
         );
     }
     Ok(())
@@ -2368,6 +2581,48 @@ fn reload_file_with_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestNotifier;
+    impl Notifier for TestNotifier {
+        fn notify(&self) {}
+    }
+
+    fn empty_model() -> AppModel {
+        AppModel {
+            settings: Settings::default(),
+            projects: Vec::new(),
+            active_project: None,
+            ui: Default::default(),
+            toasts: Vec::new(),
+            recent: Vec::new(),
+            recent_files: Vec::new(),
+            commands: Vec::new(),
+            notifier: None,
+            lsp: lazecode_core::LspManager::new(false, None),
+            should_quit: false,
+            version: "test",
+            favorite_branches: std::collections::HashSet::new(),
+            git_cmd_log: Vec::new(),
+        }
+    }
+
+    fn app_for_file(path: &std::path::Path) -> LazeApp {
+        let mut model = empty_model();
+        model.open_files(vec![path.to_path_buf()]).unwrap();
+        LazeApp::new(model, JobQueue::new(Arc::new(TestNotifier)))
+    }
+
+    fn make_active_buffer_dirty(app: &mut LazeApp) -> std::path::PathBuf {
+        let project = app.model.active_project_mut().expect("single-file project");
+        let tab = project.tabs.first_mut().expect("file tab");
+        let TabKind::File(file) = &mut tab.kind else {
+            panic!("expected a file tab");
+        };
+        file.doc.select_all();
+        file.doc.insert_text("autosaved\n");
+        assert!(file.doc.dirty);
+        file.doc.path.clone()
+    }
 
     fn fake_dot_git(name: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(
@@ -2662,6 +2917,196 @@ mod tests {
     }
 
     #[test]
+    fn root_viewport_commands_are_drained_every_frame() {
+        let mut output = egui::FullOutput::default();
+        output.viewport_output.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportOutput {
+                parent: egui::ViewportId::ROOT,
+                class: egui::ViewportClass::Root,
+                builder: Default::default(),
+                viewport_ui_cb: None,
+                commands: vec![
+                    egui::ViewportCommand::StartDrag,
+                    egui::ViewportCommand::Fullscreen(true),
+                ],
+                repaint_delay: Duration::MAX,
+            },
+        );
+        let commands = take_root_viewport_commands(&mut output);
+        assert_eq!(
+            commands,
+            vec![
+                egui::ViewportCommand::StartDrag,
+                egui::ViewportCommand::Fullscreen(true)
+            ]
+        );
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .is_empty(),
+            "drained commands must not run twice on the next frame"
+        );
+        let mut empty = egui::FullOutput::default();
+        assert!(take_root_viewport_commands(&mut empty).is_empty());
+    }
+
+    #[test]
+    fn close_viewport_event_requests_quit() {
+        let mut info = egui::ViewportInfo::default();
+        assert!(!viewport_close_requested(&info));
+        info.events.push(egui::ViewportEvent::Close);
+        assert!(viewport_close_requested(&info));
+    }
+
+    #[test]
+    fn auto_save_with_no_input_saves_and_wakes_later_than_one_ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, "start\n").unwrap();
+        let mut app = app_for_file(&path);
+        app.model.settings.editor.auto_save = true;
+        make_active_buffer_dirty(&mut app);
+        // Post-first-idle-turn state: every other poll is scheduled in the
+        // future; only the auto-save deadline is stale.
+        let now = Instant::now();
+        app.last_watch_poll = now;
+        app.last_vcs_poll = now;
+        app.last_busy_poll = now;
+        app.last_workspace_save = now;
+        app.last_autosave = now - Duration::from_secs(5);
+
+        let deadline = app.next_wake(now, false);
+        assert!(
+            deadline > now + Duration::from_millis(500),
+            "a due auto-save must advance its deadline, not schedule a 1 ms wake: {deadline:?}"
+        );
+
+        let wait_until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_until {
+            app.poll_jobs();
+            if !app.jobs.has_pending_work()
+                && std::fs::read_to_string(&path).unwrap() == "autosaved\n"
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "autosaved\n");
+        let project = app.model.active_project().unwrap();
+        let TabKind::File(file) = &project.tabs[0].kind else {
+            panic!("expected a file tab");
+        };
+        assert!(
+            !file.doc.dirty,
+            "the completed save must clear the dirty flag"
+        );
+    }
+
+    #[test]
+    fn auto_save_skips_a_buffer_with_an_external_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, "start\n").unwrap();
+        let mut app = app_for_file(&path);
+        app.model.settings.editor.auto_save = true;
+        make_active_buffer_dirty(&mut app);
+        // Another tool writes after the tab was loaded.
+        std::fs::write(&path, "external\n").unwrap();
+        app.last_autosave = Instant::now() - Duration::from_secs(5);
+
+        assert_eq!(app.autosave(), 0, "conflicted buffers must not auto-save");
+        assert!(!app.jobs.has_pending_work());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external\n");
+
+        // An explicit save keeps the load-time baseline and is refused too.
+        app.model.queue(lazecode_core::Command::SaveAll);
+        app.process_commands();
+        while app.jobs.has_pending_work() {
+            app.poll_jobs();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "external\n",
+            "a stale baseline must never overwrite the external write"
+        );
+        assert!(app
+            .model
+            .toasts
+            .iter()
+            .any(|toast| toast.message.contains("changed on disk")));
+    }
+
+    #[test]
+    fn terminal_attachment_paste_yields_to_a_focused_text_editor() {
+        let mut model = empty_model();
+        model.ui.terminal_visible = true;
+        let runtime = UiRuntime::default();
+        assert!(attachment_paste_allowed(&model, &runtime, false));
+        assert!(
+            !attachment_paste_allowed(&model, &runtime, true),
+            "Cmd+V belongs to the focused egui text field"
+        );
+    }
+
+    #[test]
+    fn isolated_window_config_is_seeded_and_kept_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("config");
+        let first = new_window_config_dir(&source, std::time::UNIX_EPOCH);
+        let second = new_window_config_dir(&source, std::time::UNIX_EPOCH + Duration::from_secs(1));
+        assert!(first.starts_with(source.join("windows")));
+        assert_ne!(first, second, "each window gets a unique config dir");
+
+        let settings = Settings {
+            language: lazecode_core::Language::Chinese,
+            update_endpoint: String::new(),
+            ..Settings::default()
+        };
+        let workspace = WorkspaceFile {
+            recent: vec![std::path::PathBuf::from("/tmp/lazecode-project")],
+            ..Default::default()
+        };
+        seed_window_config(&settings, &workspace, &first).unwrap();
+        assert!(!source.join("settings.toml").exists());
+        assert!(first.join("workspace.toml").is_file());
+
+        let (loaded, warning) = Settings::load_from_dir(&first);
+        assert!(warning.is_none());
+        assert_eq!(loaded.language, lazecode_core::Language::Chinese);
+        assert!(
+            loaded.update_endpoint.is_empty(),
+            "an explicitly cleared endpoint must stay cleared in the new window"
+        );
+
+        let command = new_window_command(std::path::Path::new("/bin/true"), &first);
+        let env = command
+            .get_envs()
+            .find(|(key, _)| *key == "LAZECODE_CONFIG_DIR")
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_owned());
+        assert_eq!(env.as_deref(), Some(first.as_os_str()));
+    }
+
+    #[test]
+    fn deferred_restore_waits_for_an_explicit_finish() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = WorkspaceFile {
+            projects: vec![root.path().to_path_buf()],
+            ..Default::default()
+        };
+        let mut model = AppModel::new_deferred(Settings::default(), None, &workspace);
+        assert!(
+            model.projects.is_empty(),
+            "constructing the shell must not scan saved projects"
+        );
+        model.finish_restore(workspace, false);
+        assert_eq!(model.projects.len(), 1);
+        assert_eq!(model.projects[0].root, root.path().canonicalize().unwrap());
+    }
+
+    #[test]
     fn reload_file_with_history_records_external_reload_unless_saving() {
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("ext.txt");
@@ -2678,10 +3123,8 @@ mod tests {
             disk_stamp: None,
         };
         let hist_base = tempfile::tempdir().unwrap();
-        let store = lazecode_core::LocalHistoryStore::open_at(
-            hist_base.path().to_path_buf(),
-            dir.path(),
-        );
+        let store =
+            lazecode_core::LocalHistoryStore::open_at(hist_base.path().to_path_buf(), dir.path());
 
         std::fs::write(&file_path, "after_ext\n").unwrap();
         reload_file_with_history(&mut file_tab, false, &store).unwrap();

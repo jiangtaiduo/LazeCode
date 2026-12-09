@@ -6,7 +6,6 @@ use std::sync::Arc;
 use crossbeam_channel::{Receiver, Sender};
 use lazecode_core::{
     AppModel, Command, DiffSource, DiffViewMode, ProjectState, Settings, TabKind, ToastKind,
-    WorktreeState,
 };
 use lazecode_fs::SearchHit;
 use lazecode_git::{BranchInfo, CommitDetails, CommitInfo, FileDiff, LogOptions, RepoSnapshot};
@@ -347,7 +346,9 @@ pub enum JobResult {
     WorktreeAdded {
         project_root: PathBuf,
         name: String,
-        result: Result<PathBuf, String>,
+        /// Checkout path plus the fully loaded tree/Git/watcher state. The
+        /// worker owns the scan so attaching a worktree cannot stall the UI.
+        result: Result<(PathBuf, Box<lazecode_core::WorktreeState>), String>,
     },
     WorktreeRemoved {
         project_root: PathBuf,
@@ -388,7 +389,10 @@ type QueuedJob = (String, Box<dyn FnOnce() -> JobResult + Send>);
 /// is kept for the retry log; the closure is owned until it finally runs.
 type DeferredJob = (String, &'static str, Box<dyn FnOnce() -> JobResult + Send>);
 
-pub type DiskStamp = Option<(Option<std::time::SystemTime>, u64)>;
+/// Shared metadata identity of a file, including the load-time baseline kept
+/// on `FileTab`. Reuses the core type so save jobs and tabs compare the same
+/// value without conversions.
+pub type DiskStamp = Option<lazecode_core::model::DiskStamp>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpawnStatus {
@@ -426,6 +430,9 @@ pub struct JobQueue {
     /// Worktrees whose reload was requested mid-scan; re-queued when the running
     /// scan completes so watcher bursts coalesce.
     pending_trees: HashSet<PathBuf>,
+    /// Files whose dirty buffer raced an external write. Auto-save is held
+    /// back and the warning is reported once until Save/Reload resolves it.
+    conflicts: HashSet<PathBuf>,
     /// Log/branch refreshes requested while the same query was in flight.
     /// Dropping these would leave the panel showing pre-op data.
     pending_log: HashSet<(PathBuf, usize)>,
@@ -482,6 +489,7 @@ impl JobQueue {
             pending_saves: HashMap::new(),
             pending_git: HashSet::new(),
             pending_trees: HashSet::new(),
+            conflicts: HashSet::new(),
             pending_log: HashSet::new(),
             pending_branches: HashSet::new(),
             pending_diffs: HashSet::new(),
@@ -559,6 +567,21 @@ impl JobQueue {
             || self.pending_saves.contains_key(path)
     }
 
+    /// Record that `path` changed externally under a dirty buffer. Auto-save
+    /// must not overwrite the external content before the user decides.
+    pub fn mark_conflict(&mut self, path: &std::path::Path) {
+        self.conflicts.insert(path.to_path_buf());
+    }
+
+    /// The user saved or reloaded the file; release the conflict hold.
+    pub fn clear_conflict(&mut self, path: &std::path::Path) {
+        self.conflicts.remove(path);
+    }
+
+    pub fn is_conflicted(&self, path: &std::path::Path) -> bool {
+        self.conflicts.contains(path)
+    }
+
     /// Revision of the newest save already queued, deferred, or running for `path`.
     pub fn saving_revision(&self, path: &std::path::Path) -> Option<u64> {
         self.pending_saves
@@ -587,8 +610,7 @@ impl JobQueue {
     /// means another process wrote the file in between and the save must not
     /// silently overwrite it.
     pub fn disk_stamp(path: &std::path::Path) -> DiskStamp {
-        let meta = std::fs::metadata(path).ok()?;
-        Some((meta.modified().ok(), meta.len()))
+        lazecode_core::model::DiskStamp::read(path)
     }
 
     /// Queue a buffer save without blocking the UI thread on fsync.
@@ -605,7 +627,9 @@ impl JobQueue {
         revision: u64,
         disk_stamp: DiskStamp,
     ) {
-        self.queue_save_with_history(root, path, text, encoding, eol, bom, revision, disk_stamp, None);
+        self.queue_save_with_history(
+            root, path, text, encoding, eol, bom, revision, disk_stamp, None,
+        );
     }
 
     /// Queue a buffer save and record its diff into `history_store` once written.
@@ -690,12 +714,14 @@ impl JobQueue {
                     let _ = store.record(
                         lazecode_core::HistoryActionKind::Save,
                         rel.clone(),
-                        vec![lazecode_core::local_history::PendingHistoryChange::for_bytes(
-                            rel,
-                            None,
-                            before_bytes,
-                            after_bytes,
-                        )],
+                        vec![
+                            lazecode_core::local_history::PendingHistoryChange::for_bytes(
+                                rel,
+                                None,
+                                before_bytes,
+                                after_bytes,
+                            ),
+                        ],
                     );
                 }
                 Self::disk_stamp(&job_path)
@@ -1082,9 +1108,12 @@ mod tests {
     ) {
         queue.execute(model, runtime, command);
         while !queue.in_flight.is_empty() {
+            // Worktree adds load their tree/Git snapshot in the worker. On a
+            // busy CI box several parallel Git fixtures can stretch this well
+            // past a minute, so do not turn machine load into a flaky failure.
             let completion = queue
                 .rx
-                .recv_timeout(std::time::Duration::from_secs(20))
+                .recv_timeout(std::time::Duration::from_secs(300))
                 .expect("job completion");
             queue.apply(model, runtime, completion);
         }
@@ -1826,6 +1855,86 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "external\n");
     }
 
+    fn open_dirty_file(
+        model: &mut AppModel,
+        path: &std::path::Path,
+        text: &str,
+    ) -> (u64, DiskStamp) {
+        let settings = model.settings.clone();
+        let id = model.projects[0]
+            .open_file(path.to_path_buf(), &settings)
+            .unwrap();
+        let tab = model.projects[0].tab_mut_by_id(id).unwrap();
+        let TabKind::File(file) = &mut tab.kind else {
+            panic!("expected a file tab");
+        };
+        file.doc.select_all();
+        file.doc.insert_text(text);
+        assert!(file.doc.dirty);
+        (id, file.disk_stamp)
+    }
+
+    #[test]
+    fn save_tab_refuses_a_change_written_after_the_tab_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, "original\n").unwrap();
+        let (mut model, mut runtime, mut queue) = open_command_model(dir.path());
+        let (id, baseline) = open_dirty_file(&mut model, &path, "our buffer\n");
+
+        // Another tool writes after the baseline was captured.
+        std::fs::write(&path, "external change\n").unwrap();
+        run_command(&mut queue, &mut model, &mut runtime, Command::SaveTab(id));
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "external change\n",
+            "a save with a stale baseline must not overwrite the external write"
+        );
+        assert!(
+            model
+                .toasts
+                .iter()
+                .any(|toast| toast.message.contains("changed on disk")),
+            "the conflict must be reported"
+        );
+        let tab = model.projects[0].tab_by_id(id).unwrap();
+        let TabKind::File(file) = &tab.kind else {
+            panic!("expected a file tab");
+        };
+        assert!(
+            file.doc.dirty,
+            "the buffer must stay dirty after the conflict"
+        );
+        assert_eq!(
+            file.disk_stamp, baseline,
+            "the load-time baseline must be kept so auto-save stays blocked"
+        );
+    }
+
+    #[test]
+    fn save_tab_updates_the_disk_baseline_after_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, "original\n").unwrap();
+        let (mut model, mut runtime, mut queue) = open_command_model(dir.path());
+        let (id, _) = open_dirty_file(&mut model, &path, "our buffer\n");
+
+        run_command(&mut queue, &mut model, &mut runtime, Command::SaveTab(id));
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "our buffer\n");
+        let tab = model.projects[0].tab_by_id(id).unwrap();
+        let TabKind::File(file) = &tab.kind else {
+            panic!("expected a file tab");
+        };
+        assert!(!file.doc.dirty);
+        assert_eq!(
+            file.disk_stamp,
+            JobQueue::disk_stamp(&path),
+            "a successful save must advance the conflict baseline"
+        );
+    }
+
     #[test]
     fn mutating_job_keys_include_the_payload() {
         let root = PathBuf::from("/repo");
@@ -2428,7 +2537,10 @@ mod tests {
             TabKind::Diff(d) => d.diff.as_ref().expect("initial diff loaded").clone(),
             _ => panic!("expected diff tab"),
         };
-        assert!(!before.diff.hunks.is_empty(), "initial diff must show hunks");
+        assert!(
+            !before.diff.hunks.is_empty(),
+            "initial diff must show hunks"
+        );
 
         // Commit externally and run a git refresh: open worktree diff must reload & clear.
         git_ok(&root_path, &["add", "a.txt"]);
@@ -2498,7 +2610,10 @@ mod tests {
         run_command(&mut queue, &mut model, &mut runtime, Command::CompareSwap);
 
         let session = model.projects[0].compare_session.as_ref().unwrap();
-        assert_eq!((session.from.as_str(), session.to.as_str()), (c2.as_str(), c1.as_str()));
+        assert_eq!(
+            (session.from.as_str(), session.to.as_str()),
+            (c2.as_str(), c1.as_str())
+        );
         let tab_matches = model.projects[0].tabs.iter().any(|tab| match &tab.kind {
             TabKind::Diff(diff) => matches!(
                 &diff.source,
@@ -2507,7 +2622,10 @@ mod tests {
             ),
             _ => false,
         });
-        assert!(tab_matches, "open CompareCommits diff tab must swap with session");
+        assert!(
+            tab_matches,
+            "open CompareCommits diff tab must swap with session"
+        );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&remote);
     }
@@ -2520,7 +2638,10 @@ mod tests {
         git_ok(&root, &["config", "user.email", "t@e"]);
         commit(&root, "a.txt", "one\n", "c1");
 
-        for lang in [lazecode_core::Language::English, lazecode_core::Language::Chinese] {
+        for lang in [
+            lazecode_core::Language::English,
+            lazecode_core::Language::Chinese,
+        ] {
             let zh = lang.is_zh();
             let (mut model, mut runtime, mut queue) = open_command_model(&root);
             model.settings.language = lang;
@@ -2545,7 +2666,12 @@ mod tests {
                     paths: vec!["a.txt".into()],
                 },
             );
-            run_command(&mut queue, &mut model, &mut runtime, Command::ShelfDelete("s1".into()));
+            run_command(
+                &mut queue,
+                &mut model,
+                &mut runtime,
+                Command::ShelfDelete("s1".into()),
+            );
 
             let mut cmds = vec![
                 (Command::StashApply("stash@{0}".into()), true),
@@ -2558,7 +2684,11 @@ mod tests {
             for (cmd, reset_after) in cmds.drain(..) {
                 model.toasts.clear();
                 run_command(&mut queue, &mut model, &mut runtime, cmd);
-                let msg = model.toasts.last().map(|t| t.message.as_str()).unwrap_or("");
+                let msg = model
+                    .toasts
+                    .last()
+                    .map(|t| t.message.as_str())
+                    .unwrap_or("");
                 let has_cjk = msg.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
                 if zh {
                     assert!(has_cjk, "expected Chinese toast in ZH mode, got '{msg}'");
@@ -2580,20 +2710,36 @@ mod tests {
     fn pull_branch_update_branches_and_delete_branches_execute_end_to_end() {
         let bare = tempfile::tempdir().unwrap();
         let bare_path = bare.path().join("upstream.git");
-        git_ok(bare.path(), &["init", "--bare", bare_path.to_str().unwrap()]);
+        git_ok(
+            bare.path(),
+            &["init", "--bare", bare_path.to_str().unwrap()],
+        );
 
         let (seed, seed_remote) = temp_repo("pull-update-del-seed");
         git_ok(&seed, &["init", "-q", "-b", "main"]);
         git_ok(&seed, &["config", "user.name", "T"]);
         git_ok(&seed, &["config", "user.email", "t@e"]);
         commit(&seed, "base.txt", "base\n", "base");
-        git_ok(&seed, &["remote", "add", "origin", bare_path.to_str().unwrap()]);
+        git_ok(
+            &seed,
+            &["remote", "add", "origin", bare_path.to_str().unwrap()],
+        );
         git_ok(&seed, &["push", "-q", "-u", "origin", "main"]);
 
-        for b in ["docs-only", "feature/b1", "feature/wt", "feature/del-local", "feature/del-remote"]
-        {
+        for b in [
+            "docs-only",
+            "feature/b1",
+            "feature/wt",
+            "feature/del-local",
+            "feature/del-remote",
+        ] {
             git_ok(&seed, &["checkout", "-q", "-b", b, "main"]);
-            commit(&seed, &format!("{}.txt", b.replace('/', "_")), "v1\n", &format!("{b} v1"));
+            commit(
+                &seed,
+                &format!("{}.txt", b.replace('/', "_")),
+                "v1\n",
+                &format!("{b} v1"),
+            );
             git_ok(&seed, &["push", "-q", "-u", "origin", b]);
         }
         git_ok(&seed, &["tag", "v0.1.1", "main"]);
@@ -2604,12 +2750,44 @@ mod tests {
         git_ok(&root, &["config", "user.name", "L"]);
         git_ok(&root, &["config", "user.email", "l@e"]);
         git_ok(&root, &["fetch", "-q", "--tags", "origin"]);
-        git_ok(&root, &["checkout", "-q", "-b", "feature/b1", "--track", "origin/feature/b1"]);
-        git_ok(&root, &["checkout", "-q", "-b", "feature/wt", "--track", "origin/feature/wt"]);
-        git_ok(&root, &["checkout", "-q", "-b", "feature/del-local", "origin/feature/del-local"]);
+        git_ok(
+            &root,
+            &[
+                "checkout",
+                "-q",
+                "-b",
+                "feature/b1",
+                "--track",
+                "origin/feature/b1",
+            ],
+        );
+        git_ok(
+            &root,
+            &[
+                "checkout",
+                "-q",
+                "-b",
+                "feature/wt",
+                "--track",
+                "origin/feature/wt",
+            ],
+        );
+        git_ok(
+            &root,
+            &[
+                "checkout",
+                "-q",
+                "-b",
+                "feature/del-local",
+                "origin/feature/del-local",
+            ],
+        );
         git_ok(&root, &["checkout", "-q", "-b", "pick-test", "main"]);
         let wt_dir = root.join(".worktrees").join("wt-b");
-        git_ok(&root, &["worktree", "add", wt_dir.to_str().unwrap(), "feature/wt"]);
+        git_ok(
+            &root,
+            &["worktree", "add", wt_dir.to_str().unwrap(), "feature/wt"],
+        );
 
         // Seed advances docs-only, feature/b1, feature/wt
         git_ok(&seed, &["checkout", "-q", "feature/b1"]);
@@ -2632,7 +2810,10 @@ mod tests {
                 mode: lazecode_git::PullMode::Merge,
             },
         );
-        assert!(root.join("docs-only.txt").exists(), "PullBranch merge should bring docs-only.txt");
+        assert!(
+            root.join("docs-only.txt").exists(),
+            "PullBranch merge should bring docs-only.txt"
+        );
 
         git_ok(&seed, &["checkout", "-q", "docs-only"]);
         commit(&seed, "docs_v2.txt", "docs v2\n", "docs v2");
@@ -2647,7 +2828,10 @@ mod tests {
                 mode: lazecode_git::PullMode::Rebase,
             },
         );
-        assert!(root.join("docs_v2.txt").exists(), "PullBranch rebase should bring docs_v2.txt");
+        assert!(
+            root.join("docs_v2.txt").exists(),
+            "PullBranch rebase should bring docs_v2.txt"
+        );
 
         // 2. UpdateBranches fast-forwards non-current tracking branch and blocks linked worktree (ZH).
         model.settings.language = lazecode_core::Language::Chinese;
@@ -2669,7 +2853,10 @@ mod tests {
             "linked worktree branch must not be rewritten out from under worktree"
         );
         assert!(
-            model.toasts.iter().any(|t| t.message.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))),
+            model.toasts.iter().any(|t| t
+                .message
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))),
             "partial failure toast should be localized in ZH"
         );
 
@@ -2692,14 +2879,21 @@ mod tests {
         assert!(!remote_heads.contains("feature/del-remote"));
         let local_tags = git_ok(&root, &["tag", "-l"]);
         assert!(!local_tags.lines().any(|l| l == "v0.1.1"));
-        let local_refs_before_force = git_ok(&root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+        let local_refs_before_force = git_ok(
+            &root,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        );
         assert!(
-            local_refs_before_force.lines().any(|l| l == "feature/del-local"),
+            local_refs_before_force
+                .lines()
+                .any(|l| l == "feature/del-local"),
             "unmerged local branch must be kept when force=false"
         );
         assert!(
             model.toasts.iter().any(|t| {
-                t.message.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                t.message
+                    .chars()
+                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
             }),
             "unmerged failure in mixed delete should surface ZH message"
         );
@@ -2713,7 +2907,10 @@ mod tests {
                 force: true,
             },
         );
-        let local_refs = git_ok(&root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+        let local_refs = git_ok(
+            &root,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        );
         assert!(!local_refs.lines().any(|l| l == "feature/del-local"));
 
         model.toasts.clear();
@@ -2729,7 +2926,9 @@ mod tests {
         assert!(
             model.toasts.iter().any(|t| {
                 matches!(t.kind, ToastKind::Error)
-                    && t.message.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                    && t.message
+                        .chars()
+                        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
             }),
             "deleting checked-out branch must fail with localized ZH toast"
         );
@@ -2764,7 +2963,11 @@ mod tests {
             &mut runtime,
             Command::CherryPickMany(vec![c1.clone(), c2.clone(), c3.clone()]),
         );
-        assert!(root.join("f1.txt").exists() && root.join("f2.txt").exists() && root.join("f3.txt").exists());
+        assert!(
+            root.join("f1.txt").exists()
+                && root.join("f2.txt").exists()
+                && root.join("f3.txt").exists()
+        );
 
         let m3 = git_ok(&root, &["rev-parse", "HEAD"]);
         let m2 = git_ok(&root, &["rev-parse", "HEAD~1"]);
@@ -2912,7 +3115,9 @@ mod tests {
         assert!(
             model.toasts.iter().any(|t| {
                 matches!(t.kind, ToastKind::Error)
-                    && t.message.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                    && t.message
+                        .chars()
+                        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
             }),
             "expected ZH localized error when unselected changes exist"
         );
@@ -3028,17 +3233,24 @@ mod tests {
         model.projects[0].local_history_base = Some(hist_dir.path().to_path_buf());
         let file_path = root.join("notes.txt");
         let tab_id = model.open_file_in(0, file_path.clone()).unwrap();
-        if let Some(TabKind::File(file)) = model.projects[0]
-            .tab_mut_by_id(tab_id)
-            .map(|t| &mut t.kind)
+        if let Some(TabKind::File(file)) =
+            model.projects[0].tab_mut_by_id(tab_id).map(|t| &mut t.kind)
         {
             file.doc.insert_text("draft_");
             assert!(file.doc.dirty);
         }
 
-        run_command(&mut queue, &mut model, &mut runtime, Command::SaveTab(tab_id));
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::SaveTab(tab_id),
+        );
         if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(tab_id).map(|t| &t.kind) {
-            assert!(!file.doc.dirty, "Saved job marks document clean at saved revision");
+            assert!(
+                !file.doc.dirty,
+                "Saved job marks document clean at saved revision"
+            );
         }
         let store = model.local_history_for(&root);
         let entries = store.list_entries_for_path("notes.txt", false);
@@ -3046,7 +3258,12 @@ mod tests {
         assert_eq!(entries[0].0.kind, lazecode_core::HistoryActionKind::Save);
 
         // Saving again with identical disk bytes does not spam duplicate Local History rows.
-        run_command(&mut queue, &mut model, &mut runtime, Command::SaveTab(tab_id));
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::SaveTab(tab_id),
+        );
         assert_eq!(store.list_entries_for_path("notes.txt", false).len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);

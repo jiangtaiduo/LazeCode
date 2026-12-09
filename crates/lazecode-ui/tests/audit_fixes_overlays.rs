@@ -869,8 +869,12 @@ fn find_text_rect(output: &egui::FullOutput, needle: &str) -> Option<Rect> {
 
 #[test]
 fn branch_menu_tag_opens_submenu_and_executes_pycharm_actions() {
-    let (settings, mut app, _root) =
-        git_project("branch-menu-tags", &[("a.rs", "a\n")], Vec::new(), Vec::new());
+    let (settings, mut app, _root) = git_project(
+        "branch-menu-tags",
+        &[("a.rs", "a\n")],
+        Vec::new(),
+        Vec::new(),
+    );
     app.projects[0].branches = vec![lazecode_git::BranchInfo {
         name: "main".to_string(),
         full_name: "refs/heads/main".to_string(),
@@ -906,12 +910,21 @@ fn branch_menu_tag_opens_submenu_and_executes_pycharm_actions() {
         find_text_rect(&hover_out, "Show Diff with Working Tree").is_none(),
         "hovering tag row must not auto-open submenu"
     );
-    let sub_out = frame_with_output(&ctx, &mut app, &mut rt, click(tag_click, Modifiers::NONE), 0.6);
+    let sub_out = frame_with_output(
+        &ctx,
+        &mut app,
+        &mut rt,
+        click(tag_click, Modifiers::NONE),
+        0.6,
+    );
     assert!(
         app.commands.is_empty(),
         "clicking tag row must open submenu instead of checking out immediately"
     );
-    assert!(rt.menu.is_some(), "branch menu stays open when submenu opens");
+    assert!(
+        rt.menu.is_some(),
+        "branch menu stays open when submenu opens"
+    );
     assert!(find_text_rect(&sub_out, "Checkout").is_some());
     assert!(find_text_rect(&sub_out, "Show Diff with Working Tree").is_some());
     assert!(find_text_rect(&sub_out, "Merge 'v0.4.10' into 'main'").is_some());
@@ -946,7 +959,13 @@ fn branch_menu_tag_opens_submenu_and_executes_pycharm_actions() {
     );
     let _ = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.75);
     let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(tag_click), 0.8);
-    let _ = frame_with_output(&ctx, &mut app, &mut rt, click(tag_click, Modifiers::NONE), 0.85);
+    let _ = frame_with_output(
+        &ctx,
+        &mut app,
+        &mut rt,
+        click(tag_click, Modifiers::NONE),
+        0.85,
+    );
     let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(delete_rect.center()), 0.9);
     let _ = frame_with_output(
         &ctx,
@@ -964,8 +983,12 @@ fn branch_menu_tag_opens_submenu_and_executes_pycharm_actions() {
 
 #[test]
 fn branch_menu_tag_star_toggles_favorite_and_sorts_first() {
-    let (settings, mut app, _root) =
-        git_project("branch-menu-star", &[("a.rs", "a\n")], Vec::new(), Vec::new());
+    let (settings, mut app, _root) = git_project(
+        "branch-menu-star",
+        &[("a.rs", "a\n")],
+        Vec::new(),
+        Vec::new(),
+    );
     let fav_root = app.projects[0].root.clone();
     app.projects[0].branches = vec![lazecode_git::BranchInfo {
         name: "main".to_string(),
@@ -996,13 +1019,25 @@ fn branch_menu_tag_star_toggles_favorite_and_sorts_first() {
     // Star hitbox sits 10px from menu row left edge (menu left=100 + 6 pad + 10 = 116).
     let star_pos = Pos2::new(116.0, v10.center().y);
     let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(star_pos), 0.55);
-    let _ = frame_with_output(&ctx, &mut app, &mut rt, click(star_pos, Modifiers::NONE), 0.6);
+    let _ = frame_with_output(
+        &ctx,
+        &mut app,
+        &mut rt,
+        click(star_pos, Modifiers::NONE),
+        0.6,
+    );
     let out3 = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.65);
 
-    assert!(rt.menu.is_some(), "starring must keep the branch popup open");
+    assert!(
+        rt.menu.is_some(),
+        "starring must keep the branch popup open"
+    );
     assert!(app.commands.is_empty(), "starring must not queue checkout");
     assert!(
-        app.is_favorite_branch(&fav_root, &lazecode_core::gitref::tag_favorite_key("v0.4.10")),
+        app.is_favorite_branch(
+            &fav_root,
+            &lazecode_core::gitref::tag_favorite_key("v0.4.10")
+        ),
         "v0.4.10 must be marked as a favorite tag"
     );
     let v9_after = find_text_rect(&out3, "v0.4.9").expect("v0.4.9 after star");
@@ -1015,8 +1050,12 @@ fn branch_menu_tag_star_toggles_favorite_and_sorts_first() {
 
 #[test]
 fn branch_menu_keyboard_escape_closes_submenu_before_main_menu() {
-    let (settings, mut app, _root) =
-        git_project("branch-menu-esc", &[("a.rs", "a\n")], Vec::new(), Vec::new());
+    let (settings, mut app, _root) = git_project(
+        "branch-menu-esc",
+        &[("a.rs", "a\n")],
+        Vec::new(),
+        Vec::new(),
+    );
     app.projects[0].branches = vec![lazecode_git::BranchInfo {
         name: "main".to_string(),
         full_name: "refs/heads/main".to_string(),
@@ -1042,12 +1081,21 @@ fn branch_menu_keyboard_escape_closes_submenu_before_main_menu() {
     let tag_rect = find_text_rect(&out, "v0.4.10").expect("v0.4.10 visible");
     let tag_click = Pos2::new(tag_rect.center().x + 20.0, tag_rect.center().y);
     let _ = frame_with_output(&ctx, &mut app, &mut rt, pointer(tag_click), 0.55);
-    let sub_out = frame_with_output(&ctx, &mut app, &mut rt, click(tag_click, Modifiers::NONE), 0.6);
+    let sub_out = frame_with_output(
+        &ctx,
+        &mut app,
+        &mut rt,
+        click(tag_click, Modifiers::NONE),
+        0.6,
+    );
     assert!(find_text_rect(&sub_out, "Checkout").is_some());
 
     // First Escape closes only the cascade submenu.
     let after_first_esc = frame_with_output(&ctx, &mut app, &mut rt, key(Key::Escape), 0.65);
-    assert!(rt.menu.is_some(), "main branch menu must remain open after first Escape");
+    assert!(
+        rt.menu.is_some(),
+        "main branch menu must remain open after first Escape"
+    );
     assert!(
         find_text_rect(&after_first_esc, "Show Diff with Working Tree").is_none(),
         "submenu must close on first Escape"
@@ -1055,17 +1103,16 @@ fn branch_menu_keyboard_escape_closes_submenu_before_main_menu() {
 
     // Second Escape closes the main branch menu.
     let _ = frame_with_output(&ctx, &mut app, &mut rt, key(Key::Escape), 0.7);
-    assert!(rt.menu.is_none(), "main branch menu must close on second Escape");
+    assert!(
+        rt.menu.is_none(),
+        "main branch menu must close on second Escape"
+    );
 }
 
 #[test]
 fn amend_checkbox_queues_amend_commit_even_on_clean_tree() {
-    let (settings, mut app, _root) = git_project(
-        "amend-clean",
-        &[("a.rs", "a\n")],
-        Vec::new(),
-        Vec::new(),
-    );
+    let (settings, mut app, _root) =
+        git_project("amend-clean", &[("a.rs", "a\n")], Vec::new(), Vec::new());
     app.projects[0]
         .active_worktree_mut()
         .git
@@ -1096,7 +1143,10 @@ fn amend_checkbox_queues_amend_commit_even_on_clean_tree() {
         click(amend_btn.center(), Modifiers::NONE),
         0.6,
     );
-    assert!(app.projects[0].amend, "clicking Amend last commit sets amend=true");
+    assert!(
+        app.projects[0].amend,
+        "clicking Amend last commit sets amend=true"
+    );
 
     app.projects[0].commit_message = "amended message".to_string();
     let out2 = frame_with_output(&ctx, &mut app, &mut rt, Vec::new(), 0.65);
@@ -1217,10 +1267,7 @@ fn palette_scrolls_beyond_initial_viewport() {
 fn tree_expand_all_expands_only_target_subtree() {
     let (settings, mut app) = tree_project(
         "expand-subtree",
-        &[
-            ("dir_a/sub_a/a.rs", "a\n"),
-            ("dir_b/sub_b/b.rs", "b\n"),
-        ],
+        &[("dir_a/sub_a/a.rs", "a\n"), ("dir_b/sub_b/b.rs", "b\n")],
     );
     app.projects[0].expanded.clear();
     let mut rt = UiRuntime::default();

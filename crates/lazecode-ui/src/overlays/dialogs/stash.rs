@@ -55,7 +55,11 @@ pub(super) fn draw_stash_create(
     );
     let chk_clicked = checkbox(ui, check_rect, *include_untracked, theme).clicked();
     let row_clicked = ui
-        .interact(check_row, ui.scope_id().with("stash-untracked-row"), Sense::click())
+        .interact(
+            check_row,
+            ui.scope_id().with("stash-untracked-row"),
+            Sense::click(),
+        )
         .clicked();
     if chk_clicked || row_clicked {
         *include_untracked = !*include_untracked;
@@ -159,7 +163,11 @@ pub(super) fn draw_unstash(
     );
     if checkbox(ui, pop_check, *pop, theme).clicked()
         || ui
-            .interact(pop_row, ui.scope_id().with("unstash-pop-row"), Sense::click())
+            .interact(
+                pop_row,
+                ui.scope_id().with("unstash-pop-row"),
+                Sense::click(),
+            )
             .clicked()
     {
         *pop = !*pop;
@@ -259,7 +267,8 @@ pub(super) fn draw_confirm_discard(
         })
     });
     if has_added {
-        let warn_y = rect.top() + 96.0 + (show + usize::from(paths.len() > show)) as f32 * 18.0 + 6.0;
+        let warn_y =
+            rect.top() + 96.0 + (show + usize::from(paths.len() > show)) as f32 * 18.0 + 6.0;
         let warn = crate::tr!(
             model,
             "Added files with no committed version will be deleted from disk. Use 'Remove from VCS (Unstage)' to keep them untracked.",

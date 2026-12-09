@@ -387,3 +387,71 @@ mod tests {
         assert_eq!(deep[0].path, Path::new("late/nested/deep.txt"));
     }
 }
+
+/// Flat project file list for global search/quick-open, independent of the
+/// bounded explorer tree. Includes dotfiles (except default/custom ignores),
+/// follows the same gitignore rules as the tree and refuses symlinked dirs.
+/// Paths are relative to `root` and capped at `max_entries`.
+pub fn list_files_with_limit(
+    root: &Path,
+    custom_ignored: Option<&[String]>,
+    max_entries: usize,
+) -> Vec<PathBuf> {
+    use ignore::WalkBuilder;
+
+    let mut out = Vec::new();
+    if !root.is_dir() {
+        return out;
+    }
+    let custom_ignored = custom_ignored.map(|patterns| patterns.to_vec());
+    let walker = WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .follow_links(false)
+        .max_depth(Some(64))
+        .filter_entry(move |entry| {
+            !crate::is_default_ignored(entry.file_name())
+                && !crate::is_ignored_pattern(
+                    &entry.file_name().to_string_lossy(),
+                    entry.file_type().is_some_and(|ty| ty.is_dir()),
+                    custom_ignored.as_deref(),
+                )
+        })
+        .build();
+    for entry in walker.flatten() {
+        if out.len() >= max_entries {
+            break;
+        }
+        if !entry.file_type().is_some_and(|ty| ty.is_file()) {
+            continue;
+        }
+        if let Ok(relative) = entry.path().strip_prefix(root) {
+            out.push(relative.to_path_buf());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod flat_index_tests {
+    use super::list_files_with_limit;
+
+    #[test]
+    fn flat_index_includes_hidden_files_and_respects_ignores() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(dir.path().join("target")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(dir.path().join("target/hidden.o"), "x").unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let paths = list_files_with_limit(dir.path(), Some(&["target".to_string()]), 10_000);
+        assert!(paths.contains(&std::path::PathBuf::from(".github/workflows/ci.yml")));
+        assert!(paths.contains(&std::path::PathBuf::from("src/main.rs")));
+        assert!(!paths.iter().any(|path| path.starts_with("target")));
+    }
+}

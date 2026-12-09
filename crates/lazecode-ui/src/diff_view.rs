@@ -235,7 +235,9 @@ pub fn draw_unified(
                 (top - (body.height() - ROW_H) / 2.0).max(0.0)
             })
         });
-    let ruler_jump_key = ui.scope_id().with(("diff-ruler-jump", ctx.tab_id, "unified"));
+    let ruler_jump_key = ui
+        .scope_id()
+        .with(("diff-ruler-jump", ctx.tab_id, "unified"));
     let ruler_jump = ui.data_mut(|d| d.remove_temp::<f32>(ruler_jump_key));
     let mut scroll_area = ScrollArea::vertical()
         .id_salt(("diff-body", ctx.tab_id))

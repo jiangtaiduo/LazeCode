@@ -77,6 +77,7 @@ impl ProjectState {
         for pane in &mut tab.panes {
             pane.title = title.clone();
         }
+        tab.title_override = Some(title);
         true
     }
 
@@ -138,6 +139,7 @@ impl ProjectState {
             }],
             active_pane: pane_id,
             split: PaneSplit::None,
+            title_override: None,
         });
         worktree.active_terminal = Some(pane_id);
         Ok(pane_id)
@@ -172,9 +174,12 @@ impl ProjectState {
         let cwd = terminal_cwd_for(self, wt_index);
         let session = spawn_pane(cwd, None, SessionKind::Shell, settings, notifier)?;
         let new_id = NEXT_TERMINAL.fetch_add(1, Ordering::Relaxed);
-        let title = session.command_label.clone();
         let wt = &mut self.worktrees[wt_index];
         let tab = &mut wt.terminals[tab_index];
+        let title = tab
+            .title_override
+            .clone()
+            .unwrap_or_else(|| session.command_label.clone());
         tab.panes.push(TerminalPane {
             id: new_id,
             session,

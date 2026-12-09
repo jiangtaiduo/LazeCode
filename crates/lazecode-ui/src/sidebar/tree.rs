@@ -336,7 +336,10 @@ pub(super) fn draw_tree(
                         })
                 };
                 let copy_ev = tree_focused
-                    && (input.events.iter().any(|ev| matches!(ev, egui::Event::Copy))
+                    && (input
+                        .events
+                        .iter()
+                        .any(|ev| matches!(ev, egui::Event::Copy))
                         || is_plain_cmd_key(Key::C));
                 let cut_ev = tree_focused
                     && (input.events.iter().any(|ev| matches!(ev, egui::Event::Cut))

@@ -462,7 +462,8 @@ pub(super) fn draw_commit_detail(
     };
     let root_collapsed = model.projects[index].commit_files_root_collapsed;
     if !root_collapsed && !display_rows.is_empty() && crate::list_nav::keys_free(ui, model, rt) {
-        if let Some(mv) = crate::list_nav::focused_or_hovered_move(ui, files_rect, details_focused) {
+        if let Some(mv) = crate::list_nav::focused_or_hovered_move(ui, files_rect, details_focused)
+        {
             let current = rt
                 .commit_file_selected
                 .as_deref()

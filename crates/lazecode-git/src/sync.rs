@@ -227,7 +227,14 @@ pub fn push_to(
     set_upstream: bool,
     force: bool,
 ) -> Result<String> {
-    crate::push::push_to(root, remote, local_branch, target_branch, set_upstream, force)
+    crate::push::push_to(
+        root,
+        remote,
+        local_branch,
+        target_branch,
+        set_upstream,
+        force,
+    )
 }
 
 /// Commits on `branch` after `upstream` (or the newest commits when no
@@ -468,7 +475,11 @@ fn fast_forward_head(
     if base != head_id {
         anyhow::bail!("cannot fast-forward: local branch has diverged");
     }
-    crate::history::reset(root, &target_id.to_string(), crate::history::ResetMode::Hard)?;
+    crate::history::reset(
+        root,
+        &target_id.to_string(),
+        crate::history::ResetMode::Hard,
+    )?;
     Ok("fast-forwarded".to_string())
 }
 

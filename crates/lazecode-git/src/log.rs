@@ -495,43 +495,28 @@ pub fn branches(root: &Path) -> Result<Vec<BranchInfo>> {
         let mut tracking = None;
         let (mut ahead, mut behind) = (0usize, 0usize);
         if !remote {
-            // Upstream = branch.<short>.merge resolved against the branch's
-            // remote; the common shape is `refs/remotes/<remote>/<short>`.
-            if let Some(id) = reference.target().try_id() {
-                let id = id.to_owned();
-                // find remote-tracking ref for the same branch name.
-                for candidate in [
-                    format!("refs/remotes/origin/{short}"),
-                    format!("refs/remotes/origin/main/{short}"),
-                ] {
-                    if let Ok(up_ref) = repo.try_find_reference(&candidate) {
-                        let Some(up_ref) = up_ref else { continue };
-                        if let Some(up_id) = up_ref.try_id() {
-                            let up_id = up_id.detach();
-                            let (base, left, right) = {
-                                match repo.merge_base(id, up_id) {
-                                    Ok(Some(base)) => {
-                                        let base = base.detach();
-                                        (
-                                            base,
-                                            count_ahead(&repo, id, base).unwrap_or(0),
-                                            count_ahead(&repo, up_id, base).unwrap_or(0),
-                                        )
-                                    }
-                                    _ => (id, 0, 0),
-                                }
-                            };
-                            ahead = left;
-                            behind = right;
-                            let _ = base;
-                            tracking = Some(
-                                candidate
-                                    .strip_prefix("refs/remotes/")
-                                    .unwrap_or(&candidate)
-                                    .to_string(),
-                            );
-                            break;
+            // Upstream = branch.<short>.remote + branch.<short>.merge,
+            // resolved exactly like the status panel does. Never guess
+            // `origin/<short>`: a branch whose upstream is `up` or `.` must
+            // not be reported as tracking origin.
+            if let Some(upstream) = crate::status::upstream_ref(&repo, &short) {
+                if let Some(id) = reference.target().try_id().map(|id| id.to_owned()) {
+                    if let Some(up_id) = repo
+                        .find_reference(upstream.as_str())
+                        .ok()
+                        .and_then(|up_ref| up_ref.target().try_id().map(|id| id.to_owned()))
+                    {
+                        if let Ok(Some(base)) = repo.merge_base(id, up_id) {
+                            let base = base.detach();
+                            ahead = count_ahead(&repo, id, base).unwrap_or(0);
+                            behind = count_ahead(&repo, up_id, base).unwrap_or(0);
                         }
+                        tracking = Some(
+                            upstream
+                                .strip_prefix("refs/remotes/")
+                                .unwrap_or(upstream.as_str())
+                                .to_string(),
+                        );
                     }
                 }
             }

@@ -617,9 +617,7 @@ pub(super) fn finish_dialog(
                 let name = value.trim().to_string();
                 if !name.is_empty() {
                     if let Some(project) = model.active_project_mut() {
-                        if let Some(term) = project.term_by_id_mut(*terminal_id) {
-                            term.title = name;
-                        }
+                        project.rename_terminal_tab(*terminal_id, name);
                     }
                 }
                 close = true;

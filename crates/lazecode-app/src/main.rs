@@ -1641,6 +1641,12 @@ impl LazeApp {
         };
         let window = gfx.window.clone();
         let mut raw_input = gfx.egui_state.take_egui_input(&window);
+        // `take_egui_input` only refreshes the scale factor. The titlebar needs
+        // the live fullscreen flag to drop the traffic-light inset, and the rest
+        // of the UI reads focus/rects from the same viewport info.
+        if let Some(info) = raw_input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            egui_winit::update_viewport_info(info, &gfx.egui_ctx, &window, false);
+        }
         if !self.pending_menu_events.is_empty() {
             raw_input.events.append(&mut self.pending_menu_events);
         }

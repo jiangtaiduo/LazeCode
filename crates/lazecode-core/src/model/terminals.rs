@@ -60,6 +60,26 @@ impl ProjectState {
             .find_map(|wt| wt.terminals.iter_mut().find_map(|tab| tab.pane_mut(id)))
     }
 
+    /// Rename the terminal tab that owns `pane_id`. A tab has one display
+    /// name (the active pane's title), so every pane in the tab takes the new
+    /// title; this keeps the Consoles drawer's per-pane rows in sync.
+    pub fn rename_terminal_tab(&mut self, pane_id: u64, title: String) -> bool {
+        let Some((worktree_index, tab_index, _)) = self.pane_owner(pane_id) else {
+            return false;
+        };
+        let Some(tab) = self
+            .worktrees
+            .get_mut(worktree_index)
+            .and_then(|worktree| worktree.terminals.get_mut(tab_index))
+        else {
+            return false;
+        };
+        for pane in &mut tab.panes {
+            pane.title = title.clone();
+        }
+        true
+    }
+
     /// (worktree, tab, pane) indices owning `pane_id`.
     pub fn pane_owner(&self, id: u64) -> Option<(usize, usize, usize)> {
         for (wt_index, wt) in self.worktrees.iter().enumerate() {

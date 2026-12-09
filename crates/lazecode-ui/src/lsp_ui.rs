@@ -532,6 +532,14 @@ pub fn draw_completion(ui: &egui::Ui, rt: &mut UiRuntime, theme: &Theme, line_h:
         min.y = (caret.y - height - 2.0).max(screen.top() + 8.0);
     }
     let rect = Rect::from_min_size(min, Vec2::new(width, height));
+    // The editor code below set the I-beam before the popup was drawn; the
+    // popup list is a button-like surface, not a text input.
+    if ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| rect.contains(pos))
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+    }
     let r = theme.style.control_radius.max(6);
     crate::overlays::dialog_shadow(ui.painter(), rect, theme, r as f32, 6.0, 18.0, 52);
     let painter = ui.painter();
@@ -600,6 +608,12 @@ pub fn draw_symbols(ui: &egui::Ui, model: &AppModel, rt: &mut UiRuntime, theme: 
         Pos2::new(screen.center().x, screen.top() + 80.0 + height / 2.0),
         Vec2::new(width, height),
     );
+    if ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| rect.contains(pos))
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+    }
     let r = theme.style.modal_radius.min(10);
     crate::overlays::dialog_shadow(ui.painter(), rect, theme, r as f32, 8.0, 24.0, 60);
     let painter = ui.painter();

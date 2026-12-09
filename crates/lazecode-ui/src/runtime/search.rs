@@ -1,5 +1,7 @@
 //! Find/search/palette/LSP UI state and the palette command model.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use lazecode_fs::SearchHit;
@@ -46,6 +48,8 @@ pub struct SearchState {
     /// Query+flags signature represented by the current results.
     pub signature: String,
     pub searching: bool,
+    /// Files whose match rows are collapsed in the result tree.
+    pub collapsed: HashSet<PathBuf>,
 }
 
 #[derive(Default)]
@@ -54,6 +58,8 @@ pub struct PaletteState {
     pub selected: usize,
     pub focus_requested: bool,
     pub opened_frame: u64,
+    /// Query represented by `selected`; a new query starts at the first row.
+    pub last_query: String,
 }
 
 #[derive(Default)]
@@ -126,6 +132,12 @@ pub struct PaletteItem {
 #[derive(Clone, Debug)]
 pub enum PaletteAction {
     OpenFile(std::path::PathBuf),
+    /// Open a file and place the caret at a 1-based line/column.
+    OpenFileAt {
+        path: std::path::PathBuf,
+        line: usize,
+        col: Option<usize>,
+    },
     ToggleSidebar,
     ToggleConsole,
     ToggleBottomPanel,

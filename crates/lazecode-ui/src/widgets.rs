@@ -47,6 +47,19 @@ pub fn text_clipped(
     );
 }
 
+/// Maximum characters shown in a tab label; longer labels end with an ellipsis.
+pub const TAB_LABEL_MAX_CHARS: usize = 15;
+
+/// Fit a tab title into the shared label budget (15 characters), appending `…`.
+pub fn tab_label(text: &str) -> String {
+    if text.chars().count() <= TAB_LABEL_MAX_CHARS {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(TAB_LABEL_MAX_CHARS).collect();
+    out.push('…');
+    out
+}
+
 pub fn label(painter: &Painter, pos: Pos2, text: &str, size: f32, color: Color32) {
     painter.text(
         pos,
@@ -819,6 +832,15 @@ fn tab_drop_slot(tab_rects: &[(u64, Rect)], pointer_x: f32) -> (usize, f32) {
 #[cfg(test)]
 mod widget_tests {
     use super::*;
+
+    #[test]
+    fn tab_labels_stop_at_fifteen_chars() {
+        assert_eq!(tab_label("short"), "short");
+        let fifteen = "一二三四五六七八九十一二三四五";
+        assert_eq!(tab_label(fifteen), fifteen);
+        assert_eq!(tab_label("一二三四五六七八九十一二三四五六"), "一二三四五六七八九十一二三四五…");
+        assert_eq!(tab_label("abcdefghijklmnop"), "abcdefghijklmno…");
+    }
 
     #[test]
     fn cursor_blink_state_alternates_cleanly_at_half_period() {

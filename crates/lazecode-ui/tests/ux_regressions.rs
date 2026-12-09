@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use egui::{
-    vec2, Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, RawInput, Rect,
-    TouchPhase, Vec2, ViewportId, ViewportInfo,
+    vec2, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, RawInput,
+    Rect, TouchPhase, Vec2, ViewportId, ViewportInfo,
 };
 use lazecode_core::{
     AppModel, Command, CompareBranchesState, CompareDetail, GitSubtab, PanelTab, ProjectState,
@@ -91,6 +91,18 @@ fn draw_frame(
     t: f64,
     focused: bool,
 ) -> (egui::Id, egui::FullOutput) {
+    draw_frame_with_fullscreen(ctx, model, rt, events, t, focused, false)
+}
+
+fn draw_frame_with_fullscreen(
+    ctx: &egui::Context,
+    model: &mut AppModel,
+    rt: &mut UiRuntime,
+    events: Vec<Event>,
+    t: f64,
+    focused: bool,
+    fullscreen: bool,
+) -> (egui::Id, egui::FullOutput) {
     let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H));
     let mut viewports = egui::ViewportIdMap::default();
     viewports.insert(
@@ -100,6 +112,7 @@ fn draw_frame(
             inner_rect: Some(rect),
             outer_rect: Some(rect),
             focused: Some(focused),
+            fullscreen: Some(fullscreen),
             ..Default::default()
         },
     );
@@ -1102,6 +1115,7 @@ fn cursor_blink_schedules_precise_edges_and_stops_polling_when_window_unfocused(
             term_rect,
             1,
             13.0,
+            false,
         );
     });
     out_term.textures_delta.clear();
@@ -1556,4 +1570,254 @@ fn scrollbar_handles_tracks_shorter_than_the_thumb_minimum() {
         assert_eq!(dragged, Some(false), "track {height}");
         assert_eq!(offset, 0.0, "track {height}");
     }
+}
+
+#[test]
+fn editor_cursor_is_text_only_over_the_code_column() {
+    let (settings, dir, mut model) = temp_repo(
+        "cursor-editor",
+        &[("main.rs", "fn main() {\n    let value = 1;\n}\n")],
+    );
+    model.projects[0]
+        .open_file(dir.join("main.rs"), &settings)
+        .expect("open file tab");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
+    let layout =
+        app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
+    let editor = layout.editor;
+
+    let code = Pos2::new(editor.left() + 300.0, editor.top() + 200.0);
+    let (_, out) = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::PointerMoved(code)],
+        0.6,
+        true,
+    );
+    assert_eq!(
+        out.platform_output.cursor_icon,
+        egui::CursorIcon::Text,
+        "code column"
+    );
+
+    let gutter = Pos2::new(editor.left() + 10.0, editor.top() + 200.0);
+    let (_, out) = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::PointerMoved(gutter)],
+        0.7,
+        true,
+    );
+    assert_eq!(
+        out.platform_output.cursor_icon,
+        egui::CursorIcon::Default,
+        "gutter"
+    );
+
+    // Cmd+F opens the in-editor find bar.
+    let (_, _) = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::Key {
+            key: Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }],
+        0.8,
+        true,
+    );
+    // Body starts below the tab bar + breadcrumbs; the bar's close button is
+    // chrome, not a text field.
+    let find_chrome = Pos2::new(editor.right() - 30.0, editor.top() + 84.0);
+    let (_, out) = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::PointerMoved(find_chrome)],
+        0.9,
+        true,
+    );
+    assert_eq!(
+        out.platform_output.cursor_icon,
+        egui::CursorIcon::Default,
+        "find-bar chrome"
+    );
+
+    let below_find = Pos2::new(editor.left() + 300.0, editor.top() + 300.0);
+    let (_, out) = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::PointerMoved(below_find)],
+        1.0,
+        true,
+    );
+    assert_eq!(
+        out.platform_output.cursor_icon,
+        egui::CursorIcon::Text,
+        "code below the find bar"
+    );
+}
+
+#[test]
+fn renamed_terminal_title_syncs_to_the_console_drawer() {
+    let (settings, _dir, mut model) = temp_repo("console-name-sync", &[]);
+    model.ui.sidebar_visible = true;
+    model.ui.sidebar_view = SidebarView::Consoles;
+    let pane_id = model.projects[0]
+        .open_terminal(
+            Some("true".to_string()),
+            Some("zsh".to_string()),
+            SessionKind::Shell,
+            &settings,
+            None,
+        )
+        .expect("open terminal");
+    model.projects[0].rename_terminal_tab(pane_id, "视频剪辑".to_string());
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
+    let (_, out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.6, true);
+    let layout =
+        app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
+    let sidebar = layout.sidebar.expect("consoles sidebar");
+    assert!(
+        text_positions(&out)
+            .into_iter()
+            .any(|(text, _, bounds)| text == "视频剪辑" && sidebar.intersects(bounds)),
+        "console drawer must render the renamed terminal title"
+    );
+}
+
+fn rect_shapes_with_clip(output: &egui::FullOutput) -> Vec<(Rect, egui::Color32, Rect)> {
+    fn walk(shape: &egui::Shape, clip: Rect, out: &mut Vec<(Rect, egui::Color32, Rect)>) {
+        match shape {
+            egui::Shape::Rect(rect) => out.push((rect.rect, rect.fill, clip)),
+            egui::Shape::Vec(list) => {
+                for shape in list {
+                    walk(shape, clip, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        walk(&clipped.shape, clipped.clip_rect, &mut out);
+    }
+    out
+}
+
+#[test]
+fn terminal_active_tab_has_a_bottom_accent_bar() {
+    let (settings, _dir, mut model) = temp_repo("term-tab-accent", &[]);
+    model.ui.terminal_visible = true;
+    model.ui.terminal_maximised = true;
+    model.ui.panel_visible = false;
+    model.projects[0]
+        .open_terminal(
+            Some("true".to_string()),
+            Some("zsh".to_string()),
+            SessionKind::Shell,
+            &settings,
+            None,
+        )
+        .expect("open terminal");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
+    let (_, out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.6, true);
+    let layout =
+        app_ui::compute_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(W, H)), &model);
+    let dock = layout.terminal_dock.expect("terminal dock");
+    let theme = lazecode_ui::theme::Theme::for_settings(&settings);
+    let accent = theme.palette.accent;
+    let head_bottom = dock.top() + 30.0;
+    let shapes = rect_shapes_with_clip(&out);
+    assert!(
+        shapes.iter().any(|(rect, fill, clip)| {
+            *fill == accent
+                && (1.0..=3.0).contains(&rect.height())
+                && (rect.bottom() - head_bottom).abs() < 2.5
+                && rect.top() > head_bottom - 4.0
+                && clip.bottom() > rect.bottom() + 0.5
+        }),
+        "active terminal tab must draw an unclipped bottom accent at y={head_bottom}; \
+         dock={dock:?}, accent={accent:?}, candidates={:?}",
+        shapes
+            .iter()
+            .filter(|(rect, fill, _)| *fill == accent && rect.height() <= 3.0)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn fullscreen_titlebar_left_aligns_its_leading_content() {
+    let (settings, _dir, mut model) = temp_repo("titlebar-fullscreen-inset", &[]);
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    let mut t = 0.3;
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
+    t += 0.05;
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
+    let normal_left = rt
+        .titlebar_controls
+        .first()
+        .expect("titlebar controls")
+        .left();
+    assert!(
+        normal_left >= 78.0,
+        "decorated titlebar must reserve the traffic-light strip, got {normal_left}"
+    );
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    let mut t = 0.3;
+    let _ =
+        draw_frame_with_fullscreen(&ctx, &mut model, &mut rt, Vec::new(), t, true, true);
+    t += 0.05;
+    let _ =
+        draw_frame_with_fullscreen(&ctx, &mut model, &mut rt, Vec::new(), t, true, true);
+    let fullscreen_left = rt
+        .titlebar_controls
+        .first()
+        .expect("titlebar controls")
+        .left();
+    assert!(
+        fullscreen_left <= 12.0,
+        "fullscreen titlebar must left-align at the window edge, got {fullscreen_left}"
+    );
+}
+
+#[test]
+fn status_version_chip_opens_the_updates_section() {
+    let (settings, _dir, mut model) = temp_repo("status-version-chip", &[]);
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    let mut t = 0.4;
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
+    t += 0.05;
+    let (_, out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
+    let version_pos = find_text_center(&out, "vtest").expect("status version chip");
+    let _ = press_and_release(&ctx, &mut model, &mut rt, version_pos, &mut t);
+    assert!(rt.settings_open, "version chip must open Settings");
+    assert_eq!(
+        model.ui.settings_section, 6,
+        "version chip must open the Updates section"
+    );
 }

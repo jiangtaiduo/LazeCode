@@ -112,6 +112,7 @@ fn draw_frame(
             rect,
             1,
             13.0,
+            false,
         );
         refresh_pending = out.refresh_pending;
     });

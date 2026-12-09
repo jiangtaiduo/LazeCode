@@ -1,5 +1,5 @@
 use egui::{Align2, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use lazecode_core::{AppModel, SidebarView, UiScheme};
+use lazecode_core::{AppModel, SidebarView};
 
 use crate::icons::{paint as paint_icon, Icon};
 use crate::runtime::{DialogState, UiRuntime};
@@ -11,7 +11,7 @@ enum StatusAction {
     OpenSymbols,
     GotoLine,
     ToggleEol,
-    OpenAppearance,
+    OpenUpdates,
 }
 
 struct StatusItem {
@@ -413,16 +413,14 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         action: Some(StatusAction::OpenSymbols),
         tooltip: Some(crate::tr!(model, "Document symbols", "文档符号大纲").to_string()),
     });
-    if model.settings.ui_scheme != UiScheme::PrecisionCockpit {
-        items.push(StatusItem {
-            label: crate::skins::scheme_name(model.settings.ui_scheme, zh).to_string(),
-            font: FontId::proportional(11.0),
-            color: p.accent,
-            icon: Some(Icon::Palette),
-            action: Some(StatusAction::OpenAppearance),
-            tooltip: Some(crate::tr!(model, "Switch UI style", "切换界面风格").to_string()),
-        });
-    }
+    items.push(StatusItem {
+        label: format!("v{}", model.version),
+        font: FontId::monospace(11.0),
+        color: p.text3,
+        icon: Some(Icon::UpdateArrow),
+        action: Some(StatusAction::OpenUpdates),
+        tooltip: Some(crate::tr!(model, "Check for updates", "检查更新").to_string()),
+    });
 
     let min_x = running_rect.right() + 12.0;
     let mut rx = rect.right() - 8.0;
@@ -526,9 +524,9 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                     );
                 }
             }
-            StatusAction::OpenAppearance => {
+            StatusAction::OpenUpdates => {
                 rt.settings_open = true;
-                model.ui.settings_section = 0;
+                model.ui.settings_section = 6;
             }
         }
     }

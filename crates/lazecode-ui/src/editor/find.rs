@@ -25,6 +25,15 @@ pub(super) fn draw_find(
         Pos2::new(rect.right() - 446.0, rect.top() + 8.0),
         Vec2::new(434.0, panel_h),
     );
+    // The find bar floats above the code column, whose I-beam cursor was set
+    // before this function. Reset the chrome to the native arrow here; the
+    // query/replace TextEdits below set Text again where appropriate.
+    if ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| panel.contains(pos))
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+    }
     let r = theme.style.modal_radius.min(10);
     crate::overlays::dialog_shadow(ui.painter(), panel, theme, r as f32, 6.0, 20.0, 56);
     ui.painter()

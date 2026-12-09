@@ -1271,10 +1271,13 @@ impl UiRuntime {
                         out.commands.push(command.clone());
                     }
                 }
-                let label = if !state.commands.is_empty() {
-                    state.commands.join(" ")
-                } else {
+                let label = if pane.title != pane.session.command_label {
+                    // 手动重命名后即使有前台命令也显示自定义名。
                     pane.title.clone()
+                } else if state.commands.is_empty() {
+                    pane.title.clone()
+                } else {
+                    state.commands.join(" ")
                 };
                 out.active_entries.push(ActiveConsoleEntry {
                     worktree_index,

@@ -23,6 +23,15 @@ pub fn presentable_search_hit(
     (hit.line >= oldest && hit.line <= newest).then_some(hit)
 }
 
+/// Geometry of the in-terminal search bar. Shared by drawing and the pane's
+/// cursor arbitration so the bar's buttons do not inherit the grid I-beam.
+pub(super) fn search_panel_rect(rect: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(rect.right() - 322.0, rect.top() + 6.0),
+        Vec2::new(310.0, 36.0),
+    )
+}
+
 pub(super) fn draw_search(
     ui: &mut Ui,
     theme: &Theme,
@@ -32,10 +41,16 @@ pub(super) fn draw_search(
     state: &mut TermSearchState,
 ) {
     let p = theme.palette;
-    let panel = Rect::from_min_size(
-        Pos2::new(rect.right() - 322.0, rect.top() + 6.0),
-        Vec2::new(310.0, 36.0),
-    );
+    let panel = search_panel_rect(rect);
+    // The grid below set the I-beam for its text area before the search bar
+    // was drawn; the bar's chrome (prev/next/close) is a normal arrow target.
+    // The TextEdit below restores Text over the input field.
+    if ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| panel.contains(pos))
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+    }
     let r = theme.style.pill_radius.max(6);
     crate::overlays::dialog_shadow(ui.painter(), panel, theme, r as f32, 4.0, 16.0, 48);
     ui.painter()

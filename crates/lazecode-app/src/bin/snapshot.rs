@@ -487,6 +487,16 @@ fn main() -> anyhow::Result<()> {
             )
             .unwrap_or_default();
             runtime.search.searched = true;
+            // Match `draw`'s signature so the first frame renders the results
+            // instead of invalidating them back into a "Searching…" state.
+            let root = model
+                .active_project()
+                .map(|project| project.active_root().display().to_string())
+                .unwrap_or_else(|| project_root.display().to_string());
+            runtime.search.signature = format!(
+                "{}\u{1f}{}\u{1f}false\u{1f}false\u{1f}false\u{1f}",
+                root, runtime.search.query
+            );
         }
         "branch_menu" => {
             runtime.open_menu(

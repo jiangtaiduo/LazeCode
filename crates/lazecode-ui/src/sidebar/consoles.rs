@@ -91,10 +91,15 @@ pub(super) fn consoles(
                 let busy = state.is_some_and(|state| state.busy);
                 let outputting = busy && state.is_some_and(|state| state.outputting);
                 // 运行中把标题换成探针看到的前台进程名（如 omp），空闲回落。
-                let name = match state.filter(|state| state.busy && !state.commands.is_empty()) {
-                    Some(state) => state.commands.join(" "),
-                    None => terminal.title.clone(),
-                };
+                // 手动重命名过的控制台优先显示自定义名，否则改名会被前台进程名盖掉。
+                let name = crate::widgets::tab_label(&console_row_label(
+                    &terminal.title,
+                    &terminal.session.command_label,
+                    state
+                        .filter(|state| state.busy && !state.commands.is_empty())
+                        .map(|state| state.commands.as_slice())
+                        .unwrap_or(&[]),
+                ));
                 worktree_group.rows.push(ConsoleRow {
                     project: project_index,
                     worktree: worktree_index,
@@ -377,6 +382,19 @@ fn console_row_active(model: &AppModel, project: usize, worktree: usize, termina
         && model.projects[project].worktrees[worktree].active_terminal == Some(terminal)
 }
 
+/// Row label: a manually renamed console keeps its name while a command runs;
+/// panes still carrying the spawn title show the live foreground command.
+fn console_row_label(title: &str, command_label: &str, commands: &[String]) -> String {
+    if title != command_label {
+        return title.to_owned();
+    }
+    if commands.is_empty() {
+        title.to_owned()
+    } else {
+        commands.join(" ")
+    }
+}
+
 /// 组头右侧的状态摘要：只统计控制台条目前面旋转圆弧（正在输出）的数量。
 /// 没有流式输出时显示灰色 `idle`。
 fn group_summary(
@@ -446,6 +464,14 @@ mod tests {
     use super::*;
     use lazecode_core::{ProjectState, Settings, UiState, WorktreeState};
     use std::collections::HashSet;
+
+    #[test]
+    fn renamed_console_keeps_custom_name_while_busy() {
+        let commands = vec!["omp".to_string()];
+        assert_eq!(console_row_label("视频复刻", "zsh", &commands), "视频复刻");
+        assert_eq!(console_row_label("zsh", "zsh", &commands), "omp");
+        assert_eq!(console_row_label("zsh", "zsh", &[]), "zsh");
+    }
 
     #[test]
     fn only_the_active_worktree_console_is_highlighted() {

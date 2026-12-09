@@ -47,6 +47,7 @@ pub fn draw(
     rect: Rect,
     session_id: u64,
     font_size: f32,
+    cursor_blocked: bool,
 ) -> TerminalOutput {
     let p = theme.palette;
     let window_focused = crate::widgets::window_focused(ui.ctx());
@@ -150,17 +151,15 @@ pub fn draw(
         Pos2::new(rect.left(), rect.top()),
         Pos2::new(rect.right() - SCROLLBAR, rect.bottom()),
     );
-    let response = ui
-        .interact(
-            input_rect,
-            ui.scope_id().with(("terminal", session_id)),
-            Sense::click_and_drag(),
-        )
-        .on_hover_cursor(egui::CursorIcon::Text);
-    if ui
-        .input(|i| i.pointer.hover_pos())
-        .is_some_and(|pos| input_rect.contains(pos))
-    {
+    let response = ui.interact(
+        input_rect,
+        ui.scope_id().with(("terminal", session_id)),
+        Sense::click_and_drag(),
+    );
+    let pointer = ui.input(|input| input.pointer.hover_pos());
+    let over_search = search.open
+        && pointer.is_some_and(|pos| search_panel_rect(rect).contains(pos));
+    if !cursor_blocked && !over_search && pointer.is_some_and(|pos| input_rect.contains(pos)) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
     }
     if response.clicked() || response.dragged() {

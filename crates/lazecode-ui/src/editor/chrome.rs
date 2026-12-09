@@ -45,7 +45,7 @@ pub(super) fn draw_tabbar(
                 TabKind::Image(_) => None,
                 TabKind::File(_) => None,
             };
-            (tab.id, tab.title(), path, tab.is_dirty(), badge)
+            (tab.id, crate::widgets::tab_label(&tab.title()), path, tab.is_dirty(), badge)
         })
         .collect();
     let active = project.active_tab;
@@ -61,11 +61,15 @@ pub(super) fn draw_tabbar(
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
+                let tab_width = |title: &str, extra: f32| {
+                    (unicode_width::UnicodeWidthStr::width(title) as f32 * 7.0 + 62.0 + extra)
+                        .clamp(96.0, 280.0)
+                };
                 let total_width: f32 = tabs
                     .iter()
                     .map(|(_, title, _, _, badge)| {
                         let extra = if badge.is_some() { 36.0 } else { 0.0 };
-                        (title.chars().count() as f32 * 6.8 + 62.0 + extra).clamp(96.0, 240.0) + 1.0
+                        tab_width(title, extra) + 1.0
                     })
                     .sum();
                 let bar_width = total_width.max(rect.width());
@@ -74,8 +78,7 @@ pub(super) fn draw_tabbar(
                 let mut x = canvas_rect.left();
                 for (id, title, path, dirty, badge) in &tabs {
                     let extra = if badge.is_some() { 36.0 } else { 0.0 };
-                    let width =
-                        (title.chars().count() as f32 * 6.8 + 62.0 + extra).clamp(96.0, 240.0);
+                    let width = tab_width(title, extra);
                     let tab_rect = Rect::from_min_size(
                         Pos2::new(x, canvas_rect.top()),
                         Vec2::new(width, canvas_rect.height()),

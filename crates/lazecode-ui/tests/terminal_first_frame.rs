@@ -105,6 +105,7 @@ fn first_draw_while_tui_holds_sync_update_is_not_blank() {
                 rect,
                 1,
                 13.0,
+                false,
             );
         });
         out.textures_delta.clear();
@@ -186,6 +187,7 @@ fn draw_once(
             rect,
             1,
             13.0,
+            false,
         );
     });
     out.textures_delta.clear();

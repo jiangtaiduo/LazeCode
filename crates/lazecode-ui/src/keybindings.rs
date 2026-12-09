@@ -140,7 +140,7 @@ pub fn label(model: &AppModel, action: Action) -> String {
         Action::Save => ("Save", "保存"),
         Action::Undo => ("Undo", "撤销"),
         Action::Redo => ("Redo", "重做"),
-        Action::Search => ("Search Everywhere", "全局搜索"),
+        Action::Search => ("Find in Files", "在文件中查找"),
         Action::Find => ("Find in File", "文件内查找"),
         Action::GotoLine => ("Go to Line", "跳转到行"),
         Action::NewFile => ("New File", "新建文件"),
@@ -451,6 +451,32 @@ pub fn parse_binding(text: &str) -> Option<Binding> {
 }
 
 /// mac 风格显示串（`⌘1`/`⇧⌘F`/`⌃P`）；`None` 显示为空。
+/// Human-readable key for the shortcut chip. Punctuation uses the character
+/// itself so `Cmd+,` renders as `⌘,` instead of `⌘Comma`.
+fn key_display(key: Key) -> &'static str {
+    match key {
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Slash => "/",
+        Key::Backslash => "\\",
+        Key::Semicolon => ";",
+        Key::Quote => "'",
+        Key::Backtick => "`",
+        Key::Minus => "-",
+        Key::Equals => "=",
+        Key::Plus => "+",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        Key::OpenCurlyBracket => "{",
+        Key::CloseCurlyBracket => "}",
+        Key::Pipe => "|",
+        Key::Questionmark => "?",
+        Key::Exclamationmark => "!",
+        Key::Colon => ":",
+        _ => key_name(key).unwrap_or("?"),
+    }
+}
+
 pub fn binding_display(binding: Option<Binding>) -> String {
     let Some(binding) = binding else {
         return String::new();
@@ -468,9 +494,8 @@ pub fn binding_display(binding: Option<Binding>) -> String {
     if binding.modifiers.command {
         symbols.push("⌘");
     }
-    let key = key_name(binding.key).unwrap_or("?");
-    // 字母/数字直接显示，命名键加空格更易读（⌘ Backtick → ` 直接显示）。
-    symbols.push(key);
+    // 字母/数字直接显示；标点用字符本身（⌘, / ⌘`），命名键用名称。
+    symbols.push(key_display(binding.key));
     symbols.concat()
 }
 
@@ -722,6 +747,24 @@ mod tests {
         for action in ALL_ACTIONS {
             assert_eq!(action_by_id(action.id()), Some(action), "{}", action.id());
         }
+    }
+
+    #[test]
+    fn punctuation_bindings_render_as_characters() {
+        assert_eq!(
+            binding_display(Some(Binding {
+                modifiers: command(),
+                key: Key::Comma,
+            })),
+            "⌘,"
+        );
+        assert_eq!(
+            binding_display(Some(Binding {
+                modifiers: command(),
+                key: Key::Backtick,
+            })),
+            "⌘`"
+        );
     }
 
     #[test]

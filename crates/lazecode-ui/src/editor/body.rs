@@ -213,6 +213,10 @@ pub(super) fn draw_file_inner(
     // A modal surface owns the keyboard even without a text field; otherwise
     // typing would edit the focused buffer behind it.
     let overlays_open = rt.blocks_input(model);
+    // Popover submenus do not block typing, but they are still drawn above the
+    // code and must not inherit its I-beam cursor.
+    let cursor_blocked =
+        overlays_open || rt.tree_submenu.is_some() || rt.branch_submenu.is_some();
     let mut pending: Vec<Command> = Vec::new();
     let mut hover_cursor: Option<Cursor> = None;
     let mut diag_tooltip: Option<(String, lazecode_core::lsp::DiagnosticSeverity)> = None;
@@ -243,21 +247,25 @@ pub(super) fn draw_file_inner(
             Pos2::new(gutter.left(), rect.top()),
             Pos2::new(minimap_rect.left(), rect.bottom()),
         );
-        let response = ui
-            .interact(
-                input_rect,
-                ui.scope_id().with(("editor", tab_id)),
-                Sense::click_and_drag(),
-            )
-            .on_hover_cursor(egui::CursorIcon::Text);
-        if !overlays_open
-            && ui
-                .input(|i| i.pointer.hover_pos())
-                .is_some_and(|pos| input_rect.contains(pos))
-        {
-            // `Response::hovered` can be shadowed by a transparent interaction
-            // layer; containment decides the I-beam cursor.
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        let response = ui.interact(
+            input_rect,
+            ui.scope_id().with(("editor", tab_id)),
+            Sense::click_and_drag(),
+        );
+        // Only the code column is a text surface. The gutter/annotations and
+        // the padding strip use the native arrow; `content` excludes both.
+        // A raw containment check (rather than `Response::hovered`) keeps the
+        // I-beam over code when a transparent editor-area interaction exists;
+        // editor-local popups (find bar, completion list) paint their own
+        // arrow afterwards.
+        if !cursor_blocked {
+            if let Some(pos) = ui.input(|input| input.pointer.hover_pos()) {
+                if content.contains(pos) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                } else if input_rect.contains(pos) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+                }
+            }
         }
         if response.clicked() || response.dragged() {
             focus_editor = true;

@@ -122,7 +122,7 @@ pub fn draw_terminal_dock(
     };
     // 一页一个标签：标题取活动分屏，激活态 = 拥有活动分屏的标签。
     let active_tab_id = model.projects[index].active_worktree().active_tab_id();
-    let tabs: Vec<(u64, String, u64, bool)> = {
+    let tabs: Vec<(u64, String, String, u64, bool)> = {
         let worktree = model.projects[index].active_worktree();
         worktree
             .terminals
@@ -130,6 +130,7 @@ pub fn draw_terminal_dock(
             .map(|tab| {
                 (
                     tab.id,
+                    crate::widgets::tab_label(&tab.title()),
                     tab.title().to_string(),
                     tab.active_pane,
                     Some(tab.id) == active_tab_id,
@@ -142,7 +143,12 @@ pub fn draw_terminal_dock(
     let actions_left = head.right() - 106.0;
     let tab_widths: Vec<f32> = tabs
         .iter()
-        .map(|(_, title, _, _)| (title.chars().count() as f32 * 7.0 + 54.0).clamp(92.0, 184.0))
+        .map(|(_, title, _, _, _)| {
+            // Leave room for the full 15-character label (CJK glyphs are
+            // roughly twice an ASCII column).
+            (unicode_width::UnicodeWidthStr::width(title.as_str()) as f32 * 6.6 + 54.0)
+                .clamp(96.0, 280.0)
+        })
         .collect();
     let total_tabs_w: f32 = tab_widths.iter().sum::<f32>() + (tabs.len() as f32 * 2.0);
     let avail_w = (actions_left - (head.left() + 6.0)).max(24.0);
@@ -161,6 +167,7 @@ pub fn draw_terminal_dock(
     let mut tab_rects: Vec<(u64, Rect)> = Vec::with_capacity(tabs.len());
     let mut drag_reorder: Option<(u64, usize)> = None;
     let mut plus_drawn_inline = false;
+    let mut active_tab_rect: Option<Rect> = None;
     crate::app_ui::region(ui, tabs_viewport, "term-tabbar-scroll-region", |ui| {
         ui.style_mut().always_scroll_the_only_direction = true;
         egui::ScrollArea::horizontal()
@@ -175,7 +182,7 @@ pub fn draw_terminal_dock(
                     Sense::hover(),
                 );
                 let mut x = canvas.left() + 2.0;
-                for ((id, title, active_pane, is_active), width) in
+                for ((id, title, full_title, active_pane, is_active), width) in
                     tabs.iter().zip(tab_widths.iter())
                 {
                     let tab = Rect::from_min_size(
@@ -215,6 +222,7 @@ pub fn draw_terminal_dock(
                         });
                     }
                     if *is_active {
+                        active_tab_rect = Some(tab);
                         if theme.style.pill_tabs {
                             let pill = tab.shrink2(Vec2::new(2.0, 2.0));
                             let cr = egui::CornerRadius::same(theme.style.control_radius);
@@ -235,14 +243,6 @@ pub fn draw_terminal_dock(
                                     sw: 0,
                                 },
                                 p.terminal_bg,
-                            );
-                            ui.painter().rect_filled(
-                                Rect::from_min_max(
-                                    tab.min,
-                                    Pos2::new(tab.right(), tab.top() + 2.0),
-                                ),
-                                egui::CornerRadius::ZERO,
-                                p.accent,
                             );
                         }
                     } else if response.hovered() || close_response.hovered() {
@@ -306,7 +306,7 @@ pub fn draw_terminal_dock(
                                 terminal_id: *active_pane,
                             },
                             response.rect,
-                            Some(title.clone()),
+                            Some(full_title.clone()),
                         );
                     }
                     x += *width + 2.0;
@@ -355,6 +355,28 @@ pub fn draw_terminal_dock(
                 }
             });
     });
+    // The horizontal ScrollArea clips to its viewport, so an active-tab bar
+    // drawn inside it loses its last pixel at the header edge. Draw the bar on
+    // the header painter instead, clipped horizontally to the tab viewport.
+    if let Some(tab) = active_tab_rect {
+        let bar_inset = if theme.scheme == lazecode_core::UiScheme::InkSanctuary {
+            10.0
+        } else {
+            0.0
+        };
+        let clip = Rect::from_min_max(
+            Pos2::new(tabs_viewport.left(), tabs_viewport.top()),
+            Pos2::new(tabs_viewport.right(), head.bottom() + 1.0),
+        );
+        ui.painter().with_clip_rect(clip).rect_filled(
+            Rect::from_min_max(
+                Pos2::new(tab.left() + bar_inset, head.bottom() - 2.0),
+                Pos2::new(tab.right() - bar_inset, head.bottom()),
+            ),
+            egui::CornerRadius::ZERO,
+            p.accent,
+        );
+    }
     if !tabs.is_empty() {
         rt.last_revealed_terminal_tab = active_tab_id;
     }
@@ -456,6 +478,8 @@ pub fn draw_terminal_dock(
     );
     // Overlays own the keyboard; don't feed their keystrokes to the shell.
     let overlays_open = rt.blocks_input(model);
+    let cursor_blocked =
+        overlays_open || rt.tree_submenu.is_some() || rt.branch_submenu.is_some();
     let font_size = model.settings.terminal.font_size;
     let project = &mut model.projects[index];
     let Some(tab_id) = project.active_worktree().active_tab_id() else {
@@ -539,6 +563,7 @@ pub fn draw_terminal_dock(
             area,
             *pane_id,
             font_size,
+            cursor_blocked,
         );
         // A synchronized update or resize settle holds the last complete
         // frame; leave the wake unconsumed so the retry takes a snapshot.

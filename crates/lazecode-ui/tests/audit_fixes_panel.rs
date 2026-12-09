@@ -311,6 +311,7 @@ fn draw_terminal(
             rect,
             1,
             13.0,
+            false,
         );
     });
     output.textures_delta.clear();

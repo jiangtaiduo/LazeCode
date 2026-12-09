@@ -1,10 +1,114 @@
+use std::path::PathBuf;
+
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2};
 use lazecode_core::{AppModel, Command, TabKind};
 
 use crate::icons::{paint as paint_icon, Icon};
 use crate::runtime::{SearchState, UiRuntime};
 use crate::theme::Theme;
-use crate::widgets::secondary_button;
+use crate::widgets::{secondary_button, text_clipped};
+
+const RESULT_ROW_H: f32 = 24.0;
+/// Space above the result tree for the "N matches" header line.
+const RESULT_HEADER_H: f32 = 22.0;
+
+/// A flattened results-tree row. File rows carry every match of that file,
+/// like PyCharm's grouped Find results.
+enum ResultRow {
+    File {
+        path: PathBuf,
+        count: usize,
+        collapsed: bool,
+    },
+    Hit(usize),
+}
+
+/// Group hits by file (preserving first-seen order) and remember which row
+/// each hit occupies for keyboard scrolling. Collapsed files contribute only
+/// their header row; `visible_hits` drives keyboard navigation.
+fn result_rows(
+    results: &[lazecode_fs::SearchHit],
+    collapsed: &std::collections::HashSet<PathBuf>,
+) -> (Vec<ResultRow>, Vec<usize>, Vec<usize>) {
+    let mut groups: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+    for (index, hit) in results.iter().enumerate() {
+        if let Some((_, hits)) = groups.iter_mut().find(|(path, _)| path == &hit.path) {
+            hits.push(index);
+        } else {
+            groups.push((hit.path.clone(), vec![index]));
+        }
+    }
+    let mut rows = Vec::with_capacity(results.len() + groups.len());
+    let mut hit_rows = vec![0usize; results.len()];
+    let mut visible_hits = Vec::new();
+    for (path, hits) in groups {
+        let count = hits.len();
+        let is_collapsed = collapsed.contains(&path);
+        rows.push(ResultRow::File {
+            path,
+            count,
+            collapsed: is_collapsed,
+        });
+        if is_collapsed {
+            continue;
+        }
+        for index in hits {
+            hit_rows[index] = rows.len();
+            visible_hits.push(index);
+            rows.push(ResultRow::Hit(index));
+        }
+    }
+    (rows, hit_rows, visible_hits)
+}
+
+/// Draw one match line with the matched span highlighted and leading
+/// indentation trimmed, so rows form a clean left-aligned column.
+fn paint_match_line(ui: &Ui, rect: Rect, hit: &lazecode_fs::SearchHit, theme: &Theme) {
+    let p = theme.palette;
+    let raw = hit.line_text.as_str();
+    let mut start = hit.start.min(raw.len());
+    let mut end = hit.end.min(raw.len()).max(start);
+    let trimmed = raw.trim_start();
+    let removed = raw.len() - trimmed.len();
+    if start >= removed {
+        start -= removed;
+        end = end.saturating_sub(removed);
+    } else {
+        start = 0;
+        end = end.saturating_sub(removed);
+    }
+    let text = trimmed;
+    let start = start.min(text.len());
+    let end = end.min(text.len()).max(start);
+    let (before, matched, after) =
+        match (text.get(..start), text.get(start..end), text.get(end..)) {
+            (Some(before), Some(matched), Some(after)) => (before, matched, after),
+            _ => (text, "", ""),
+        };
+    let font = FontId::monospace(11.5);
+    let layout = |value: &str, color: Color32| {
+        ui.painter()
+            .layout_no_wrap(value.replace('\t', "    "), font.clone(), color)
+    };
+    let before = layout(before, p.text);
+    let matched = layout(matched, p.accent);
+    let after = layout(after, p.text);
+    let heights = before.size().y.max(matched.size().y).max(after.size().y);
+    let y = rect.center().y - heights * 0.5;
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.galley(Pos2::new(rect.left(), y), before.clone(), p.text);
+    let match_x = rect.left() + before.size().x;
+    if matched.size().x > 0.0 {
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(match_x, y), matched.size()),
+            egui::CornerRadius::same(2),
+            p.accent_soft,
+        );
+        painter.galley(Pos2::new(match_x, y), matched.clone(), p.accent);
+    }
+    let after_x = match_x + matched.size().x;
+    painter.galley(Pos2::new(after_x, y), after, p.text);
+}
 
 pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme) {
     let p = theme.palette;
@@ -32,7 +136,9 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     let esc_overlay_owns_key = rt.overlay_snapshot.had_esc_overlay();
     let state = &mut rt.search;
     let replace_open = state.replace_mode;
-    let bar_height = if replace_open { 74.0 } else { 36.0 };
+    // PyCharm's Find in Path always exposes the file mask, not only while
+    // the replace row is open.
+    let bar_height = 74.0;
     let input = Rect::from_min_size(
         Pos2::new(panel.left() + 16.0, panel.top() + 14.0),
         Vec2::new(panel.width() - 32.0, bar_height),
@@ -61,6 +167,18 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         Pos2::new(row1.left() + 32.0, row1.top() + 4.0),
         Pos2::new(row1.right() - 210.0, row1.bottom() - 4.0),
     );
+    let query_bar_rect = Rect::from_min_max(
+        row1.min,
+        Pos2::new(row1.right() - 210.0, row1.bottom()),
+    );
+    let query_bar = ui.interact(
+        query_bar_rect,
+        ui.scope_id().with("search-query-bar"),
+        Sense::click(),
+    );
+    if query_bar.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+    }
     let response = ui.put(
         field,
         TextEdit::singleline(&mut state.query)
@@ -73,6 +191,9 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             ))
             .font(FontId::proportional(13.0)),
     );
+    if query_bar.clicked() {
+        response.request_focus();
+    }
     if state.focus_requested {
         response.request_focus();
         state.focus_requested = false;
@@ -154,8 +275,9 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         state.open = false;
     }
 
-    // Row 2 (if replace_mode): Replace input + File mask + [Replace all] button
-    if replace_open {
+    // Row 2: File mask is always available (Find in Path parity); replace
+    // mode adds the replacement field and the Replace all button.
+    {
         let row2 = Rect::from_min_size(
             Pos2::new(input.left(), input.top() + 38.0),
             Vec2::new(input.width(), 32.0),
@@ -163,64 +285,73 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         ui.painter()
             .hline(input.x_range(), row2.top(), Stroke::new(1.0, p.border_soft));
 
-        let rep_field_rect = Rect::from_min_max(
-            Pos2::new(row2.left() + 14.0, row2.top() + 4.0),
-            Pos2::new(row2.left() + 240.0, row2.bottom() - 4.0),
+        if replace_open {
+            let rep_field_rect = Rect::from_min_max(
+                Pos2::new(row2.left() + 14.0, row2.top() + 4.0),
+                Pos2::new(row2.left() + 240.0, row2.bottom() - 4.0),
+            );
+            ui.put(
+                rep_field_rect,
+                TextEdit::singleline(&mut state.replacement)
+                    .frame(egui::Frame::NONE)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .hint_text(crate::tr!(model, "Replace with…", "替换为…"))
+                    .font(FontId::proportional(12.5)),
+            );
+        }
+
+        let mask_left = if replace_open {
+            row2.left() + 250.0
+        } else {
+            row2.left() + 14.0
+        };
+        let mask_right = row2.right() - if replace_open { 110.0 } else { 14.0 };
+        let mask_field_rect = Rect::from_min_max(
+            Pos2::new(mask_left, row2.top() + 4.0),
+            Pos2::new(mask_right, row2.bottom() - 4.0),
         );
         ui.put(
-            rep_field_rect,
-            TextEdit::singleline(&mut state.replacement)
-                .frame(egui::Frame::NONE)
-                .align(egui::Align2::LEFT_CENTER)
-                .hint_text(crate::tr!(model, "Replace with…", "替换为…"))
-                .font(FontId::proportional(12.5)),
-        );
-
-        let mask_field_rect = Rect::from_min_max(
-            Pos2::new(row2.left() + 250.0, row2.top() + 4.0),
-            Pos2::new(row2.right() - 110.0, row2.bottom() - 4.0),
-        );
-        let mask_resp = ui.put(
             mask_field_rect,
             TextEdit::singleline(&mut state.file_mask)
                 .frame(egui::Frame::NONE)
                 .align(egui::Align2::LEFT_CENTER)
                 .hint_text(crate::tr!(
                     model,
-                    "File mask (e.g. *.rs, *.ts)",
-                    "文件掩码 (如 *.rs)"
+                    "File mask (e.g. *.rs, *.ts, !*.d.ts)",
+                    "文件掩码 (如 *.rs, *.ts, !*.d.ts)"
                 ))
                 .font(FontId::monospace(10.5)),
         );
-        let _ = mask_resp;
 
-        let rep_all_rect = Rect::from_min_size(
-            Pos2::new(row2.right() - 98.0, row2.center().y - 11.0),
-            Vec2::new(90.0, 22.0),
-        );
-        if secondary_button(
-            ui,
-            rep_all_rect,
-            crate::tr!(model, "Replace all", "全部替换"),
-            None,
-            theme,
-        )
-        .clicked()
-        {
-            let options = lazecode_fs::SearchOptions {
-                case_sensitive: state.case_sensitive,
-                whole_word: state.whole_word,
-                regex: state.regex,
-                include: (!state.file_mask.trim().is_empty())
-                    .then(|| state.file_mask.trim().to_string()),
-                max_results: 5000,
-                ..Default::default()
-            };
-            model.queue(Command::ReplaceInFiles {
-                query: state.query.clone(),
-                replacement: state.replacement.clone(),
-                options,
-            });
+        if replace_open {
+            let rep_all_rect = Rect::from_min_size(
+                Pos2::new(row2.right() - 98.0, row2.center().y - 11.0),
+                Vec2::new(90.0, 22.0),
+            );
+            if secondary_button(
+                ui,
+                rep_all_rect,
+                crate::tr!(model, "Replace all", "全部替换"),
+                None,
+                theme,
+            )
+            .clicked()
+            {
+                let options = lazecode_fs::SearchOptions {
+                    case_sensitive: state.case_sensitive,
+                    whole_word: state.whole_word,
+                    regex: state.regex,
+                    include: (!state.file_mask.trim().is_empty())
+                        .then(|| state.file_mask.trim().to_string()),
+                    max_results: 5000,
+                    ..Default::default()
+                };
+                model.queue(Command::ReplaceInFiles {
+                    query: state.query.clone(),
+                    replacement: state.replacement.clone(),
+                    options,
+                });
+            }
         }
     }
 
@@ -247,17 +378,17 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         state.searched = false;
         state.searching = !state.query.trim().is_empty();
         state.dirty_since = Some(now);
+        state.collapsed.clear();
     }
     if state.query.trim().is_empty() {
         state.results.clear();
         state.searched = false;
         state.searching = false;
         state.dirty_since = None;
-    } else if query_owns_keys
-        && (enter_pressed
-            || state
-                .dirty_since
-                .is_some_and(|since| (now - since).max(0.0) >= 0.16))
+    } else if enter_pressed
+        || state
+            .dirty_since
+            .is_some_and(|since| (now - since).max(0.0) >= 0.16)
     {
         run(model, state);
     } else if let Some(since) = state.dirty_since {
@@ -266,15 +397,17 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             .request_repaint_after(std::time::Duration::from_millis(wait_ms as u64));
     }
     let result_area = Rect::from_min_max(
-        Pos2::new(panel.left() + 10.0, input.bottom() + 8.0),
+        Pos2::new(
+            panel.left() + 10.0,
+            input.bottom() + RESULT_HEADER_H,
+        ),
         Pos2::new(panel.right() - 10.0, panel.bottom() - 10.0),
     );
     if state.results.is_empty() {
-        let prompt_pos = Pos2::new(panel.center().x, panel.top() + 84.0);
         let (message, position) = if state.searching {
-            (crate::tr!(model, "Searching…", "正在搜索…"), prompt_pos)
+            (crate::tr!(model, "Searching…", "正在搜索…"), result_area.center())
         } else if state.searched {
-            (crate::tr!(model, "No matches", "没有匹配"), panel.center())
+            (crate::tr!(model, "No matches", "没有匹配"), result_area.center())
         } else {
             (
                 crate::tr!(
@@ -282,7 +415,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                     "Type to search across the project",
                     "输入内容以搜索项目"
                 ),
-                prompt_pos,
+                result_area.center(),
             )
         };
         ui.painter().text(
@@ -294,7 +427,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         );
     } else {
         ui.painter().text(
-            Pos2::new(panel.left() + 18.0, input.bottom() + 2.0),
+            Pos2::new(panel.left() + 18.0, input.bottom() + RESULT_HEADER_H * 0.5),
             Align2::LEFT_CENTER,
             if model.settings.language.is_zh() {
                 format!("{} 个匹配", state.results.len())
@@ -306,20 +439,25 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         );
     }
     let mut activate: Option<usize> = None;
+    let mut toggle: Option<PathBuf> = None;
     let results = state.results.clone();
+    let (rows, hit_rows, visible_hits) = result_rows(&results, &state.collapsed);
 
     // Keyboard: ↑/↓ step the matches while the query field owns the keyboard
     // (its caret keys are single-line left/right, so vertical arrows are
     // free); the selected row scrolls into view.
     let mut nav_scroll: Option<f32> = None;
-    if !results.is_empty() {
+    if !visible_hits.is_empty() {
         if let Some(mv) = crate::list_nav::panel_move(ui, query_owns_keys) {
-            let current = Some(state.selected.min(results.len() - 1));
-            if let Some(next) = crate::list_nav::stepped(current, results.len(), mv) {
-                state.selected = next;
+            let current = visible_hits
+                .iter()
+                .position(|index| *index == state.selected);
+            if let Some(next) = crate::list_nav::stepped(current, visible_hits.len(), mv) {
+                let hit = visible_hits[next];
+                state.selected = hit;
                 nav_scroll = Some(crate::list_nav::centered_scroll(
-                    next,
-                    34.0,
+                    hit_rows[hit],
+                    RESULT_ROW_H,
                     result_area.height(),
                 ));
             }
@@ -327,80 +465,154 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     }
 
     super::app_ui::region(ui, result_area, "search-results", |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
         let mut area = egui::ScrollArea::vertical()
             .id_salt("search-results-scroll")
             .auto_shrink([false, false]);
         if let Some(offset) = nav_scroll {
             area = area.vertical_scroll_offset(offset);
         }
-        area.show_rows(ui, 34.0, results.len(), |ui, range| {
-            for index in range {
-                let hit = &results[index];
-                let (row, response) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
-                if index == state.selected || response.hovered() {
-                    ui.painter().rect_filled(
-                        row,
-                        egui::CornerRadius::same(4),
-                        if index == state.selected {
-                            p.active
-                        } else {
-                            p.hover
-                        },
-                    );
-                }
-                let (icon, tone) = file_icon(hit.path.to_str().unwrap_or_default(), theme);
-                paint_icon(
-                    ui.painter(),
-                    Rect::from_center_size(
-                        Pos2::new(row.left() + 14.0, row.top() + 12.0),
-                        Vec2::splat(12.0),
-                    ),
-                    icon,
-                    tone,
+        area.show_rows(ui, RESULT_ROW_H, rows.len(), |ui, range| {
+            for row_index in range {
+                let (row, response) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), RESULT_ROW_H),
+                    Sense::click(),
                 );
-                let location = format!("{}:{}", hit.path.display(), hit.line);
-                ui.painter().text(
-                    Pos2::new(row.left() + 26.0, row.top() + 11.0),
-                    Align2::LEFT_CENTER,
-                    &location,
-                    FontId::proportional(11.5),
-                    p.text3,
-                );
-                ui.painter().text(
-                    Pos2::new(row.left() + 26.0, row.top() + 24.0),
-                    Align2::LEFT_CENTER,
-                    &hit.line_text,
-                    FontId::monospace(12.0),
-                    p.text2,
-                );
-                if response.clicked() {
-                    activate = Some(index);
+                match &rows[row_index] {
+                    ResultRow::File {
+                        path,
+                        count,
+                        collapsed,
+                    } => {
+                        if response.hovered() {
+                            ui.painter().rect_filled(
+                                row,
+                                egui::CornerRadius::same(3),
+                                p.hover,
+                            );
+                        }
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                Pos2::new(row.left() + 9.0, row.center().y),
+                                Vec2::splat(9.0),
+                            ),
+                            if *collapsed {
+                                Icon::ChevronRight
+                            } else {
+                                Icon::ChevronDown
+                            },
+                            p.text3,
+                        );
+                        let (icon, tone) = file_icon(path.to_str().unwrap_or_default(), theme);
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                Pos2::new(row.left() + 23.0, row.center().y),
+                                Vec2::splat(12.0),
+                            ),
+                            icon,
+                            tone,
+                        );
+                        text_clipped(
+                            ui.painter(),
+                            Rect::from_min_max(
+                                Pos2::new(row.left() + 33.0, row.top() + 2.0),
+                                Pos2::new(row.right() - 28.0, row.bottom() - 2.0),
+                            ),
+                            &path.display().to_string(),
+                            FontId::proportional(11.5),
+                            p.text2,
+                            Align2::LEFT_CENTER,
+                        );
+                        ui.painter().text(
+                            Pos2::new(row.right() - 8.0, row.center().y),
+                            Align2::RIGHT_CENTER,
+                            count.to_string(),
+                            FontId::monospace(10.0),
+                            p.text3,
+                        );
+                        ui.painter().hline(
+                            row.x_range(),
+                            row.bottom(),
+                            Stroke::new(1.0, p.border_soft),
+                        );
+                        if response.clicked() {
+                            toggle = Some(path.clone());
+                        }
+                    }
+                    ResultRow::Hit(index) => {
+                        let selected = *index == state.selected;
+                        if selected || response.hovered() {
+                            ui.painter().rect_filled(
+                                row,
+                                egui::CornerRadius::same(4),
+                                if selected { p.active } else { p.hover },
+                            );
+                        }
+                        let hit = &results[*index];
+                        ui.painter().text(
+                            Pos2::new(row.left() + 32.0, row.center().y),
+                            Align2::RIGHT_CENTER,
+                            hit.line.to_string(),
+                            FontId::monospace(10.0),
+                            if selected { p.text2 } else { p.text3 },
+                        );
+                        paint_match_line(
+                            ui,
+                            Rect::from_min_max(
+                                Pos2::new(row.left() + 40.0, row.top()),
+                                Pos2::new(row.right() - 8.0, row.bottom()),
+                            ),
+                            hit,
+                            theme,
+                        );
+                        if response.clicked() {
+                            activate = Some(*index);
+                        }
+                    }
                 }
             }
         });
     });
+    if let Some(path) = toggle {
+        if !state.collapsed.remove(&path) {
+            state.collapsed.insert(path);
+        }
+        let visible: Vec<usize> = results
+            .iter()
+            .enumerate()
+            .filter(|(_, hit)| !state.collapsed.contains(&hit.path))
+            .map(|(index, _)| index)
+            .collect();
+        if !visible.contains(&state.selected) {
+            state.selected = visible.first().copied().unwrap_or(0);
+        }
+    }
     if let Some(index) = activate {
         if let Some(hit) = results.get(index) {
             if let Some(active) = model.active_project {
                 let path = model.projects[active].active_root().join(&hit.path);
                 if let Ok(id) = model.open_file_in(active, path) {
-                    let _ = id;
-                    let project = &mut model.projects[active];
-                    if let Some(tab_id) = project.active_tab {
-                        if let Some(tab) = project.tab_mut_by_id(tab_id) {
-                            if let TabKind::File(file) = &mut tab.kind {
-                                file.doc.set_cursor(
-                                    lazecode_text::Cursor {
-                                        line: hit.line.saturating_sub(1),
-                                        col: 0,
-                                    },
-                                    false,
-                                );
-                                file.doc.scroll_line = hit.line.saturating_sub(6) as f32;
-                            }
+                    // Open on the matching column, not at column 0.
+                    let col = hit
+                        .line_text
+                        .get(..hit.start)
+                        .map(|prefix| prefix.chars().count())
+                        .unwrap_or(0);
+                    if let Some(tab) = model.projects[active].tab_mut_by_id(id) {
+                        if let TabKind::File(file) = &mut tab.kind {
+                            file.doc.set_cursor(
+                                lazecode_text::Cursor {
+                                    line: hit.line.saturating_sub(1),
+                                    col,
+                                },
+                                false,
+                            );
+                            file.doc.scroll_line = hit.line.saturating_sub(6) as f32;
                         }
                     }
+                    rt.set_editor_focus(id);
                 }
             }
             rt.search.open = false;
@@ -460,4 +672,59 @@ fn file_icon(path: &str, theme: &Theme) -> (Icon, Color32) {
         _ => p.text3,
     };
     (Icon::File, color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(path: &str, line: usize) -> lazecode_fs::SearchHit {
+        lazecode_fs::SearchHit {
+            path: PathBuf::from(path),
+            line,
+            start: 0,
+            end: 1,
+            line_text: "x".to_string(),
+        }
+    }
+
+    #[test]
+    fn result_rows_group_by_file_and_track_hit_rows() {
+        let hits = vec![hit("a.rs", 1), hit("b.rs", 2), hit("a.rs", 3)];
+        let (rows, hit_rows, visible) =
+            result_rows(&hits, &std::collections::HashSet::new());
+        assert_eq!(rows.len(), 5);
+        assert!(matches!(
+            &rows[0],
+            ResultRow::File { path, count, .. }
+                if path == &PathBuf::from("a.rs") && *count == 2
+        ));
+        assert!(matches!(&rows[1], ResultRow::Hit(0)));
+        assert!(matches!(&rows[2], ResultRow::Hit(2)));
+        assert!(matches!(
+            &rows[3],
+            ResultRow::File { path, count, .. }
+                if path == &PathBuf::from("b.rs") && *count == 1
+        ));
+        assert!(matches!(&rows[4], ResultRow::Hit(1)));
+        assert_eq!(hit_rows, [1, 4, 2]);
+        assert_eq!(visible, [0, 2, 1]);
+    }
+
+    #[test]
+    fn collapsed_files_keep_only_the_header_row() {
+        let hits = vec![hit("a.rs", 1), hit("b.rs", 2), hit("a.rs", 3)];
+        let mut collapsed = std::collections::HashSet::new();
+        collapsed.insert(PathBuf::from("b.rs"));
+        let (rows, hit_rows, visible) = result_rows(&hits, &collapsed);
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(
+            &rows[3],
+            ResultRow::File { collapsed: true, .. }
+        ));
+        assert_eq!(visible, [0, 2]);
+        // Hidden hits keep a placeholder row index; navigation never asks for
+        // it because `visible_hits` excludes them.
+        assert_eq!(hit_rows, [1, 0, 2]);
+    }
 }

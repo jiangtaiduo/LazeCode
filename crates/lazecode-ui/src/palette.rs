@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use egui::{Align2, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2};
 use lazecode_core::{AppModel, Command, TabKind, ToastKind};
@@ -55,6 +56,18 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         Pos2::new(input_rect.left() + 30.0, input_rect.top() + 4.0),
         Pos2::new(input_rect.right() - 70.0, input_rect.bottom() - 4.0),
     );
+    let query_bar_rect = Rect::from_min_max(
+        input_rect.min,
+        Pos2::new(input_rect.right() - 40.0, input_rect.bottom()),
+    );
+    let query_bar = ui.interact(
+        query_bar_rect,
+        ui.scope_id().with("palette-query-bar"),
+        Sense::click(),
+    );
+    if query_bar.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+    }
     let response = ui.put(
         field,
         TextEdit::singleline(&mut rt.palette.query)
@@ -67,6 +80,9 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             ))
             .font(FontId::proportional(14.0)),
     );
+    if query_bar.clicked() {
+        response.request_focus();
+    }
     if rt.palette.focus_requested {
         response.request_focus();
         rt.palette.focus_requested = false;
@@ -82,6 +98,10 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     );
 
     let items = build_items(model, &rt.palette.query);
+    if rt.palette.last_query != rt.palette.query {
+        rt.palette.last_query.clone_from(&rt.palette.query);
+        rt.palette.selected = 0;
+    }
     if items.is_empty() {
         ui.painter().text(
             Pos2::new(panel.center().x, panel.top() + 96.0),
@@ -152,7 +172,9 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                         Pos2::new(row.left() + 18.0, row.center().y),
                         Vec2::splat(15.0),
                     );
-                    if let PaletteAction::OpenFile(path) = &item.action {
+                    if let PaletteAction::OpenFile(path) | PaletteAction::OpenFileAt { path, .. } =
+                        &item.action
+                    {
                         crate::icons::paint_file(
                             ui.painter(),
                             icon_rect,
@@ -265,17 +287,312 @@ pub fn selected_index(rt: &UiRuntime) -> usize {
     rt.palette.selected
 }
 
+/// A `path:line[:col]` suffix parsed from the palette query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JumpSpec {
+    line: usize,
+    col: Option<usize>,
+}
+
+impl JumpSpec {
+    fn suffix(self) -> String {
+        match self.col {
+            Some(col) => format!("{}:{}", self.line, col),
+            None => self.line.to_string(),
+        }
+    }
+}
+
+/// Split PyCharm's `path:line[:col]` syntax (and a bare `:line` for the
+/// active editor) from the text used to match files.
+fn parse_jump_suffix(query: &str) -> (&str, Option<JumpSpec>) {
+    if let Some(rest) = query.strip_prefix(':') {
+        if let Some(spec) = parse_line_col(rest) {
+            return ("", Some(spec));
+        }
+    }
+    if let Some((head, last)) = query.rsplit_once(':') {
+        let Some(last) = parse_position(last) else {
+            return (query, None);
+        };
+        if let Some((path, middle)) = head.rsplit_once(':') {
+            if let Some(middle) = parse_position(middle) {
+                if !path.is_empty() {
+                    return (
+                        path,
+                        Some(JumpSpec {
+                            line: middle,
+                            col: Some(last),
+                        }),
+                    );
+                }
+            }
+        }
+        if !head.is_empty() {
+            return (
+                head,
+                Some(JumpSpec {
+                    line: last,
+                    col: None,
+                }),
+            );
+        }
+    }
+    (query, None)
+}
+
+fn parse_line_col(text: &str) -> Option<JumpSpec> {
+    match text.split_once(':') {
+        Some((line, col)) => Some(JumpSpec {
+            line: parse_position(line)?,
+            col: Some(parse_position(col)?),
+        }),
+        None => Some(JumpSpec {
+            line: parse_position(text)?,
+            col: None,
+        }),
+    }
+}
+
+fn parse_position(text: &str) -> Option<usize> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: usize = text.parse().ok()?;
+    (value > 0).then_some(value)
+}
+
+/// Case-insensitive, PyCharm-like file ranking: exact path, path suffix,
+/// exact name, name substring, path substring, then fuzzy subsequences.
+fn file_match_score(path: &str, query: &str) -> Option<i32> {
+    let query = normalize_query(query);
+    if query.is_empty() {
+        return Some(0);
+    }
+    let path = path.replace('\\', "/").to_lowercase();
+    let name = path.rsplit('/').next().unwrap_or(&path);
+    if path == query {
+        return Some(1000);
+    }
+    let mut best = 0;
+    if let Some(prefix) = path.strip_suffix(&query) {
+        best = best.max(if prefix.is_empty() || prefix.ends_with('/') {
+            900
+        } else {
+            860
+        });
+    }
+    if name == query {
+        best = best.max(830);
+    }
+    if name.contains(&query) {
+        best = best.max(760 - (name.len().min(100) as i32) / 10);
+    }
+    if path.contains(&query) {
+        best = best.max(640);
+    }
+    if query.chars().count() >= 2 {
+        if let Some(quality) = subsequence_quality(name, &query) {
+            best = best.max(300 + quality);
+        }
+        if let Some(quality) = subsequence_quality(&path, &query) {
+            best = best.max(200 + quality);
+        }
+    }
+    (best > 0).then_some(best)
+}
+
+fn normalize_query(query: &str) -> String {
+    let mut text = query.trim().replace('\\', "/").to_lowercase();
+    while let Some(rest) = text.strip_prefix("./") {
+        text = rest.to_string();
+    }
+    while text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    text
+}
+
+fn subsequence_quality(target: &str, needle: &str) -> Option<i32> {
+    let mut cursor = 0usize;
+    let mut skipped = 0usize;
+    for wanted in needle.chars() {
+        let mut found = None;
+        for (offset, ch) in target[cursor..].char_indices() {
+            if ch == wanted {
+                found = Some(cursor + offset + ch.len_utf8());
+                break;
+            }
+            skipped += 1;
+        }
+        cursor = found?;
+    }
+    Some(100 - skipped.min(100) as i32)
+}
+
+fn display_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .ok()
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Resolve a project-relative path that exists on disk but may be missing
+/// from a truncated/lazy tree. Absolute paths and `..` traversal are refused.
+fn relative_existing_file(root: &Path, text: &str) -> Option<PathBuf> {
+    if text.is_empty() {
+        return None;
+    }
+    let rel = Path::new(text);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let path = root.join(rel);
+    path.is_file().then_some(path)
+}
+
+fn active_file_path(model: &AppModel) -> Option<PathBuf> {
+    let project = model.active_project()?;
+    let tab = project.tab_by_id(project.active_tab?)?;
+    match &tab.kind {
+        TabKind::File(file) => Some(file.doc.path.clone()),
+        _ => None,
+    }
+}
+
+/// A file result: score, absolute path, display path, file name.
+type FileMatch = (i32, PathBuf, String, String);
+
+/// Open tabs, recent files, then the project tree. Matches are ranked before
+/// truncation so a good match is never lost to walk order (the old
+/// implementation stopped after the first 30 hits).
+fn collect_file_items(model: &AppModel, query: &str) -> Vec<FileMatch> {
+    let Some(project) = model.active_project() else {
+        return Vec::new();
+    };
+    let root = project.active_root();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut out: Vec<FileMatch> = Vec::new();
+    for tab in project.active_worktree_tabs() {
+        if let TabKind::File(file) = &tab.kind {
+            let path = file.doc.path.clone();
+            let display = display_path(root, &path);
+            if let Some(score) = file_match_score(&display, query) {
+                if seen.insert(path.clone()) {
+                    out.push((score + 5, path, display, file.doc.title()));
+                }
+            }
+        }
+    }
+    for path in &model.recent_files {
+        let display = display_path(root, path);
+        if let Some(score) = file_match_score(&display, query) {
+            if seen.insert(path.clone()) {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                out.push((score, path.clone(), display, name));
+            }
+        }
+    }
+    if !query.is_empty() {
+        collect_tree_matches(
+            &project.active_tree().nodes,
+            root,
+            query,
+            &mut seen,
+            &mut out,
+        );
+    }
+    out.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.2.len().cmp(&b.2.len()))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    out.truncate(100);
+    out
+}
+
+fn collect_tree_matches(
+    nodes: &[lazecode_fs::tree::TreeNode],
+    root: &Path,
+    query: &str,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<FileMatch>,
+) {
+    for node in nodes {
+        match node.kind {
+            lazecode_fs::tree::NodeKind::File => {
+                let display = node.path.to_string_lossy();
+                if let Some(score) = file_match_score(&display, query) {
+                    let path = root.join(&node.path);
+                    if seen.insert(path.clone()) {
+                        out.push((score, path, display.into_owned(), node.name.clone()));
+                    }
+                }
+            }
+            lazecode_fs::tree::NodeKind::Folder => {
+                collect_tree_matches(&node.children, root, query, seen, out);
+            }
+        }
+    }
+}
+
 fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
-    let query = query.trim().to_lowercase();
+    let raw = query.trim();
+    let (mut search, mut jump) = parse_jump_suffix(raw);
+    if let Some(spec) = jump {
+        if search.is_empty() {
+            // A bare `:line` targets the active editor. PyCharm shows only the
+            // line tab here; listing every command would bury the jump.
+            let mut items = Vec::new();
+            if let Some(path) = active_file_path(model) {
+                let root = model
+                    .active_project()
+                    .map(|project| project.active_root())
+                    .unwrap_or_else(|| Path::new(""));
+                items.push(PaletteItem {
+                    icon: Icon::Search,
+                    title: format!(
+                        "{} {}",
+                        crate::tr!(model, "Go to line", "跳转到行"),
+                        spec.suffix()
+                    ),
+                    subtitle: display_path(root, &path),
+                    shortcut: None,
+                    action: PaletteAction::OpenFileAt {
+                        path,
+                        line: spec.line,
+                        col: spec.col,
+                    },
+                });
+            }
+            return items;
+        }
+    }
+    // PyCharm uses `?` to restrict Search Everywhere to actions.
+    let actions_only = search.starts_with('?');
+    if actions_only {
+        search = search[1..].trim_start();
+    }
+    let mut query = search.to_lowercase();
     let single_mode = model
         .active_project()
         .is_some_and(|project| project.is_single_file);
     let mut items: Vec<PaletteItem> = Vec::new();
     let mut action =
         |icon, title: &str, subtitle: &str, shortcut: Option<&str>, action: PaletteAction| {
-            let matches = query.is_empty()
-                || title.to_lowercase().contains(&query)
-                || subtitle.to_lowercase().contains(&query);
+            // Descriptions are display-only. Matching them made unrelated
+            // commands ("Settings" for "terminal", "Stashes…" for "apply")
+            // outrank the file results the user was actually typing.
+            let matches = query.is_empty() || title.to_lowercase().contains(&query);
             if matches {
                 items.push(PaletteItem {
                     icon,
@@ -662,111 +979,126 @@ fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
         None,
         PaletteAction::About,
     );
+    drop(action);
 
-    for (index, project) in model.projects.iter().enumerate() {
-        let matches = query.is_empty()
-            || project.name.to_lowercase().contains(&query)
-            || project
-                .root
-                .to_string_lossy()
-                .to_lowercase()
-                .contains(&query);
-        if matches {
-            items.push(PaletteItem {
-                icon: Icon::Worktree,
-                title: if model.settings.language.is_zh() {
-                    format!("切换到 {}", project.name)
-                } else {
-                    format!("Switch to {}", project.name)
-                },
-                subtitle: project.root.display().to_string(),
-                // 不再显示 ⌘1..⌘5 假提示：⌘1-4 现在是顶栏工具的真实键位，
-                // 面板内切项目没有全局快捷键。
-                shortcut: None,
-                action: PaletteAction::SwitchProject(index),
-            });
-        }
-    }
-
-    // Worktrees of the active project (skip the already-open main entry).
-    if let Some((project_index, project)) = model
-        .active_project
-        .and_then(|index| model.projects.get(index).map(|project| (index, project)))
-    {
-        for worktree in &project.worktrees {
-            if worktree.is_main {
-                continue;
-            }
-            let title_label = if model.settings.language.is_zh() {
-                format!("切换工作树 {}", worktree.name)
-            } else {
-                format!("Switch worktree {}", worktree.name)
-            };
+    if !actions_only {
+        for (index, project) in model.projects.iter().enumerate() {
             let matches = query.is_empty()
-                || worktree.name.to_lowercase().contains(&query)
-                || worktree
-                    .path
+                || project.name.to_lowercase().contains(&query)
+                || project
+                    .root
                     .to_string_lossy()
                     .to_lowercase()
                     .contains(&query);
             if matches {
                 items.push(PaletteItem {
                     icon: Icon::Worktree,
-                    title: title_label,
-                    subtitle: worktree.path.display().to_string(),
-                    shortcut: None,
-                    action: PaletteAction::SwitchWorktree {
-                        project: project_index,
-                        name: worktree.name.clone(),
+                    title: if model.settings.language.is_zh() {
+                        format!("切换到 {}", project.name)
+                    } else {
+                        format!("Switch to {}", project.name)
                     },
+                    subtitle: project.root.display().to_string(),
+                    // 不再显示 ⌘1..⌘5 假提示：⌘1-4 现在是顶栏工具的真实键位，
+                    // 面板内切项目没有全局快捷键。
+                    shortcut: None,
+                    action: PaletteAction::SwitchProject(index),
                 });
+            }
+        }
+
+        // Worktrees of the active project (skip the already-open main entry).
+        if let Some((project_index, project)) = model
+            .active_project
+            .and_then(|index| model.projects.get(index).map(|project| (index, project)))
+        {
+            for worktree in &project.worktrees {
+                if worktree.is_main {
+                    continue;
+                }
+                let title_label = if model.settings.language.is_zh() {
+                    format!("切换工作树 {}", worktree.name)
+                } else {
+                    format!("Switch worktree {}", worktree.name)
+                };
+                let matches = query.is_empty()
+                    || worktree.name.to_lowercase().contains(&query)
+                    || worktree
+                        .path
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&query);
+                if matches {
+                    items.push(PaletteItem {
+                        icon: Icon::Worktree,
+                        title: title_label,
+                        subtitle: worktree.path.display().to_string(),
+                        shortcut: None,
+                        action: PaletteAction::SwitchWorktree {
+                            project: project_index,
+                            name: worktree.name.clone(),
+                        },
+                    });
+                }
             }
         }
     }
 
-    if let Some(project) = model.active_project() {
-        for tab in project.active_worktree_tabs() {
-            if let TabKind::File(file) = &tab.kind {
-                let name = file.doc.title();
-                let path = file.doc.path.display().to_string();
-                if query.is_empty()
-                    || name.to_lowercase().contains(&query)
-                    || path.to_lowercase().contains(&query)
-                {
-                    items.push(PaletteItem {
-                        icon: Icon::File,
-                        title: name,
-                        subtitle: path,
-                        shortcut: None,
-                        action: PaletteAction::OpenFile(file.doc.path.clone()),
-                    });
-                }
+    // If stripping the `:line` suffix leaves nothing that matches a file, the
+    // colon may belong to a real file name; retry the literal query.
+    let mut files = if actions_only {
+        Vec::new()
+    } else {
+        collect_file_items(model, &query)
+    };
+    if !actions_only && jump.is_some() && files.is_empty() {
+        // A truncated/lazy file tree must not hide an explicitly typed path;
+        // PyCharm resolves it through its index.
+        if let Some(project) = model.active_project() {
+            if let Some(path) = relative_existing_file(project.active_root(), search) {
+                let display = display_path(project.active_root(), &path);
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                files.push((1000, path, display, name));
             }
         }
-        if !query.is_empty() {
-            let mut files = Vec::new();
-            flatten_files(&project.active_tree().nodes, &mut files);
-            let mut matches = 0;
-            for path in files {
-                let path_text = path.to_string_lossy();
-                if path_text.to_lowercase().contains(&query) {
-                    items.push(PaletteItem {
-                        icon: Icon::File,
-                        title: path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        subtitle: path_text.into_owned(),
-                        shortcut: None,
-                        action: PaletteAction::OpenFile(project.active_root().join(&path)),
-                    });
-                    matches += 1;
-                    if matches >= 30 {
-                        break;
-                    }
-                }
-            }
-        }
+    }
+    if !actions_only && jump.is_some() && files.is_empty() {
+        search = raw;
+        jump = None;
+        query = search.to_lowercase();
+        files = collect_file_items(model, &query);
+    }
+    for (_, path, display, name) in files {
+        let action = match jump {
+            Some(spec) => PaletteAction::OpenFileAt {
+                path,
+                line: spec.line,
+                col: spec.col,
+            },
+            None => PaletteAction::OpenFile(path),
+        };
+        let subtitle = match jump {
+            Some(spec) => format!("{}:{}", display, spec.suffix()),
+            None => display,
+        };
+        items.push(PaletteItem {
+            icon: Icon::File,
+            title: name,
+            subtitle,
+            shortcut: None,
+            action,
+        });
+    }
+    if jump.is_some() {
+        // A location query must open the file on Enter; a command whose name
+        // happens to contain the same text must not win the first row.
+        items.sort_by_key(|item| !matches!(&item.action, PaletteAction::OpenFileAt { .. }));
+    } else if raw.is_empty() {
+        // PyCharm opens with recent files above the command catalog.
+        items.sort_by_key(|item| !matches!(&item.action, PaletteAction::OpenFile(_)));
     }
     if single_mode {
         items.retain(|item| {
@@ -791,15 +1123,6 @@ fn build_items(model: &AppModel, query: &str) -> Vec<PaletteItem> {
     items
 }
 
-fn flatten_files(nodes: &[lazecode_fs::tree::TreeNode], out: &mut Vec<PathBuf>) {
-    for node in nodes {
-        match node.kind {
-            lazecode_fs::tree::NodeKind::File => out.push(node.path.clone()),
-            lazecode_fs::tree::NodeKind::Folder => flatten_files(&node.children, out),
-        }
-    }
-}
-
 fn execute(action: PaletteAction, ctx: &egui::Context, model: &mut AppModel, rt: &mut UiRuntime) {
     model.ui.command_palette_open = false;
     match action {
@@ -809,6 +1132,29 @@ fn execute(action: PaletteAction, ctx: &egui::Context, model: &mut AppModel, rt:
                     Ok(id) => rt.set_editor_focus(id),
                     Err(err) => model.toast(err, ToastKind::Error),
                 }
+            }
+        }
+        PaletteAction::OpenFileAt { path, line, col } => {
+            let Some(index) = model.active_project else {
+                return;
+            };
+            match model.open_file_in(index, path) {
+                Ok(id) => {
+                    if let Some(tab) = model.projects[index].tab_mut_by_id(id) {
+                        if let TabKind::File(file) = &mut tab.kind {
+                            file.doc.set_cursor(
+                                lazecode_text::Cursor {
+                                    line: line.saturating_sub(1),
+                                    col: col.unwrap_or(1).saturating_sub(1),
+                                },
+                                false,
+                            );
+                            file.doc.scroll_line = line.saturating_sub(6) as f32;
+                        }
+                    }
+                    rt.set_editor_focus(id);
+                }
+                Err(err) => model.toast(err, ToastKind::Error),
             }
         }
         PaletteAction::ToggleSidebar => model.ui.sidebar_visible = !model.ui.sidebar_visible,
@@ -1080,5 +1426,146 @@ fn execute(action: PaletteAction, ctx: &egui::Context, model: &mut AppModel, rt:
             rt.request_quit_probe(model);
             model.ui.command_palette_open = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use lazecode_core::{AppModel, LspManager, ProjectState, Settings, UiState};
+
+    use super::{
+        build_items, file_match_score, parse_jump_suffix, relative_existing_file, JumpSpec,
+        PaletteAction,
+    };
+
+    #[test]
+    fn jumps_parse_line_and_column_suffixes() {
+        assert_eq!(
+            parse_jump_suffix("web/src/api/expert.ts:24"),
+            (
+                "web/src/api/expert.ts",
+                Some(JumpSpec {
+                    line: 24,
+                    col: None
+                })
+            )
+        );
+        assert_eq!(
+            parse_jump_suffix("web/src/api/expert.ts:24:7"),
+            (
+                "web/src/api/expert.ts",
+                Some(JumpSpec {
+                    line: 24,
+                    col: Some(7)
+                })
+            )
+        );
+        assert_eq!(
+            parse_jump_suffix(":24"),
+            (
+                "",
+                Some(JumpSpec {
+                    line: 24,
+                    col: None
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn non_numeric_colons_stay_in_the_path() {
+        assert_eq!(parse_jump_suffix("expert.ts"), ("expert.ts", None));
+        assert_eq!(parse_jump_suffix("file:name"), ("file:name", None));
+        assert_eq!(parse_jump_suffix("file:0"), ("file:0", None));
+    }
+
+    #[test]
+    fn exact_path_and_suffix_outrank_loose_matches() {
+        let exact = file_match_score("web/src/api/expert.ts", "web/src/api/expert.ts").unwrap();
+        let suffix =
+            file_match_score("apps/web/src/api/expert.ts", "web/src/api/expert.ts").unwrap();
+        let loose = file_match_score("web/src/api/expert.ts.bak", "expert").unwrap();
+        assert!(exact > suffix, "{exact} must outrank {suffix}");
+        assert!(suffix > loose, "{suffix} must outrank {loose}");
+    }
+
+    #[test]
+    fn direct_path_lookup_rejects_traversal() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(relative_existing_file(root, "Cargo.toml").is_some());
+        assert!(relative_existing_file(root, "does-not-exist.txt").is_none());
+        assert!(relative_existing_file(root, "../lazecode-fs/Cargo.toml").is_none());
+        assert!(relative_existing_file(root, "/etc/passwd").is_none());
+    }
+
+    #[test]
+    fn file_results_outrank_descriptions_and_jumps_resolve() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "lazecode-palette-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("web/src/api")).unwrap();
+        std::fs::write(root.join("web/src/api/expert.ts"), "one\ntwo\n").unwrap();
+        std::fs::write(root.join("terminal.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("apply.rs"), "fn apply() {}\n").unwrap();
+
+        let settings = Settings::default();
+        let project = ProjectState::open(root.clone(), &settings, None).expect("open project");
+        let model = AppModel {
+            settings,
+            projects: vec![project],
+            active_project: Some(0),
+            ui: UiState::default(),
+            toasts: Vec::new(),
+            recent: Vec::new(),
+            recent_files: Vec::new(),
+            commands: Vec::new(),
+            notifier: None,
+            lsp: LspManager::new(false, None),
+            should_quit: false,
+            version: "test",
+            favorite_branches: Default::default(),
+            git_cmd_log: Vec::new(),
+        };
+
+        let items = build_items(&model, "web/src/api/expert.ts:24");
+        match &items.first().expect("location result").action {
+            PaletteAction::OpenFileAt { path, line, col } => {
+                assert_eq!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("expert.ts")
+                );
+                assert_eq!((*line, *col), (24, None));
+            }
+            other => panic!("expected OpenFileAt, got {other:?}"),
+        }
+
+        // `terminal` and `apply` appear only in command descriptions; those
+        // must not push the matching files off the first row.
+        for query in ["terminal", "apply"] {
+            let items = build_items(&model, query);
+            assert!(
+                matches!(
+                    &items.first().expect("file result").action,
+                    PaletteAction::OpenFile(_)
+                ),
+                "{query} must rank a file first"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fuzzy_matching_accepts_camel_and_subsequences() {
+        assert!(file_match_score("web/src/api/expert.ts", "expert").is_some());
+        assert!(file_match_score("web/src/api/expert.ts", "wsaet").is_some());
+        assert!(file_match_score("web/src/api/expert.ts", "expert.py").is_none());
     }
 }

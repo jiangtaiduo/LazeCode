@@ -63,8 +63,18 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     let painter = ui.painter().clone();
     let cy = rect.center().y;
 
-    // Empty titlebar surface drags the window; traffic lights own 78px.
-    let drag_rect = Rect::from_min_max(Pos2::new(rect.left() + 78.0, rect.top()), rect.max);
+    // Traffic lights live in the leading 78pt of a decorated macOS window.
+    // Fullscreen hides them, so the custom titlebar starts at the window edge
+    // instead of leaving a dead strip.
+    let fullscreen = ui.input(|input| {
+        let viewport = input.viewport();
+        viewport.fullscreen.unwrap_or(false)
+    });
+    let leading = if fullscreen { 10.0 } else { 78.0 };
+
+    // Empty titlebar surface drags the window; outside fullscreen the traffic
+    // lights occupy the leading strip.
+    let drag_rect = Rect::from_min_max(Pos2::new(rect.left() + leading, rect.top()), rect.max);
     let drag = ui.interact(
         drag_rect,
         ui.scope_id().with("title-drag"),
@@ -81,7 +91,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         );
     }
 
-    let mut x = rect.left() + 78.0;
+    let mut x = rect.left() + leading;
 
     // App mark → Command Palette (omitted in Cupertino centered Omni-bar mode
     // where the central Spotlight capsule fulfills the command trigger cleanly).

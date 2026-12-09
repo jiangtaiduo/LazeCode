@@ -8,7 +8,8 @@ pub struct SearchOptions {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub regex: bool,
-    /// Optional glob restricting the file name (e.g. `*.rs`).
+    /// Optional file mask: comma/semicolon-separated globs, `!` excludes
+    /// (`*.ts,*.tsx,!*.d.ts`).
     pub include: Option<String>,
     pub max_results: usize,
     pub max_file_bytes: u64,
@@ -75,18 +76,67 @@ fn search_matcher(query: &str, options: &SearchOptions) -> Result<regex::Regex, 
         .map_err(|err| FsError::Pattern(err.to_string()))
 }
 
-fn include_matcher(options: &SearchOptions) -> Result<Option<globset::GlobMatcher>, FsError> {
-    match &options.include {
-        Some(glob) if !glob.trim().is_empty() => {
-            let glob = glob.trim();
-            Ok(Some(
-                globset::Glob::new(glob)
-                    .map_err(|err| FsError::Pattern(err.to_string()))?
-                    .compile_matcher(),
-            ))
+/// A file-mask filter. PyCharm accepts comma-separated globs and `!` for
+/// exclusions (`*.ts,*.tsx,!*.d.ts`).
+struct IncludeFilter {
+    include: Option<globset::GlobSet>,
+    exclude: globset::GlobSet,
+}
+
+impl IncludeFilter {
+    fn is_match(&self, name: &str) -> bool {
+        if self.exclude.is_match(name) {
+            return false;
         }
-        _ => Ok(None),
+        self.include
+            .as_ref()
+            .map_or(true, |matcher| matcher.is_match(name))
     }
+}
+
+fn include_matcher(options: &SearchOptions) -> Result<Option<IncludeFilter>, FsError> {
+    let Some(spec) = options
+        .include
+        .as_deref()
+        .filter(|spec| !spec.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let mut include = globset::GlobSetBuilder::new();
+    let mut exclude = globset::GlobSetBuilder::new();
+    let mut has_include = false;
+    for pattern in spec
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+    {
+        if let Some(pattern) = pattern.strip_prefix('!') {
+            let pattern = pattern.trim();
+            if pattern.is_empty() {
+                continue;
+            }
+            let glob =
+                globset::Glob::new(pattern).map_err(|err| FsError::Pattern(err.to_string()))?;
+            exclude.add(glob);
+        } else {
+            let glob =
+                globset::Glob::new(pattern).map_err(|err| FsError::Pattern(err.to_string()))?;
+            include.add(glob);
+            has_include = true;
+        }
+    }
+    Ok(Some(IncludeFilter {
+        include: has_include
+            .then(|| {
+                include
+                    .build()
+                    .map_err(|err| FsError::Pattern(err.to_string()))
+            })
+            .transpose()?,
+        exclude: exclude
+            .build()
+            .map_err(|err| FsError::Pattern(err.to_string()))?,
+    }))
 }
 
 struct CandidateFile {
@@ -285,6 +335,25 @@ mod tests {
         assert_eq!(hits[0].path, PathBuf::from("a.rs"));
         assert_eq!(hits[0].line, 1);
         assert_eq!(&hits[0].line_text[hits[0].start..hits[0].end], "main");
+    }
+
+    #[test]
+    fn include_mask_supports_lists_and_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.ts", "b.tsx", "c.ts"] {
+            std::fs::write(dir.path().join(name), "needle\n").unwrap();
+        }
+        let options = SearchOptions {
+            include: Some("*.ts, *.tsx, !c.ts".into()),
+            ..Default::default()
+        };
+        let mut paths: Vec<_> = search_in_files(dir.path(), "needle", &options, None)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        paths.sort();
+        assert_eq!(paths, [PathBuf::from("a.ts"), PathBuf::from("b.tsx")]);
     }
 
     #[test]

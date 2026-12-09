@@ -613,7 +613,18 @@ pub(super) fn draw_tree_context_menu(
                 }
             }
             107 => {
-                model.queue(Command::ReloadTree);
+                let settings = model.settings.clone();
+                let small = model.projects.get(project_idx).is_some_and(|project| {
+                    let tree = project.active_tree();
+                    !tree.truncated && tree.file_count <= 4_000
+                });
+                if small {
+                    if let Some(project) = model.projects.get_mut(project_idx) {
+                        project.reload_tree(&settings);
+                    }
+                } else {
+                    model.queue(Command::ReloadTree);
+                }
                 model.queue(Command::ReloadGit);
             }
             210 => {

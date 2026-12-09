@@ -581,9 +581,14 @@ pub fn scrollbar(
         return false;
     }
     let max_offset = (content_height - viewport_height).max(1.0);
+    // A surface can be squeezed below the minimum thumb height while the
+    // window is resized (the terminal dock can leave the editor a sliver).
+    // `clamp(24.0, track.height())` then panics with min > max — inside the
+    // AppKit event callback that panic cannot unwind and aborts the app.
+    let track_h = track.height().max(0.0);
     let thumb_height =
-        (viewport_height / content_height * track.height()).clamp(24.0, track.height());
-    let travel = track.height() - thumb_height;
+        (viewport_height / content_height * track_h).clamp(24.0_f32.min(track_h), track_h);
+    let travel = (track_h - thumb_height).max(0.0);
     let t = ((*offset) / max_offset).clamp(0.0, 1.0);
     let thumb = Rect::from_min_size(
         Pos2::new(track.min.x + 2.0, track.min.y + travel * t),
@@ -602,7 +607,7 @@ pub fn scrollbar(
     };
     ui.painter()
         .rect_filled(thumb, egui::CornerRadius::same(4), color);
-    if response.dragged() {
+    if response.dragged() && travel > 0.0 {
         let delta = response.drag_delta().y;
         *offset = (*offset + delta / travel * max_offset).clamp(0.0, max_offset);
         true

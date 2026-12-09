@@ -1522,3 +1522,38 @@ fn cmd3_shortcut_focuses_terminal_and_empty_worktree_queues_new_terminal() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scrollbar_handles_tracks_shorter_than_the_thumb_minimum() {
+    // Resizing the window can squeeze a scrollable surface (the editor left
+    // above a tall terminal dock) below the 24 px thumb minimum. The old
+    // `clamp(24.0, track.height())` panicked with `min > max` inside the
+    // AppKit event callback, where unwinding is forbidden, and aborted the
+    // process. The thumb must clamp to the track instead.
+    let theme = lazecode_ui::theme::Theme::for_settings(&Settings::default());
+    let ctx = egui::Context::default();
+    for height in [0.0_f32, 6.0, 21.199_219, 23.9, 24.0, 120.0] {
+        let mut offset = 0.0;
+        let mut dragged = None;
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let track = Rect::from_min_size(Pos2::new(190.0, 0.0), vec2(8.0, height));
+                dragged = Some(lazecode_ui::widgets::scrollbar(
+                    ui,
+                    track,
+                    500.0,
+                    100.0,
+                    &mut offset,
+                    &theme,
+                ));
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(dragged, Some(false), "track {height}");
+        assert_eq!(offset, 0.0, "track {height}");
+    }
+}

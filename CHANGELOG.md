@@ -6,6 +6,18 @@ All notable changes to LazeCode are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-09
+
+### Fixed
+
+- Resizing the window no longer aborts the app when a scrollable surface is
+  squeezed below the scrollbar thumb minimum. The thumb height was computed as
+  `clamp(24.0, track.height())`, which panics with `min > max` once the editor
+  above an open terminal dock shrinks under 24 px; the panic crosses the AppKit
+  event callback, cannot unwind, and terminates the process. The thumb now
+  clamps to the track, and a full-height thumb no longer divides by a zero
+  drag range.
+
 ## [0.5.0] - 2026-12-08
 
 ### Added

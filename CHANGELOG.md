@@ -6,6 +6,15 @@ All notable changes to LazeCode are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3] - 2026-12-10
+
+### Fixed
+
+- Terminal: kitty image chips keep their preview after scrolling out of the hot
+  grid, retry pixels that land a frame after their placeholder cells instead of
+  writing the chip off, and size the first frame from the pane's real cell metrics
+  instead of a stale 1x1 default that painted chips half-width and squashed.
+
 ## [0.5.2] - 2026-12-10
 
 ### Added

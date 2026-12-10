@@ -522,9 +522,30 @@ pub fn write_atomic_locked(path: &Path, bytes: &[u8]) -> Result<()> {
     lock_result
 }
 
+/// Trash backend used by the editor.
+///
+/// macOS defaults to driving Finder through AppleScript. That route can trigger
+/// a Finder authorization/password prompt (or fail with "you do not have
+/// permission to access some items") even though the editor itself can write
+/// the files. `NSFileManager` trashes the same items in-process, without
+/// involving Finder or its automation permissions.
+fn trash_context() -> trash::TrashContext {
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut context = trash::TrashContext::new();
+        context.set_delete_method(DeleteMethod::NsFileManager);
+        context
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        trash::TrashContext::new()
+    }
+}
+
 /// Move a file or directory to the system trash; failures surface verbatim.
 pub fn move_to_trash(path: &Path) -> Result<()> {
-    trash::delete(path).map_err(|err| FsError::Write {
+    trash_context().delete(path).map_err(|err| FsError::Write {
         path: path.to_path_buf(),
         source: std::io::Error::other(err.to_string()),
     })
@@ -566,6 +587,16 @@ fn move_all_to_trash_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_trash_avoids_finder_authorization() {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        assert!(matches!(
+            trash_context().delete_method(),
+            DeleteMethod::NsFileManager
+        ));
+    }
 
     #[test]
     fn trash_reports_per_path_outcomes_when_one_fails() {

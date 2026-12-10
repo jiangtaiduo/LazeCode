@@ -2710,9 +2710,11 @@ mod tests {
     fn pull_branch_update_branches_and_delete_branches_execute_end_to_end() {
         let bare = tempfile::tempdir().unwrap();
         let bare_path = bare.path().join("upstream.git");
+        // The bare remote's HEAD must name the branch the test pushes,
+        // whatever `init.defaultBranch` the host git ships with.
         git_ok(
             bare.path(),
-            &["init", "--bare", bare_path.to_str().unwrap()],
+            &["init", "--bare", "-b", "main", bare_path.to_str().unwrap()],
         );
 
         let (seed, seed_remote) = temp_repo("pull-update-del-seed");

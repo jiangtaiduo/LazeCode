@@ -304,9 +304,11 @@ fn push_rejects_option_like_remote_names() {
 fn pull_branch_rebase_and_merge_work_without_upstream_configured() {
     let bare = tempfile::tempdir().unwrap();
     let bare_path = bare.path().join("upstream.git");
+    // The bare remote's HEAD must name the branch the tests push, whatever
+    // `init.defaultBranch` the host git ships with.
     git(
         bare.path(),
-        &["init", "--bare", bare_path.to_str().unwrap()],
+        &["init", "--bare", "-b", "main", bare_path.to_str().unwrap()],
     );
 
     let seed = tempfile::tempdir().unwrap();
@@ -366,9 +368,11 @@ fn pull_branch_rebase_and_merge_work_without_upstream_configured() {
 fn update_branch_fast_forwards_non_current_and_blocks_linked_worktree() {
     let bare = tempfile::tempdir().unwrap();
     let bare_path = bare.path().join("upstream.git");
+    // The bare remote's HEAD must name the branch the tests push, whatever
+    // `init.defaultBranch` the host git ships with.
     git(
         bare.path(),
-        &["init", "--bare", bare_path.to_str().unwrap()],
+        &["init", "--bare", "-b", "main", bare_path.to_str().unwrap()],
     );
 
     let seed = tempfile::tempdir().unwrap();
@@ -443,9 +447,11 @@ fn update_branch_fast_forwards_non_current_and_blocks_linked_worktree() {
 fn delete_remote_branch_handles_slash_branch_name() {
     let bare = tempfile::tempdir().unwrap();
     let bare_path = bare.path().join("upstream.git");
+    // The bare remote's HEAD must name the branch the tests push, whatever
+    // `init.defaultBranch` the host git ships with.
     git(
         bare.path(),
-        &["init", "--bare", bare_path.to_str().unwrap()],
+        &["init", "--bare", "-b", "main", bare_path.to_str().unwrap()],
     );
 
     let seed = tempfile::tempdir().unwrap();

@@ -60,8 +60,9 @@ cherry-pick 状态、不支持的 index 扩展，以及工作区之外的路径�
 
 `cargo build -p lazecode-app` 构建二进制。
 `./scripts/build-app.sh` 使用 `packaging/macos/Info.plist` 与应用图标生成
-`dist/LazeCode.app`。Release CI 在 `macos-15` 上构建并签名；公证与自动更新
-尚未实现。
+`dist/LazeCode.app`。Release CI 在 `macos-15` 上构建：配置 Apple 凭据时用
+Developer ID 签名、公证并核对提交的更新包与该构建逐字节一致；未配置时发布
+ad-hoc 签名版本，更新载荷由签名清单 `latest.json`（Ed25519 + SHA-256）认证。
 
 长期设计基线见 [`design/architecture.md`](design/architecture.md)；已实现能力
 矩阵与明确的未实现项见 [`implementation-status.md`](implementation-status.md)。

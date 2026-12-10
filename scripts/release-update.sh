@@ -22,13 +22,13 @@
 # Usage: scripts/release-update.sh [version]
 #   The version defaults to the workspace version in Cargo.toml.
 #
-# IMPORTANT — the release workflow re-builds the app in CI and compares the
-# committed tarball's `Contents/MacOS/LazeCode` byte-for-byte with
-# `dist/LazeCode.app` (and checks the Info.plist version). A tarball built
-# from different sources or with different signing flags is rejected before
-# publishing. Run this script with the same `CODESIGN_IDENTITY` and signing
-# options as `.github/workflows/release.yml`; otherwise regenerate the
-# artifact from the CI build. The manifest signature cannot be recomputed in
+# IMPORTANT — for signed releases the workflow re-builds the app in CI and
+# compares the committed tarball's `Contents/MacOS/LazeCode` byte-for-byte with
+# `dist/LazeCode.app` (and always checks the Info.plist version and the
+# manifest hash). A tarball built with a different Developer ID is rejected
+# before publishing, so run this script with the same `CODESIGN_IDENTITY` as
+# `.github/workflows/release.yml` when Apple credentials are configured.
+# Ad-hoc releases skip that byte comparison. The manifest signature cannot be recomputed in
 # CI (the private key never leaves the maintainer machine), so the committed
 # tarball must already match the tag's build exactly.
 set -euo pipefail

@@ -388,9 +388,9 @@ test against real `rust-analyzer`
 ### Packaging
 
 - `scripts/build-app.sh` builds `dist/LazeCode.app` (Info.plist stamped with
-  the workspace version). Local builds are ad-hoc signed; release CI requires a
-  Developer ID certificate, fails closed on signing errors, and notarizes/stables
-  when Apple notarization secrets are set. Crash reporting is not implemented,
+  the workspace version). Local builds are ad-hoc signed; release CI publishes
+  an ad-hoc build without Apple credentials, and with a Developer ID certificate
+  it signs, notarizes/staples, and fails closed on signing errors. Crash reporting is not implemented,
   and only `aarch64` artifacts are published.
 
 ## 2. Crate map

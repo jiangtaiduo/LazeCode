@@ -59,9 +59,10 @@ Build a launchable app bundle:
 ./scripts/build-dmg.sh          # dist/LazeCode_<version>_<arch>.dmg
 ```
 
-Local bundles are ad-hoc signed. Release CI requires a Developer ID identity
-and certificate secret, signs the bundle, and notarizes/staples it when the
-Apple notarization secrets are configured; signing failures abort the release.
+Local bundles are ad-hoc signed, and release CI publishes an ad-hoc signed
+build when no Apple credentials are configured. Adding a Developer ID identity
+and certificate secret upgrades the release to a signed, notarized and stapled
+bundle automatically; signing failures still abort the release.
 
 ## Updates
 
@@ -134,8 +135,9 @@ This is a working native release. The editor, terminal, Git read/write
 surface (including branch compare, worktrees, stash and native push/pull),
 LSP client and signed updater are implemented as described above. Known gaps
 are tracked in [`docs/implementation-status.md`](docs/implementation-status.md):
-local builds are ad-hoc signed while release CI signs and (when configured)
-notarizes the bundle, only an Apple-silicon build is published,
+local builds and credential-less release CI are ad-hoc signed while release CI
+with Apple credentials signs and notarizes the bundle, only an Apple-silicon
+build is published,
 TS/JS/JSON/CSS/HTML stay
 highlight-only (no language servers), remote LFS and interactive rebase remain
 porcelain, and the terminal still paints cell runs through egui instead of a

@@ -51,7 +51,8 @@ cargo clippy --workspace --all-targets
 ./scripts/build-dmg.sh          # dist/LazeCode_<version>_<arch>.dmg
 ```
 
-当前为 ad-hoc 签名；正式分发仍需 Developer ID 签名与公证。
+本地构建为 ad-hoc 签名；不配置 Apple 凭据时 Release CI 也发布 ad-hoc 版本，
+配置 Developer ID 证书与公证凭据后会自动升级为签名 + 公证的发布包。
 
 ## 快捷键
 
@@ -98,7 +99,7 @@ cargo clippy --workspace --all-targets
 这是可工作的原生版本。编辑器、终端、Git 读写（含分支比较、worktree、
 stash 与原生 push/pull）、LSP 客户端和签名更新器均已实现，详见
 [`docs/implementation-status.md`](docs/implementation-status.md)。已知缺口：
-仅 ad-hoc 签名（正式分发仍需 Developer ID 公证）、只发布 Apple Silicon
+本地与无 Apple 凭据的发布为 ad-hoc 签名（配置凭据后自动签名与公证）、只发布 Apple Silicon
 构建、TS/JS/JSON/CSS/HTML 仅语法高亮（不启动语言服务器）、远程 LFS 与
 交互式 rebase 仍走 porcelain、终端仍通过 egui 绘制单元格而非自研 GPU 网格。
 

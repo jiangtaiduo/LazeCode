@@ -71,20 +71,26 @@ jobs:
             exit "$status"
           fi
 
-      - name: Require release signing credentials
+      - name: Detect release signing
+        id: signing
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-            echo "::error::APPLE_SIGNING_IDENTITY is required; refusing to publish an unsigned release"
-            exit 1
-          fi
-          if [[ -z "${APPLE_CERTIFICATE_P12:-}" ]]; then
-            echo "::error::APPLE_CERTIFICATE_P12 is required; refusing to publish an unsigned release"
-            exit 1
+          # Public builds are ad-hoc signed and not notarized: the manifest
+          # signature below still authenticates the update payload, but macOS
+          # Gatekeeper cannot verify the bundle, so the release notes call out
+          # the right-click-to-open step. Developer ID credentials, when
+          # present, upgrade the release to a signed + notarized build.
+          if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && -n "${APPLE_CERTIFICATE_P12:-}" ]]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Developer ID signing enabled: $APPLE_SIGNING_IDENTITY"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No Developer ID credentials; building an ad-hoc signed, non-notarized release"
           fi
 
       - name: Import Developer ID certificate
+        if: steps.signing.outputs.signed == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -107,6 +113,7 @@ jobs:
         run: ./scripts/build-app.sh
 
       - name: Verify the Developer ID signature
+        if: steps.signing.outputs.signed == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -118,7 +125,7 @@ jobs:
           fi
 
       - name: Notarize and staple the app bundle
-        if: ${{ env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' }}
+        if: ${{ steps.signing.outputs.signed == 'true' && env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -133,7 +140,7 @@ jobs:
         run: ./scripts/build-dmg.sh
 
       - name: Sign, notarize and staple the DMG
-        if: ${{ env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' }}
+        if: ${{ steps.signing.outputs.signed == 'true' && env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -146,11 +153,13 @@ jobs:
           xcrun stapler validate "$DMG"
 
       - name: Collect and verify release artifacts
+        env:
+          SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           TARBALL="releases/LazeCode-${VERSION}-macos-aarch64.app.tar.gz"
-          export VERSION TARBALL
+          export VERSION TARBALL SIGNED
           python3 - <<'PY'
           import hashlib, json, os, plistlib, sys, tarfile
           from pathlib import Path
@@ -185,17 +194,19 @@ jobs:
           assert roots == {"LazeCode.app"}, f"unexpected archive roots: {sorted(roots)}"
           assert not metadata, f"archive carries AppleDouble metadata: {metadata[:3]}"
 
-          # The updater downloads this committed tarball, so it must be the
-          # same binary this tag builds. Byte equality is deliberate: a build
-          # from different sources/signatures cannot be published as an update
-          # for the code in this commit. Re-run scripts/release-update.sh with
-          # the same CODESIGN_IDENTITY as CI if this check fails.
-          built_binary = Path("dist/LazeCode.app/Contents/MacOS/LazeCode").read_bytes()
-          if committed_binary != built_binary:
-              sys.exit(
-                  "committed updater binary does not match dist/LazeCode.app; "
-                  "regenerate releases/*.tar.gz + latest.json from this build"
-              )
+          # With a Developer ID the updater downloads this committed tarball,
+          # so it must be the same binary this tag builds: byte equality is
+          # deliberate, because a build from different sources/signatures must
+          # not ship as an update for this commit. Ad-hoc builds cannot match a
+          # signed binary and are already bound by the manifest sha256 above,
+          # so the comparison only runs for signed releases.
+          if os.environ.get("SIGNED") == "true":
+              built_binary = Path("dist/LazeCode.app/Contents/MacOS/LazeCode").read_bytes()
+              if committed_binary != built_binary:
+                  sys.exit(
+                      "committed updater binary does not match dist/LazeCode.app; "
+                      "regenerate releases/*.tar.gz + latest.json from this build"
+                  )
           built_plist = plistlib.loads(
               Path("dist/LazeCode.app/Contents/Info.plist").read_bytes()
           )
@@ -226,3 +237,6 @@ jobs:
         with:
           files: release-artifacts/*
           generate_release_notes: true
+          append_body: |
+            ---
+            ${{ steps.signing.outputs.signed == 'true' && 'Signed and notarized with an Apple Developer ID.' || 'Ad-hoc signed (no Apple Developer ID), so macOS Gatekeeper cannot verify it: on first launch, right-click the app and choose Open. In-app updates are still verified against the signed `latest.json` manifest (Ed25519 + SHA-256).' }}

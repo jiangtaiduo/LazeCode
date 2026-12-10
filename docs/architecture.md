@@ -71,10 +71,12 @@ Both are written atomically and validated on load.
 
 `cargo build -p lazecode-app` builds the binary.
 `./scripts/build-app.sh` produces `dist/LazeCode.app` from
-`packaging/macos/Info.plist` and the app icon. Release CI builds and signs the
-bundle on `macos-15`, verifies the updater artifact matches the tag build, and
-notarizes/staples when the Apple credentials are configured; local builds stay
-ad-hoc signed. Auto-update is implemented with a signed manifest.
+`packaging/macos/Info.plist` and the app icon. Release CI builds the bundle on
+`macos-15`; with Apple credentials it signs with a Developer ID, notarizes,
+staples, and verifies the committed updater artifact matches that exact build.
+Without credentials it publishes an ad-hoc signed build, and only the signed
+`latest.json` manifest authenticates the update payload. Auto-update verifies
+that manifest (Ed25519 + SHA-256) before installing.
 
 The long-term design baseline lives in
 [`design/architecture.md`](design/architecture.md). The implemented capability

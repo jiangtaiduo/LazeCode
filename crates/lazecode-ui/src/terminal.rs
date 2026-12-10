@@ -119,6 +119,12 @@ pub fn draw(
     let (session_cols, session_rows) = session.size();
     let size_mismatch =
         session_cols as usize != snapshot.cols || session_rows as usize != snapshot.rows;
+    // Kitty graphics sizes virtual runs from the cell pixel size while the
+    // snapshot is built, so the geometry must be current *before* it is
+    // taken. Applying it afterwards left the first frame (and any pane whose
+    // font changed) drawing chips with a stale 1x1 cell, which halves their
+    // width and squashes the image.
+    session.set_cell_size(char_w, line_h);
     let want_snapshot = refresh || snapshot.rows == 0 || size_mismatch;
     // Only a pane that already has a frame can afford to hold one. A fresh
     // pane (first draw after a project/tab switch, or a console started while
@@ -144,8 +150,6 @@ pub fn draw(
     }
     let cols = snapshot.cols.max(1);
     let rows = snapshot.rows.max(1);
-    // Kitty graphics needs the cell pixel size to size a placement.
-    session.set_cell_size(char_w, line_h);
 
     let mut focus_requested = false;
     let input_rect = Rect::from_min_max(

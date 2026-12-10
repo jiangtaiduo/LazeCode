@@ -14,9 +14,12 @@ pub struct TerminalOutput {
 #[derive(Default)]
 pub struct GraphicsCache {
     pub(super) images: HashMap<u32, CachedImage>,
-    /// Placed image IDs whose last read/upload produced no usable texture
-    /// (e.g. exceeding `max_texture_side`), cleared whenever new image updates
-    /// arrive or live IDs drop them.
+    /// Image IDs the terminal still holds but whose payload produced no usable
+    /// texture (zero-sized, unsupported colour type, or above
+    /// `max_texture_side`). Retrying those every frame would re-clone and
+    /// re-convert the same pixels, so they are skipped until a new
+    /// transmission or the terminal drops the id. IDs the terminal does not
+    /// hold are *not* recorded here: those are pending, not unrecoverable.
     unrecoverable: std::collections::HashSet<u32>,
 }
 
@@ -45,14 +48,27 @@ impl GraphicsCache {
         if snapshot_updated {
             self.apply(ctx, updates, &snapshot.graphics_images);
         }
-        let missing = self.missing_placed_ids(snapshot);
-        if !missing.is_empty() {
-            let recovered = session.read_kitty_images(&missing);
-            self.upload_images(ctx, recovered);
-            for id in missing {
-                if !self.images.contains_key(&id) {
-                    self.unrecoverable.insert(id);
-                }
+        // Only ids the terminal still holds can be recovered from its store;
+        // the rest are pending (bytes still in flight, or the placement landed
+        // a frame before the pixels) and are asked for again next snapshot.
+        // Blacklisting those instead is what turned a one-frame race into a
+        // permanently blank chip.
+        let held: Vec<u32> = self
+            .missing_placed_ids(snapshot)
+            .into_iter()
+            .filter(|id| snapshot.graphics_images.binary_search(id).is_ok())
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        let recovered = session.read_kitty_images(&held);
+        self.upload_images(ctx, recovered);
+        // The terminal holds these payloads but they cannot become textures
+        // (zero-sized, unsupported colour type or above the GPU limit), so
+        // stop re-reading them; a new transmission clears the mark.
+        for id in held {
+            if !self.images.contains_key(&id) {
+                self.unrecoverable.insert(id);
             }
         }
     }
@@ -64,6 +80,9 @@ impl GraphicsCache {
             .iter()
             .map(|placement| placement.image_id)
             .chain(snapshot.virtual_graphics.iter().map(|run| run.image_id))
+            // Placeholder runs whose pixels/placement did not resolve still
+            // name the image, so the next snapshot can paint them.
+            .chain(snapshot.virtual_pending.iter().copied())
         {
             if !self.images.contains_key(&id) && !self.unrecoverable.contains(&id) {
                 missing.push(id);

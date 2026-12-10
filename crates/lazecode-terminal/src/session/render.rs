@@ -115,6 +115,89 @@ pub(super) fn style_of(
     style_spec(&style)
 }
 
+/// Resolve one placeholder run into a paintable rect, or remember its image id
+/// when the pixels / placement are not (yet) available.
+///
+/// Recording unresolved ids matters: without them the frontend never learns a
+/// run exists, so a chip whose bytes arrive a frame late — or were dropped by
+/// the image cache — stays blank with no way to ask for the pixels.
+#[allow(clippy::too_many_arguments)]
+fn push_virtual_run(
+    incomplete: &IncompletePlacement,
+    start_col: usize,
+    screen_line: usize,
+    graphics: &rio_vt::ansi::graphics::Graphics,
+    cell_w: f32,
+    cell_h: f32,
+    out: &mut Vec<VirtualImageRun>,
+    pending: &mut Vec<u32>,
+) {
+    let run = incomplete.complete();
+    let Some(placement) = resolve_virtual_placement(
+        &graphics.kitty_virtual_placements,
+        run.image_id,
+        run.placement_id,
+    ) else {
+        pending.push(run.image_id);
+        return;
+    };
+    let Some(image) = graphics.kitty_images.get(&run.image_id) else {
+        pending.push(run.image_id);
+        return;
+    };
+    let Some(geometry) = compute_run_geometry(
+        &run,
+        placement.columns,
+        placement.rows,
+        image.data.width as u32,
+        image.data.height as u32,
+        (placement.x, placement.y, placement.width, placement.height),
+        cell_w,
+        cell_h,
+        0.0,
+        0.0,
+        screen_line,
+        start_col,
+    ) else {
+        // Entirely inside the placement's centering padding: no pixels of
+        // this row are visible, so there is nothing to request.
+        return;
+    };
+    out.push(VirtualImageRun {
+        image_id: run.image_id,
+        col: geometry.x / cell_w,
+        row: geometry.y / cell_h,
+        columns: geometry.width / cell_w,
+        rows: geometry.height / cell_h,
+        source_uv: geometry.source_rect,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_virtual_run(
+    current: &mut Option<(IncompletePlacement, usize)>,
+    graphics: &rio_vt::ansi::graphics::Graphics,
+    screen_line: usize,
+    cell_w: f32,
+    cell_h: f32,
+    out: &mut Vec<VirtualImageRun>,
+    pending: &mut Vec<u32>,
+) {
+    let Some((incomplete, start_col)) = current.take() else {
+        return;
+    };
+    push_virtual_run(
+        &incomplete,
+        start_col,
+        screen_line,
+        graphics,
+        cell_w,
+        cell_h,
+        out,
+        pending,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn virtual_runs_into(
     row: &Row<Square>,
@@ -125,58 +208,33 @@ pub(super) fn virtual_runs_into(
     cell_w: f32,
     cell_h: f32,
     out: &mut Vec<VirtualImageRun>,
+    pending: &mut Vec<u32>,
 ) {
     let mut current: Option<(IncompletePlacement, usize)> = None;
-    let finish = |current: &mut Option<(IncompletePlacement, usize)>,
-                  out: &mut Vec<VirtualImageRun>| {
-        let Some((incomplete, start_col)) = current.take() else {
-            return;
-        };
-        let run = incomplete.complete();
-        let Some(placement) = resolve_virtual_placement(
-            &graphics.kitty_virtual_placements,
-            run.image_id,
-            run.placement_id,
-        ) else {
-            return;
-        };
-        let Some(image) = graphics.kitty_images.get(&run.image_id) else {
-            return;
-        };
-        let Some(geometry) = compute_run_geometry(
-            &run,
-            placement.columns,
-            placement.rows,
-            image.data.width as u32,
-            image.data.height as u32,
-            (placement.x, placement.y, placement.width, placement.height),
-            cell_w,
-            cell_h,
-            0.0,
-            0.0,
-            screen_line,
-            start_col,
-        ) else {
-            return;
-        };
-        out.push(VirtualImageRun {
-            image_id: run.image_id,
-            col: geometry.x / cell_w,
-            row: geometry.y / cell_h,
-            columns: geometry.width / cell_w,
-            rows: geometry.height / cell_h,
-            source_uv: geometry.source_rect,
-        });
-    };
-
     for col in 0..row.len() {
         let cell = row[Column(col)];
         if cell.c() != PLACEHOLDER {
-            finish(&mut current, out);
+            finish_virtual_run(
+                &mut current,
+                graphics,
+                screen_line,
+                cell_w,
+                cell_h,
+                out,
+                pending,
+            );
             continue;
         }
         let Some(style) = styles.get(cell.style_id() as usize) else {
-            finish(&mut current, out);
+            finish_virtual_run(
+                &mut current,
+                graphics,
+                screen_line,
+                cell_w,
+                cell_h,
+                out,
+                pending,
+            );
             continue;
         };
         let combining = cell
@@ -189,11 +247,119 @@ pub(super) fn virtual_runs_into(
                 run.append();
                 continue;
             }
-            finish(&mut current, out);
+            finish_virtual_run(
+                &mut current,
+                graphics,
+                screen_line,
+                cell_w,
+                cell_h,
+                out,
+                pending,
+            );
         }
         current = Some((incomplete, col));
     }
-    finish(&mut current, out);
+    finish_virtual_run(
+        &mut current,
+        graphics,
+        screen_line,
+        cell_w,
+        cell_h,
+        out,
+        pending,
+    );
+}
+
+/// Decode one placeholder cell restored from the cold spool.
+///
+/// The spool keeps the placeholder glyph, its combining row/column diacritics
+/// (as the grapheme in `CellData::text`) and the fg colour that encodes the
+/// image id, but not the SGR 58 underline colour that encodes the placement id.
+/// Placement id 0 asks `resolve_virtual_placement` for the image's lowest-id
+/// placement, which is the one that was in effect when the row was written.
+fn cell_placeholder(cell: &CellData) -> Option<IncompletePlacement> {
+    if cell.ch != PLACEHOLDER {
+        return None;
+    }
+    let ColorSpec::Rgb(r, g, b) = cell.fg else {
+        return None;
+    };
+    let mut diacritics = cell.text.as_deref().unwrap_or("").chars();
+    // `CellData::text` repeats the base glyph before the combining marks.
+    let mut next_diacritic = || {
+        diacritics
+            .next()
+            .filter(|ch| *ch != PLACEHOLDER)
+            .and_then(diacritic_to_index)
+    };
+    let row = next_diacritic();
+    let col = next_diacritic();
+    let image_id_high = next_diacritic().and_then(|index| u8::try_from(index).ok());
+    Some(IncompletePlacement {
+        image_id_low: u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b),
+        image_id_high,
+        placement_id: 0,
+        row,
+        col,
+        width: 1,
+    })
+}
+
+/// Rebuild placeholder runs for one row restored from the cold spool.
+///
+/// Placeholder cells scrolled out of the hot grid are rehydrated as plain
+/// [`CellData`], which [`virtual_runs_into`] never sees: without this pass the
+/// chip would paint as an empty rectangle forever, because the UI deliberately
+/// skips U+10EEEE glyphs.
+pub(super) fn virtual_runs_in_cells(
+    cells: &[CellData],
+    graphics: &rio_vt::ansi::graphics::Graphics,
+    screen_line: usize,
+    cell_w: f32,
+    cell_h: f32,
+    out: &mut Vec<VirtualImageRun>,
+    pending: &mut Vec<u32>,
+) {
+    let mut current: Option<(IncompletePlacement, usize)> = None;
+    for (col, cell) in cells.iter().enumerate() {
+        let Some(incomplete) = cell_placeholder(cell) else {
+            finish_virtual_run(
+                &mut current,
+                graphics,
+                screen_line,
+                cell_w,
+                cell_h,
+                out,
+                pending,
+            );
+            continue;
+        };
+        if let Some((run, _)) = current.as_mut() {
+            if run.can_append(&incomplete) {
+                run.append();
+                continue;
+            }
+            finish_virtual_run(
+                &mut current,
+                graphics,
+                screen_line,
+                cell_w,
+                cell_h,
+                out,
+                pending,
+            );
+        }
+        current = Some((incomplete, col));
+    }
+    finish_virtual_run(
+        &mut current,
+        graphics,
+        screen_line,
+        cell_w,
+        cell_h,
+        out,
+        pending,
+    );
 }
 
 /// Copy one grid row into `out`, expanding graphemes and wide-cell markers.

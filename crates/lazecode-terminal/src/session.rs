@@ -25,7 +25,8 @@ use parking_lot::{FairMutex, Mutex};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
 use rio_vt::ansi::graphics::{Graphics, UpdateQueues};
 use rio_vt::ansi::kitty_virtual::{
-    compute_run_geometry, resolve_virtual_placement, IncompletePlacement, PLACEHOLDER,
+    compute_run_geometry, diacritic_to_index, resolve_virtual_placement, IncompletePlacement,
+    PLACEHOLDER,
 };
 use rio_vt::ansi::CursorShape as RioCursorShape;
 use rio_vt::ansi::KeyboardModes as RioKeyboardModes;
@@ -293,6 +294,12 @@ pub struct Snapshot {
     pub graphics: Vec<ImagePlacement>,
     /// Visible rows of Unicode virtual placements (omp image chips).
     pub virtual_graphics: Vec<VirtualImageRun>,
+    /// Image ids referenced by placeholder cells in view whose pixels or
+    /// placement did not resolve: not decoded yet, evicted from the image
+    /// cache, or placed after the cells landed. Never painted — the frontend
+    /// only uses them to re-request pixels so a later snapshot can resolve
+    /// the run instead of leaving an empty chip.
+    pub virtual_pending: Vec<u32>,
     /// Ids of images currently cached by the terminal, for texture pruning.
     pub graphics_images: Vec<u32>,
 }
@@ -1309,6 +1316,7 @@ impl Session {
         let styles = grid.styles();
         let extras = &grid.extras_table;
         snap.virtual_graphics.clear();
+        snap.virtual_pending.clear();
         let (cell_w, cell_h) = {
             let geom = self.geom.lock();
             (geom.2.max(1) as f32, geom.3.max(1) as f32)
@@ -1325,6 +1333,7 @@ impl Session {
                     cell_w,
                     cell_h,
                     &mut snap.virtual_graphics,
+                    &mut snap.virtual_pending,
                 );
             }
         }
@@ -1343,10 +1352,23 @@ impl Session {
                         }
                     }
                 }
+                // Cold rows never reach `virtual_runs_into`; rebuild their
+                // placeholder runs from the rehydrated cells instead.
+                virtual_runs_in_cells(
+                    target,
+                    &term.graphics,
+                    row,
+                    cell_w,
+                    cell_h,
+                    &mut snap.virtual_graphics,
+                    &mut snap.virtual_pending,
+                );
             } else {
                 fill_row(&grid[Line(abs as i32)], styles, extras, target);
             }
         }
+        snap.virtual_pending.sort_unstable();
+        snap.virtual_pending.dedup();
 
         let cursor = term.cursor();
         let cursor_row = cursor.pos.row.0 + offset as i32;

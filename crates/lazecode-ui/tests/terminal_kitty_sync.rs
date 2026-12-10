@@ -429,3 +429,223 @@ fn partial_missing_placed_images_recover_while_other_images_remain_cached() {
         "partial miss must recover image #2 alongside cached image #1"
     );
 }
+
+/// A chip whose pixels arrive after its placeholder cells must still paint:
+/// the snapshot reports the unresolved image id (`virtual_pending`), and the
+/// cache retries it instead of blacklisting it as unrecoverable.
+#[test]
+fn pending_placeholder_pixels_are_recovered_without_a_queued_update() {
+    fn snapshot_text(snap: &Snapshot) -> String {
+        let mut text = String::new();
+        for row in 0..snap.rows {
+            for col in 0..snap.cols {
+                let ch = snap.cell(row, col).ch;
+                text.push(if ch == '\0' { ' ' } else { ch });
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    let session = lazecode_terminal::spawn(SpawnOptions {
+        cwd: std::env::temp_dir(),
+        cols: 40,
+        rows: 8,
+        command: Some("stty raw -echo; cat".to_string()),
+        ..Default::default()
+    })
+    .expect("spawn");
+    let mut snap = Snapshot::default();
+    assert!(
+        wait_until(
+            || {
+                session.write(b"LZREADY");
+                session.snapshot_into(&mut snap);
+                snapshot_text(&snap).contains("LZREADY")
+            },
+            Duration::from_secs(6)
+        ),
+        "echo session never became ready"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    session.set_cell_size(8.0, 16.0);
+
+    let ctx = egui::Context::default();
+    let theme = Theme::for_mode(ThemeMode::Dark);
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 300.0));
+    let mut snapshot = Snapshot::default();
+    let mut graphics = GraphicsCache::default();
+
+    // Cells first: no transmit, no placement yet.
+    let mut cells = b"\x1b[38;2;0;0;7m\x1b[58;2;0;0;1m".to_vec();
+    cells.extend_from_slice("\u{10EEEE}\u{0305}\u{0305}".as_bytes());
+    cells.extend_from_slice("\u{10EEEE}\u{0305}\u{030D}".as_bytes());
+    cells.extend_from_slice(b"\x1b[0m");
+    session.write(&cells);
+    assert!(
+        wait_until(
+            || {
+                session.snapshot_into(&mut snap);
+                snap.virtual_pending.contains(&7)
+            },
+            Duration::from_secs(4)
+        ),
+        "unresolved chip was not reported: pending={:?}",
+        snap.virtual_pending
+    );
+
+    let (textures, _) = draw_frame(
+        &ctx,
+        &session,
+        &mut snapshot,
+        &mut graphics,
+        &theme,
+        rect,
+        true,
+    );
+    assert!(
+        textures.is_empty(),
+        "nothing can be painted before the pixels exist: {textures:?}"
+    );
+    assert_eq!(snapshot.virtual_pending, vec![7]);
+
+    // The payload lands now, but a consumer drains it before this pane ever
+    // sees it (held frame / stale queue). Recovery must come from the
+    // terminal's own store, not from the update queue.
+    let rgba = vec![0xffu8; 16];
+    let mut seq = format!("\x1b_Ga=t,f=32,s=2,v=2,i=7,q=2;{}\x1b\\", base64(&rgba)).into_bytes();
+    seq.extend_from_slice(b"\x1b_Ga=p,U=1,i=7,p=1,c=2,r=1,q=2\x1b\\");
+    session.write(&seq);
+    assert!(
+        wait_until(
+            || {
+                session.snapshot_into(&mut snap);
+                snap.graphics_images.contains(&7)
+            },
+            Duration::from_secs(4)
+        ),
+        "image never reached the terminal store"
+    );
+    let _ = session.take_graphics_updates();
+
+    let mut textures = HashSet::new();
+    assert!(
+        wait_until(
+            || {
+                let (t, _) = draw_frame(
+                    &ctx,
+                    &session,
+                    &mut snapshot,
+                    &mut graphics,
+                    &theme,
+                    rect,
+                    true,
+                );
+                textures = t;
+                snapshot.virtual_graphics.len() == 1 && textures.len() == 1
+            },
+            Duration::from_secs(4)
+        ),
+        "pending chip never recovered: runs={} textures={textures:?}",
+        snapshot.virtual_graphics.len()
+    );
+    assert!(snapshot.virtual_pending.is_empty());
+    // The snapshot must be sized with the pane's cell metrics, not a stale
+    // 1x1 default: a `c=2,r=1` chip has to cover exactly two cells on the
+    // very first snapshot, otherwise the image is half-width and squashed.
+    let run = &snapshot.virtual_graphics[0];
+    // Square image in a 2x1 cell box: aspect-fit leaves it just under the full
+    // two cells. A stale 1x1 cell (geometry applied after the snapshot) sized
+    // it at a single cell instead.
+    assert!(
+        (1.5..=2.0).contains(&run.columns),
+        "chip width must span its cells: {run:?}"
+    );
+    assert_eq!(
+        run.rows, 1.0,
+        "chip height must match its cell span: {run:?}"
+    );
+}
+
+/// The pane's cell metrics must be applied before the snapshot is taken:
+/// otherwise the first frame that contains a chip sizes it with the default
+/// 1x1 cell and paints it a single cell wide.
+#[test]
+fn first_frame_chip_uses_pane_cell_metrics() {
+    let session = lazecode_terminal::spawn(SpawnOptions {
+        cwd: std::env::temp_dir(),
+        cols: 40,
+        rows: 8,
+        command: Some("stty raw -echo; cat".to_string()),
+        ..Default::default()
+    })
+    .expect("spawn");
+
+    // Readiness gate that never draws: snapshots are taken directly.
+    let mut probe = Snapshot::default();
+    assert!(
+        wait_until(
+            || {
+                session.write(b"LZREADY");
+                session.snapshot_into(&mut probe);
+                probe.rows > 0
+                    && (0..probe.rows)
+                        .any(|row| (0..probe.cols).any(|col| probe.cell(row, col).ch == 'R'))
+            },
+            Duration::from_secs(6)
+        ),
+        "echo session never became ready"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Everything the chip needs lands before the pane is ever drawn.
+    let rgba = vec![0xffu8; 16];
+    let mut cells = b"\x1b[38;2;0;0;7m\x1b[58;2;0;0;1m".to_vec();
+    cells.extend_from_slice("\u{10EEEE}\u{0305}\u{0305}".as_bytes());
+    cells.extend_from_slice("\u{10EEEE}\u{0305}\u{030D}".as_bytes());
+    cells.extend_from_slice(b"\x1b[0m");
+    session.write(&cells);
+    let mut seq = format!("\x1b_Ga=t,f=32,s=2,v=2,i=7,q=2;{}\x1b\\", base64(&rgba)).into_bytes();
+    seq.extend_from_slice(b"\x1b_Ga=p,U=1,i=7,p=1,c=2,r=1,q=2\x1b\\");
+    session.write(&seq);
+    assert!(
+        wait_until(
+            || {
+                session.snapshot_into(&mut probe);
+                probe.graphics_images.contains(&7)
+            },
+            Duration::from_secs(4)
+        ),
+        "image never reached the terminal store"
+    );
+
+    let ctx = egui::Context::default();
+    let theme = Theme::for_mode(ThemeMode::Dark);
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 300.0));
+    let mut snapshot = Snapshot::default();
+    let mut graphics = GraphicsCache::default();
+    let (textures, _) = draw_frame(
+        &ctx,
+        &session,
+        &mut snapshot,
+        &mut graphics,
+        &theme,
+        rect,
+        true,
+    );
+    assert_eq!(
+        snapshot.virtual_graphics.len(),
+        1,
+        "chip missing on first draw"
+    );
+    assert_eq!(
+        textures.len(),
+        1,
+        "chip texture missing on first draw: {textures:?}"
+    );
+    let run = &snapshot.virtual_graphics[0];
+    assert!(
+        (1.5..=2.0).contains(&run.columns),
+        "first-frame chip must span its cells: {run:?}"
+    );
+}

@@ -2120,3 +2120,134 @@ fn spawn_guard_kills_and_reaps_the_child_on_early_failure() {
         "guard left child pid {pid} alive"
     );
 }
+
+#[test]
+fn kitty_unresolved_placeholder_reports_pending_image() {
+    let session = echo_session(8);
+    let mut snap = Snapshot::default();
+    await_echo(&session, &mut snap);
+    session.set_cell_size(8.0, 16.0);
+
+    // Cells land first; the transmit and the `a=p,U=1` placement follow a
+    // frame later, exactly like a client that flushes image data after text.
+    let mut cells = b"\x1b[38;2;0;0;7m\x1b[58;2;0;0;1m".to_vec();
+    cells.extend_from_slice(rio_vt::ansi::kitty_virtual::encode_placeholder(0, 0, None).as_bytes());
+    cells.extend_from_slice(rio_vt::ansi::kitty_virtual::encode_placeholder(0, 1, None).as_bytes());
+    cells.extend_from_slice(b"\x1b[0m");
+    session.write(&cells);
+
+    let pending = wait_until(
+        || {
+            session.snapshot_into(&mut snap);
+            snap.virtual_pending.contains(&7)
+        },
+        std::time::Duration::from_secs(6),
+    );
+    assert!(
+        pending,
+        "unresolved chip was not reported: pending={:?} runs={:?} images={:?}",
+        snap.virtual_pending, snap.virtual_graphics, snap.graphics_images
+    );
+    assert!(
+        snap.virtual_graphics.is_empty(),
+        "no placement exists yet, so nothing can be painted: {:?}",
+        snap.virtual_graphics
+    );
+
+    let pixels = vec![0xffu8; 16];
+    let mut seq = kitty_apc("t", 7, 2, 2, &pixels);
+    seq.extend_from_slice(b"\x1b_Ga=p,U=1,i=7,p=1,c=2,r=1,q=2\x1b\\");
+    session.write(&seq);
+
+    let resolved = wait_until(
+        || {
+            session.snapshot_into(&mut snap);
+            snap.virtual_graphics.iter().any(|run| run.image_id == 7)
+        },
+        std::time::Duration::from_secs(6),
+    );
+    assert!(
+        resolved,
+        "chip never resolved after the pixels arrived: pending={:?} images={:?}",
+        snap.virtual_pending, snap.graphics_images
+    );
+    assert!(!snap.virtual_pending.contains(&7));
+}
+
+#[test]
+fn kitty_virtual_placeholders_survive_cold_spool() {
+    let options = SpawnOptions {
+        cwd: std::env::temp_dir(),
+        cols: 40,
+        rows: 8,
+        command: Some("stty raw -echo; cat".to_string()),
+        // Small hot budget so the chip row has to live on disk.
+        scrollback: 16,
+        cold_lines: 2_000,
+        cold_bytes: 4 << 20,
+        ..Default::default()
+    };
+    let session = spawn(options).expect("spawn");
+    let mut snap = Snapshot::default();
+    await_echo(&session, &mut snap);
+    session.set_cell_size(8.0, 16.0);
+
+    let pixels = vec![0xffu8; 16];
+    let mut seq = kitty_apc("t", 7, 2, 2, &pixels);
+    seq.extend_from_slice(b"\x1b_Ga=p,U=1,i=7,p=1,c=2,r=1,q=2\x1b\\");
+    seq.extend_from_slice(b"\x1b[38;2;0;0;7m\x1b[58;2;0;0;1m");
+    seq.extend_from_slice(rio_vt::ansi::kitty_virtual::encode_placeholder(0, 0, None).as_bytes());
+    seq.extend_from_slice(rio_vt::ansi::kitty_virtual::encode_placeholder(0, 1, None).as_bytes());
+    seq.extend_from_slice(b"\x1b[0m\r\n");
+    session.write(&seq);
+
+    let hot = wait_until(
+        || {
+            session.snapshot_into(&mut snap);
+            snap.virtual_graphics.iter().any(|run| run.image_id == 7)
+        },
+        std::time::Duration::from_secs(6),
+    );
+    assert!(
+        hot,
+        "chip never rendered while hot: runs={:?} images={:?}",
+        snap.virtual_graphics, snap.graphics_images
+    );
+
+    // Push the chip out of the VT grid into the cold spool.
+    for _ in 0..48 {
+        session.write(b"cold-row\r\n");
+    }
+    let spilled = wait_until(
+        || {
+            session.snapshot_into(&mut snap);
+            snap.cold_lines > 0 && snap.virtual_graphics.is_empty()
+        },
+        std::time::Duration::from_secs(8),
+    );
+    assert!(
+        spilled,
+        "history never spilled: cold={} hot={} runs={:?}",
+        snap.cold_lines, snap.hot_history_size, snap.virtual_graphics
+    );
+
+    session.scroll_top();
+    let mut found = None;
+    let rebuilt = wait_until(
+        || {
+            session.snapshot_into(&mut snap);
+            found = snap
+                .virtual_graphics
+                .iter()
+                .find(|run| run.image_id == 7 && run.columns > 0.0 && run.rows > 0.0)
+                .cloned();
+            found.is_some()
+        },
+        std::time::Duration::from_secs(6),
+    );
+    assert!(
+        rebuilt,
+        "cold-spooled chip produced no run: cold={} offset={} images={:?} runs={:?}",
+        snap.cold_lines, snap.display_offset, snap.graphics_images, snap.virtual_graphics
+    );
+}

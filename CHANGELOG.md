@@ -6,6 +6,28 @@ All notable changes to LazeCode are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-10
+
+### Added
+
+- PyCharm-style **Search Everywhere** in the double-Shift palette: `path:line[:col]` jumps even when the file is outside the loaded tree, ranked fuzzy file matching, `?` action-only mode, recent files, exact-path fallback, and a background file index for truncated projects.
+- Find in Files groups hits by file with highlighted matches and per-file navigation; editor and terminal find highlight the active match consistently.
+- Terminal tabs keep 15-character labels, support per-tab renaming across split panes and the Consoles drawer, and use an unclipped bottom active indicator. The fullscreen titlebar no longer reserves traffic-light space.
+- The statusbar shows the app version; clicking it opens Settings > Updates.
+
+### Changed
+
+- File and untracked-item deletion now uses `NSFileManager` instead of Finder, so macOS no longer asks for a Finder password or fails with Finder automation permission errors.
+- Small project-tree reloads stay synchronous after file operations; only large or truncated trees refresh in the background.
+
+### Fixed
+
+- Git: file/directory transitions across reset, merge, rebase, cherry-pick and pull; index-only and conflict/in-progress clean-state guards; index lock ordering; stash index reinstatement; branch upstream/configuration handling; byte-accurate patch paths and shelf paths.
+- File operations: symlink-preserving delete/move/rename/copy, transactional Replace in Files with rollback and a snapshot budget, all-or-nothing batch move/copy, per-path trash outcomes, and tab cleanup for deleted directories.
+- Terminal: pre-reflow history protection, correct resize scroll offset, reaped-PID signal guards, cancellable chunked search with stable absolute hits, full-history selection copy, and spawn-failure cleanup.
+- App: titlebar viewport commands, deadline-based autosave, load-time save-conflict detection, deferred workspace restore, worker-side worktree loading, Cmd+V text-field guard, and isolated per-window configuration.
+- Search and palette: exact `path:line` resolution, worktree-aware recent files, bounded/cached scans, grouped results without per-frame clones, and hidden/non-UTF-8/brace-glob support in Find in Files.
+
 ## [0.5.1] - 2026-12-09
 
 ### Fixed

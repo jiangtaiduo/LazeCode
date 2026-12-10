@@ -233,10 +233,29 @@ jobs:
           # must stay untouched for users still on the 0.2.0 app.
           cp latest.json release-artifacts/latest-native.json
 
+          # Release notes come from the signed manifest (the CHANGELOG
+          # sections the updater already shows) plus how the build is signed.
+          # `append_body` cannot do this: action-gh-release only appends to an
+          # existing release body, so the first publish would lose the note.
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          manifest = json.loads(Path("latest.json").read_text(encoding="utf-8"))
+          note = (
+              "Signed and notarized with an Apple Developer ID."
+              if os.environ.get("SIGNED") == "true"
+              else "Ad-hoc signed (no Apple Developer ID), so macOS Gatekeeper "
+              "cannot verify it: on first launch, right-click the app and choose "
+              "Open. In-app updates are still verified against the signed "
+              "`latest.json` manifest (Ed25519 + SHA-256)."
+          )
+          Path("release-body.md").write_text(
+              f"{manifest['notes']}\n\n---\n\n{note}\n", encoding="utf-8"
+          )
+          PY
+
       - uses: softprops/action-gh-release@v2
         with:
           files: release-artifacts/*
-          generate_release_notes: true
-          append_body: |
-            ---
-            ${{ steps.signing.outputs.signed == 'true' && 'Signed and notarized with an Apple Developer ID.' || 'Ad-hoc signed (no Apple Developer ID), so macOS Gatekeeper cannot verify it: on first launch, right-click the app and choose Open. In-app updates are still verified against the signed `latest.json` manifest (Ed25519 + SHA-256).' }}
+          body_path: release-body.md

@@ -186,6 +186,42 @@ pub enum AppEvent {
     Wake,
 }
 
+// Set while a winit callback runs on this thread.
+thread_local! {
+    static HANDLER_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keeps winit callbacks from nesting.
+///
+/// AppKit can dispatch a runloop block (or an event) re-entrantly while a
+/// modal panel spins its own nested runloop — `pick_open_paths` calls
+/// `NSOpenPanel.runModal`, and `rfd`'s `save_file`/`pick_folder` do the same —
+/// so winit hands us another frame while the previous one still holds
+/// `&mut LazeApp`. That frame panics, the panic cannot unwind out of the
+/// `extern "C"` entry point, and the process aborts inside the callback.
+/// Nested dispatches are dropped instead: the modal owns the runloop until it
+/// closes, and the outer frame resumes afterwards.
+struct HandlerGuard;
+
+impl HandlerGuard {
+    fn acquire() -> Option<Self> {
+        HANDLER_ACTIVE.with(|active| {
+            if active.get() {
+                None
+            } else {
+                active.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for HandlerGuard {
+    fn drop(&mut self) {
+        HANDLER_ACTIVE.with(|active| active.set(false));
+    }
+}
+
 struct ProxyNotifier(Mutex<EventLoopProxy<AppEvent>>);
 
 impl Notifier for ProxyNotifier {
@@ -1947,6 +1983,9 @@ impl ApplicationHandler<AppEvent> for LazeApp {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: AppEvent) {
+        let Some(_guard) = HandlerGuard::acquire() else {
+            return;
+        };
         if let Some(gfx) = &self.gfx {
             if self.pacer.due(Instant::now()) {
                 gfx.window.request_redraw();
@@ -1962,6 +2001,9 @@ impl ApplicationHandler<AppEvent> for LazeApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        let Some(_guard) = HandlerGuard::acquire() else {
+            return;
+        };
         if self.gfx.is_none() {
             return;
         }
@@ -2156,6 +2198,9 @@ impl ApplicationHandler<AppEvent> for LazeApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(_guard) = HandlerGuard::acquire() else {
+            return;
+        };
         #[cfg(target_os = "macos")]
         self.poll_menu(event_loop);
         let had_restore = self.apply_pending_restore();
@@ -2237,8 +2282,88 @@ fn process_alive(pid: i32) -> bool {
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// Append every panic to `~/Library/Logs/LazeCode/panic.log` before the
+/// default hook prints it.
+///
+/// A panic raised inside a winit/AppKit callback cannot unwind out of the
+/// `extern "C"` boundary: the process aborts, and a Finder-launched app has no
+/// stderr left behind, so the crash report shows only `abort()` and stripped
+/// frames. The log file is the record of what actually went wrong.
+fn install_panic_log() {
+    let path = panic_log_path();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(path) = &path {
+            use std::io::Write as _;
+            let payload = info.payload();
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("<non-string panic payload>");
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                .unwrap_or_else(|| "<unknown>".into());
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("<unnamed>");
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|spent| spent.as_secs())
+                .unwrap_or(0);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(
+                    file,
+                    "[{secs}] LazeCode {} thread '{name}' panicked at {location}: {message}\n{}",
+                    env!("CARGO_PKG_VERSION"),
+                    std::backtrace::Backtrace::force_capture(),
+                );
+            }
+        }
+        previous(info);
+    }));
+}
+
+fn panic_log_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        dirs::home_dir().map(|home| home.join("Library/Logs/LazeCode/panic.log"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        dirs::data_local_dir().map(|dir| dir.join("LazeCode/panic.log"))
+    }
+}
+
+#[cfg(test)]
+mod handler_guard_tests {
+    use super::*;
+
+    #[test]
+    fn nested_dispatch_is_dropped_until_the_outer_handler_returns() {
+        let outer = HandlerGuard::acquire().expect("first handler acquires the guard");
+        assert!(
+            HandlerGuard::acquire().is_none(),
+            "a re-entrant dispatch must be dropped"
+        );
+        drop(outer);
+        assert!(
+            HandlerGuard::acquire().is_some(),
+            "the guard must reset after the outer handler"
+        );
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    install_panic_log();
     cleanup_stale_cold_spools();
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);

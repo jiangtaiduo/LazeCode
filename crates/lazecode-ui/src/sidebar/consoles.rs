@@ -3,6 +3,8 @@
 use super::prelude::*;
 use super::{side_head, SideAction, FOOT_H, HEAD_H};
 
+use crate::widgets::{console_display_label as console_row_label, paint_output_spinner};
+
 pub(super) fn consoles(
     ui: &mut Ui,
     model: &mut AppModel,
@@ -382,19 +384,6 @@ fn console_row_active(model: &AppModel, project: usize, worktree: usize, termina
         && model.projects[project].worktrees[worktree].active_terminal == Some(terminal)
 }
 
-/// Row label: a manually renamed console keeps its name while a command runs;
-/// panes still carrying the spawn title show the live foreground command.
-fn console_row_label(title: &str, command_label: &str, commands: &[String]) -> String {
-    if title != command_label {
-        return title.to_owned();
-    }
-    if commands.is_empty() {
-        title.to_owned()
-    } else {
-        commands.join(" ")
-    }
-}
-
 /// 组头右侧的状态摘要：只统计控制台条目前面旋转圆弧（正在输出）的数量。
 /// 没有流式输出时显示灰色 `idle`。
 fn group_summary(
@@ -439,24 +428,6 @@ fn group_summary(
             stream_col,
         );
     }
-}
-
-/// 旋转圆弧，语义与项目条轨道流指示“正在输出”一致；按 30 fps 重绘。
-fn paint_output_spinner(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
-    let time = ui.ctx().input(|input| input.time) as f32;
-    let start = (time * 1.8).rem_euclid(std::f32::consts::TAU);
-    let sweep = std::f32::consts::TAU * 0.72;
-    let steps = 20;
-    let points: Vec<Pos2> = (0..=steps)
-        .map(|step| {
-            let angle = start + sweep * step as f32 / steps as f32;
-            center + Vec2::new(angle.cos() * radius, angle.sin() * radius)
-        })
-        .collect();
-    ui.painter()
-        .add(egui::Shape::line(points, Stroke::new(1.8, color)));
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(33));
 }
 
 #[cfg(test)]

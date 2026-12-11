@@ -120,21 +120,17 @@ pub fn draw_terminal_dock(
         draw_empty(ui, theme, rect, "No project open");
         return;
     };
-    // 一页一个标签：标题取活动分屏，激活态 = 拥有活动分屏的标签。
+    // 一页一个标签：标题取活动分屏（未重命名且运行前台命令时显示命令名），激活态 = 拥有活动分屏的标签。
     let active_tab_id = model.projects[index].active_worktree().active_tab_id();
-    let tabs: Vec<(u64, String, String, u64, bool)> = {
+    let zh = model.settings.language.is_zh();
+    let stream_col = crate::widgets::output_stream_color(&p);
+    let tabs: Vec<TerminalTabView> = {
         let worktree = model.projects[index].active_worktree();
         worktree
             .terminals
             .iter()
             .map(|tab| {
-                (
-                    tab.id,
-                    crate::widgets::tab_label(tab.title()),
-                    tab.title().to_string(),
-                    tab.active_pane,
-                    Some(tab.id) == active_tab_id,
-                )
+                build_terminal_tab_view(tab, &rt.terminal_busy, Some(tab.id) == active_tab_id)
             })
             .collect()
     };
@@ -143,10 +139,10 @@ pub fn draw_terminal_dock(
     let actions_left = head.right() - 106.0;
     let tab_widths: Vec<f32> = tabs
         .iter()
-        .map(|(_, title, _, _, _)| {
+        .map(|tab| {
             // Leave room for the full 15-character label (CJK glyphs are
             // roughly twice an ASCII column).
-            (unicode_width::UnicodeWidthStr::width(title.as_str()) as f32 * 6.6 + 54.0)
+            (unicode_width::UnicodeWidthStr::width(tab.title.as_str()) as f32 * 6.6 + 54.0)
                 .clamp(96.0, 280.0)
         })
         .collect();
@@ -182,15 +178,16 @@ pub fn draw_terminal_dock(
                     Sense::hover(),
                 );
                 let mut x = canvas.left() + 2.0;
-                for ((id, title, full_title, active_pane, is_active), width) in
-                    tabs.iter().zip(tab_widths.iter())
-                {
+                for (info, width) in tabs.iter().zip(tab_widths.iter()) {
+                    let id = info.id;
+                    let is_active = info.is_active;
+                    let active_pane = info.active_pane;
                     let tab = Rect::from_min_size(
                         Pos2::new(x, canvas.bottom() - 26.0),
                         Vec2::new(*width, 26.0),
                     );
-                    tab_rects.push((*id, tab));
-                    if *is_active && reveal_changed && !ui.clip_rect().contains_rect(tab) {
+                    tab_rects.push((id, tab));
+                    if is_active && reveal_changed && !ui.clip_rect().contains_rect(tab) {
                         ui.scroll_to_rect(tab, None);
                     }
                     let close_rect_inner = Rect::from_center_size(
@@ -201,12 +198,12 @@ pub fn draw_terminal_dock(
                         Rect::from_min_max(tab.min, Pos2::new(close_rect_inner.left(), tab.max.y));
                     let response = ui.interact(
                         body,
-                        ui.scope_id().with(("ctab", *id)),
+                        ui.scope_id().with(("ctab", id)),
                         Sense::click_and_drag(),
                     );
                     let close_response = ui.interact(
                         close_rect_inner,
-                        ui.scope_id().with(("ctab-close", *id)),
+                        ui.scope_id().with(("ctab-close", id)),
                         Sense::click(),
                     );
                     if response.drag_started_by(egui::PointerButton::Primary)
@@ -214,14 +211,14 @@ pub fn draw_terminal_dock(
                         && rt.terminal_tab_drag.is_none()
                     {
                         rt.terminal_tab_drag = Some(crate::runtime::TabDragState {
-                            tab_id: *id,
+                            tab_id: id,
                             start_pos: response
                                 .interact_pointer_pos()
                                 .unwrap_or_else(|| body.center()),
                             active: false,
                         });
                     }
-                    if *is_active {
+                    if is_active {
                         active_tab_rect = Some(tab);
                         if theme.style.pill_tabs {
                             let pill = tab.shrink2(Vec2::new(2.0, 2.0));
@@ -252,14 +249,13 @@ pub fn draw_terminal_dock(
                             p.hover,
                         );
                     }
-                    paint_icon(
-                        ui.painter(),
-                        Rect::from_center_size(
-                            Pos2::new(tab.left() + 14.0, tab.center().y),
-                            Vec2::splat(12.0),
-                        ),
-                        Icon::Terminal,
-                        if *is_active { p.accent } else { p.text3 },
+                    paint_terminal_tab_glyph(
+                        ui,
+                        Pos2::new(tab.left() + 14.0, tab.center().y),
+                        info.status,
+                        is_active,
+                        &p,
+                        stream_col,
                     );
                     text_clipped(
                         ui.painter(),
@@ -267,16 +263,16 @@ pub fn draw_terminal_dock(
                             Pos2::new(tab.left() + 26.0, tab.top()),
                             Pos2::new(tab.right() - 21.0, tab.bottom()),
                         ),
-                        title,
+                        &info.title,
                         FontId::proportional(11.0),
-                        if *is_active { p.text_bright } else { p.text2 },
+                        terminal_tab_title_color(info.status, is_active, &p),
                         Align2::LEFT_CENTER,
                     );
                     if close_response.hovered() {
                         ui.painter()
                             .circle_filled(close_rect_inner.center(), 7.0, p.hover);
                     }
-                    if close_response.hovered() || *is_active {
+                    if close_response.hovered() || is_active {
                         paint_icon(
                             ui.painter(),
                             Rect::from_center_size(close_rect_inner.center(), Vec2::splat(10.0)),
@@ -290,24 +286,27 @@ pub fn draw_terminal_dock(
                     }
                     let dragging_now = rt.terminal_tab_drag.is_some_and(|d| d.active);
                     if close_response.clicked() || response.middle_clicked() {
-                        close_tab = Some(*id);
+                        close_tab = Some(id);
                     } else if response.clicked() && !dragging_now {
                         rt.focus_list_region(model, crate::runtime::ActiveListRegion::Terminal);
                         model.projects[index].active_worktree_mut().active_terminal =
-                            Some(*active_pane);
-                        rt.set_terminal_focus(*active_pane);
+                            Some(active_pane);
+                        rt.set_terminal_focus(active_pane);
                         model.ui.terminal_visible = true;
                     } else if response.secondary_clicked() {
                         rt.focus_list_region(model, crate::runtime::ActiveListRegion::Terminal);
                         rt.open_menu(
                             crate::runtime::MenuKind::TerminalTabContext {
                                 project: index,
-                                tab_id: *id,
-                                terminal_id: *active_pane,
+                                tab_id: id,
+                                terminal_id: active_pane,
                             },
                             response.rect,
-                            Some(full_title.clone()),
+                            Some(info.full_title.clone()),
                         );
+                    }
+                    if response.hovered() {
+                        response.on_hover_text(terminal_tab_tooltip(info, zh));
                     }
                     x += *width + 2.0;
                 }
@@ -872,4 +871,248 @@ fn draw_git_console(ui: &mut Ui, model: &AppModel, theme: &Theme, body: Rect) {
                 }
             });
     });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalTabStatus {
+    Outputting,
+    Running,
+    Idle,
+    Ended,
+    Failed(i32),
+}
+
+struct TerminalTabView {
+    id: u64,
+    title: String,
+    full_title: String,
+    active_pane: u64,
+    is_active: bool,
+    status: TerminalTabStatus,
+    commands: Vec<String>,
+    pane_count: usize,
+    running_panes: usize,
+}
+
+fn classify_terminal_tab(
+    tab: &lazecode_core::TerminalTab,
+    terminal_busy: &std::collections::HashMap<u64, crate::runtime::TerminalBusyState>,
+) -> (TerminalTabStatus, Vec<String>, usize) {
+    let mut any_outputting = false;
+    let mut any_running = false;
+    let mut running_panes = 0usize;
+    let mut commands: Vec<String> = Vec::new();
+
+    for pane in &tab.panes {
+        if !pane.session.is_running() {
+            continue;
+        }
+        running_panes += 1;
+        let busy_state = terminal_busy.get(&pane.id);
+        if busy_state.is_some_and(|state| state.busy && state.outputting) {
+            any_outputting = true;
+        } else if busy_state.is_some_and(|state| state.busy)
+            || (busy_state.is_none() && pane.spawn_command.is_some())
+        {
+            any_running = true;
+        }
+        if let Some(state) = busy_state.filter(|state| state.busy) {
+            for cmd in &state.commands {
+                if !commands.iter().any(|existing| existing == cmd) {
+                    commands.push(cmd.clone());
+                }
+            }
+        }
+    }
+
+    let status = if any_outputting {
+        TerminalTabStatus::Outputting
+    } else if any_running {
+        TerminalTabStatus::Running
+    } else if running_panes > 0 {
+        TerminalTabStatus::Idle
+    } else {
+        let failed_code = tab
+            .pane(tab.active_pane)
+            .and_then(|pane| pane.session.exit_code())
+            .filter(|code| *code != 0)
+            .or_else(|| {
+                tab.panes
+                    .iter()
+                    .filter_map(|pane| pane.session.exit_code())
+                    .find(|code| *code != 0)
+            });
+        match failed_code {
+            Some(code) => TerminalTabStatus::Failed(code),
+            None => TerminalTabStatus::Ended,
+        }
+    };
+    (status, commands, running_panes)
+}
+
+fn build_terminal_tab_view(
+    tab: &lazecode_core::TerminalTab,
+    terminal_busy: &std::collections::HashMap<u64, crate::runtime::TerminalBusyState>,
+    is_active: bool,
+) -> TerminalTabView {
+    let (status, commands, running_panes) = classify_terminal_tab(tab, terminal_busy);
+    let active_pane_ref = tab.pane(tab.active_pane).or_else(|| tab.panes.first());
+    let full_title = if tab.title_override.is_none() {
+        if let Some(pane) = active_pane_ref.filter(|pane| pane.session.is_running()) {
+            let active_cmds = terminal_busy
+                .get(&pane.id)
+                .filter(|state| state.busy && !state.commands.is_empty())
+                .map(|state| state.commands.as_slice())
+                .unwrap_or(&[]);
+            crate::widgets::console_display_label(
+                &pane.title,
+                &pane.session.command_label,
+                active_cmds,
+            )
+        } else {
+            tab.title().to_string()
+        }
+    } else {
+        tab.title().to_string()
+    };
+    TerminalTabView {
+        id: tab.id,
+        title: crate::widgets::tab_label(&full_title),
+        full_title,
+        active_pane: tab.active_pane,
+        is_active,
+        status,
+        commands,
+        pane_count: tab.panes.len(),
+        running_panes,
+    }
+}
+
+fn paint_terminal_tab_glyph(
+    ui: &Ui,
+    center: Pos2,
+    status: TerminalTabStatus,
+    is_active: bool,
+    p: &crate::theme::Palette,
+    stream_col: Color32,
+) {
+    match status {
+        TerminalTabStatus::Outputting => {
+            crate::widgets::paint_output_spinner(ui, center, 4.6, stream_col);
+        }
+        TerminalTabStatus::Running => {
+            crate::widgets::live_dot(ui.painter(), center, true, p.running);
+        }
+        TerminalTabStatus::Idle => {
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(center, Vec2::splat(12.0)),
+                Icon::Terminal,
+                if is_active { p.accent } else { p.text3 },
+            );
+        }
+        TerminalTabStatus::Ended => {
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(center, Vec2::splat(12.0)),
+                Icon::Stop,
+                p.text3,
+            );
+        }
+        TerminalTabStatus::Failed(_) => {
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(center, Vec2::splat(12.0)),
+                Icon::Error,
+                p.rose,
+            );
+        }
+    }
+}
+
+fn terminal_tab_title_color(
+    status: TerminalTabStatus,
+    is_active: bool,
+    p: &crate::theme::Palette,
+) -> Color32 {
+    match status {
+        TerminalTabStatus::Outputting | TerminalTabStatus::Running => {
+            if is_active {
+                p.text_bright
+            } else {
+                p.text
+            }
+        }
+        TerminalTabStatus::Idle => {
+            if is_active {
+                p.text_bright
+            } else {
+                p.text2
+            }
+        }
+        TerminalTabStatus::Ended | TerminalTabStatus::Failed(_) => {
+            if is_active {
+                p.text2
+            } else {
+                p.text3
+            }
+        }
+    }
+}
+
+fn terminal_tab_tooltip(info: &TerminalTabView, zh: bool) -> String {
+    let status_line = match info.status {
+        TerminalTabStatus::Outputting => {
+            if zh {
+                "状态：运行中（持续输出）".to_string()
+            } else {
+                "Status: Running (live output)".to_string()
+            }
+        }
+        TerminalTabStatus::Running => {
+            if zh {
+                "状态：运行中".to_string()
+            } else {
+                "Status: Running".to_string()
+            }
+        }
+        TerminalTabStatus::Idle => {
+            if zh {
+                "状态：空闲（Shell 运行中）".to_string()
+            } else {
+                "Status: Idle (shell alive)".to_string()
+            }
+        }
+        TerminalTabStatus::Ended => {
+            if zh {
+                "状态：已结束".to_string()
+            } else {
+                "Status: Ended".to_string()
+            }
+        }
+        TerminalTabStatus::Failed(code) => {
+            if zh {
+                format!("状态：已结束（退出码 {code}）")
+            } else {
+                format!("Status: Ended (exit code {code})")
+            }
+        }
+    };
+    let mut lines = vec![info.full_title.clone(), status_line];
+    if !info.commands.is_empty() {
+        let joined = info.commands.join(", ");
+        lines.push(if zh {
+            format!("命令：{joined}")
+        } else {
+            format!("Command: {joined}")
+        });
+    }
+    if info.pane_count > 1 {
+        lines.push(if zh {
+            format!("分屏：{}/{} 个运行中", info.running_panes, info.pane_count)
+        } else {
+            format!("Panes: {}/{} running", info.running_panes, info.pane_count)
+        });
+    }
+    lines.join("\n")
 }

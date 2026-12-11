@@ -722,6 +722,33 @@ pub fn output_stream_color(p: &crate::theme::Palette) -> Color32 {
     p.accent
 }
 
+/// Rotating arc indicating active terminal output; repaints at 30 fps.
+pub fn paint_output_spinner(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
+    let time = ui.ctx().input(|input| input.time) as f32;
+    let start = (time * 1.8).rem_euclid(std::f32::consts::TAU);
+    let sweep = std::f32::consts::TAU * 0.72;
+    let steps = 20;
+    let points: Vec<Pos2> = (0..=steps)
+        .map(|step| {
+            let angle = start + sweep * step as f32 / steps as f32;
+            center + Vec2::new(angle.cos() * radius, angle.sin() * radius)
+        })
+        .collect();
+    ui.painter()
+        .add(egui::Shape::line(points, Stroke::new(1.8, color)));
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+/// Terminal/console label: custom or explicitly named sessions keep their
+/// title while running; un-renamed shells display the foreground command.
+pub fn console_display_label(title: &str, command_label: &str, commands: &[String]) -> String {
+    if title != command_label || commands.is_empty() {
+        return title.to_owned();
+    }
+    commands.join(" ")
+}
+
 /// Compact elapsed duration label shared by the console sidebar, project tooltips
 /// and rail context menu.
 pub fn format_elapsed(seconds: u64) -> String {

@@ -6,6 +6,19 @@ All notable changes to LazeCode are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4] - 2026-12-11
+
+### Fixed
+
+- Opening a project (or any native file dialog) no longer closes the app:
+  `NSOpenPanel.runModal` runs a nested runloop inside our own winit callback,
+  and AppKit hands runloop blocks and delayed gesture events back to winit
+  re-entrantly, so the extra frame panicked where the panic cannot unwind and
+  the process aborted. Nested dispatches are dropped while a handler runs.
+- Panics are appended to `~/Library/Logs/LazeCode/panic.log` with the version,
+  thread, location, message and backtrace, so a Finder-launched abort no longer
+  leaves only stripped frames in the crash report.
+
 ## [0.5.3] - 2026-12-10
 
 ### Fixed

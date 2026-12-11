@@ -6,6 +6,17 @@
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/spec/v2.0.0.html)。
 
+## [0.5.4] - 2026-12-11
+
+### 修复
+
+- 打开项目（以及其他原生文件对话框）不再导致应用退出：
+  `NSOpenPanel.runModal` 在我们的 winit 回调里嵌套 runloop 时，AppKit 会把
+  runloop block 与延迟手势事件重入派发回 winit，多出来的那一帧 panic 后无法
+  unwind，进程直接被 abort。现在回调执行期间的嵌套派发会被丢弃。
+- panic 会追加写入 `~/Library/Logs/LazeCode/panic.log`（版本、线程、位置、
+  消息与堆栈），Finder 启动的进程崩溃后不再只剩无符号帧。
+
 ## [0.5.3] - 2026-12-10
 
 ### 修复

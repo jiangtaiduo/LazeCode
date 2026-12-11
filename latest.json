@@ -1,11 +1,11 @@
 {
-  "version": "0.5.3",
-  "url": "https://raw.githubusercontent.com/jiangtaiduo/LazeCode/main/releases/LazeCode-0.5.3-macos-aarch64.app.tar.gz",
-  "sha256": "030af69e607f020466dc98879b645c2307450fa1bed7ca32bbf31347097d5065",
-  "notes": "### Fixed\n\n- Terminal: kitty image chips keep their preview after scrolling out of the hot\n  grid, retry pixels that land a frame after their placeholder cells instead of\n  writing the chip off, and size the first frame from the pane's real cell metrics\n  instead of a stale 1x1 default that painted chips half-width and squashed.\n\n---\n\n### 修复\n\n- 终端：kitty 图片 chip 滚出热历史后仍能从冷存储重建预览；占位格先于位图\n  到达，或纹理缓存暂时缺失时持续补图，不再把一次失败当成永久空白。首帧改用\n  面板真实格子尺寸排版，不再被 1x1 默认值压成半宽。",
+  "version": "0.5.4",
+  "url": "https://raw.githubusercontent.com/jiangtaiduo/LazeCode/main/releases/LazeCode-0.5.4-macos-aarch64.app.tar.gz",
+  "sha256": "53a29a0308bd439244f12a08ea1727a5501c792e4d62bce90a407a0491b1c004",
+  "notes": "### Fixed\n\n- Opening a project (or any native file dialog) no longer closes the app:\n  `NSOpenPanel.runModal` runs a nested runloop inside our own winit callback,\n  and AppKit hands runloop blocks and delayed gesture events back to winit\n  re-entrantly, so the extra frame panicked where the panic cannot unwind and\n  the process aborted. Nested dispatches are dropped while a handler runs.\n- Panics are appended to `~/Library/Logs/LazeCode/panic.log` with the version,\n  thread, location, message and backtrace, so a Finder-launched abort no longer\n  leaves only stripped frames in the crash report.\n\n---\n\n### 修复\n\n- 打开项目（以及其他原生文件对话框）不再导致应用退出：\n  `NSOpenPanel.runModal` 在我们的 winit 回调里嵌套 runloop 时，AppKit 会把\n  runloop block 与延迟手势事件重入派发回 winit，多出来的那一帧 panic 后无法\n  unwind，进程直接被 abort。现在回调执行期间的嵌套派发会被丢弃。\n- panic 会追加写入 `~/Library/Logs/LazeCode/panic.log`（版本、线程、位置、\n  消息与堆栈），Finder 启动的进程崩溃后不再只剩无符号帧。",
   "min_os": "",
   "arch": "aarch64",
   "kind": "app-bundle",
-  "signature": "9naobwBXSB6avdsF2uVD9nejOeyW0KODKU9gPcTqiXgMXTG0wk21orbQRs5psrnfoXPrAGwHJGHRPrISep2JDA==",
-  "date": "2026-12-10"
+  "signature": "48nFtgWR/vr6t2uKlxjJwnbMjbqloPPXKZdyZwDL8r5oENWU1MYF5PIpVAWR3p5u4pNI5EBwVF8qTugiFm5MDQ==",
+  "date": "2026-12-11"
 }

@@ -34,6 +34,13 @@ pub(super) fn draw_find(
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
     }
+    // Catch clicks/drags on empty background space of the floating find panel
+    // before child controls so pointer events cannot fall through to the editor.
+    ui.interact(
+        panel,
+        ui.scope_id().with("find-panel-bg"),
+        Sense::CLICK | Sense::DRAG,
+    );
     let r = theme.style.modal_radius.min(10);
     crate::overlays::dialog_shadow(ui.painter(), panel, theme, r as f32, 6.0, 20.0, 56);
     ui.painter()

@@ -540,6 +540,11 @@ pub fn draw_completion(ui: &egui::Ui, rt: &mut UiRuntime, theme: &Theme, line_h:
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
     }
+    ui.interact(
+        rect,
+        ui.scope_id().with("lsp-completion-bg"),
+        egui::Sense::CLICK | egui::Sense::DRAG,
+    );
     let r = theme.style.control_radius.max(6);
     crate::overlays::dialog_shadow(ui.painter(), rect, theme, r as f32, 6.0, 18.0, 52);
     let painter = ui.painter();
@@ -614,6 +619,11 @@ pub fn draw_symbols(ui: &egui::Ui, model: &AppModel, rt: &mut UiRuntime, theme: 
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
     }
+    ui.interact(
+        rect,
+        ui.scope_id().with("lsp-symbols-bg"),
+        egui::Sense::CLICK | egui::Sense::DRAG,
+    );
     let r = theme.style.modal_radius.min(10);
     crate::overlays::dialog_shadow(ui.painter(), rect, theme, r as f32, 8.0, 24.0, 60);
     let painter = ui.painter();

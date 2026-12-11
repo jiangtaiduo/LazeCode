@@ -56,6 +56,13 @@ pub(super) fn draw_search(
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
     }
+    // Block pointer clicks/drags on empty search bar padding from falling through
+    // to the terminal grid underneath.
+    ui.interact(
+        panel,
+        ui.scope_id().with("term-search-panel-bg"),
+        Sense::CLICK | Sense::DRAG,
+    );
     let r = theme.style.pill_radius.max(6);
     crate::overlays::dialog_shadow(ui.painter(), panel, theme, r as f32, 4.0, 16.0, 48);
     ui.painter()

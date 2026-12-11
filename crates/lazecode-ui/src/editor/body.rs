@@ -266,63 +266,150 @@ pub(super) fn draw_file_inner(
                 }
             }
         }
-        if response.clicked() || response.dragged() {
-            focus_editor = true;
-            rt.set_editor_focus(tab_id);
-            rt.editor_cursor_moved_at = Some(now_t);
-        }
-        let pointer = response.interact_pointer_pos();
-        let command_click = response.clicked() && ui.input(|input| input.modifiers.command);
-        if let Some(pos) = pointer {
-            if response.clicked() || response.dragged() {
-                let cursor = cursor_from_pos(pos, content, doc, char_w, line_h, tab_width);
-                let extend = response.dragged() || ui.input(|input| input.modifiers.shift);
-                doc.set_cursor(cursor, extend);
-                rt.editor_cursor_moved_at = Some(now_t);
-                if command_click {
-                    rt.lsp.goto_request = Some((tab_id, cursor));
-                }
-                if response.dragged() {
-                    rt.editor_drag = true;
-                }
+        if overlays_open {
+            if rt.editor_drag == Some(tab_id) {
+                rt.editor_drag = None;
             }
-        }
-        if response.double_clicked() {
-            if let Some(pos) = pointer {
-                let cursor = cursor_from_pos(pos, content, doc, char_w, line_h, tab_width);
-                select_word(doc, cursor);
-                rt.editor_cursor_moved_at = Some(now_t);
-            }
-        }
-        if response.secondary_clicked() {
-            focus_editor = true;
-            let path_str = doc.path.to_string_lossy().to_string();
-            let anchor = ui
-                .input(|i| i.pointer.hover_pos())
-                .map(|p| Rect::from_min_size(p, Vec2::splat(1.0)))
-                .unwrap_or(input_rect);
-            rt.open_menu(
-                crate::runtime::MenuKind::EditorContext { project: index },
-                anchor,
-                Some(path_str),
-            );
-        }
-        // Wheel scrolling.
-        if response.hovered() {
-            let (dy, dx, shift) = ui.input(|input| {
+        } else {
+            let (
+                primary_pressed,
+                primary_down,
+                primary_released,
+                shift,
+                command,
+                latest_pos,
+                escape_pressed,
+                dt,
+            ) = ui.input(|input| {
                 (
-                    input.smooth_scroll_delta.y,
-                    input.smooth_scroll_delta.x,
+                    input.pointer.primary_pressed(),
+                    input.pointer.primary_down(),
+                    input.pointer.primary_released(),
                     input.modifiers.shift,
+                    input.modifiers.command,
+                    input.pointer.latest_pos(),
+                    input.key_pressed(Key::Escape),
+                    input.stable_dt,
                 )
             });
-            if dy.abs() > 0.0 || dx.abs() > 0.0 {
-                if shift {
-                    doc.scroll_x = (doc.scroll_x - dy).max(0.0);
+            let pointer = response.interact_pointer_pos();
+            let focus_and_place = |rt: &mut UiRuntime,
+                                   doc: &mut Document,
+                                   pos: Option<Pos2>,
+                                   extend: bool,
+                                   goto: bool| {
+                rt.set_editor_focus(tab_id);
+                UiRuntime::clear_egui_focus(ui.ctx());
+                rt.editor_cursor_moved_at = Some(now_t);
+                if let Some(pos) = pos {
+                    let cursor = cursor_from_pos(
+                        pos,
+                        content,
+                        gutter.right(),
+                        doc,
+                        char_w,
+                        line_h,
+                        tab_width,
+                    );
+                    doc.set_cursor(cursor, extend);
+                    if goto {
+                        rt.lsp.goto_request = Some((tab_id, cursor));
+                    }
+                }
+            };
+            let focus_and_select_word =
+                |rt: &mut UiRuntime, doc: &mut Document, pos: Option<Pos2>| {
+                    rt.set_editor_focus(tab_id);
+                    UiRuntime::clear_egui_focus(ui.ctx());
+                    rt.editor_cursor_moved_at = Some(now_t);
+                    if let Some(pos) = pos {
+                        let cursor = cursor_from_pos(
+                            pos,
+                            content,
+                            gutter.right(),
+                            doc,
+                            char_w,
+                            line_h,
+                            tab_width,
+                        );
+                        select_word(doc, cursor);
+                    }
+                };
+
+            let was_dragging = rt.editor_drag == Some(tab_id);
+            if response.is_pointer_button_down_on() && primary_pressed {
+                focus_editor = true;
+                focus_and_place(rt, doc, pointer, shift, false);
+                rt.editor_drag = Some(tab_id);
+            } else if was_dragging && escape_pressed {
+                rt.editor_drag = None;
+            } else if response.double_clicked() {
+                focus_editor = true;
+                focus_and_select_word(rt, doc, pointer);
+                if was_dragging {
+                    rt.editor_drag = None;
+                }
+            } else if response.clicked_by(egui::PointerButton::Primary) {
+                focus_editor = true;
+                focus_and_place(rt, doc, pointer, shift, command);
+                if was_dragging {
+                    rt.editor_drag = None;
+                }
+            } else if was_dragging {
+                if primary_down || primary_released {
+                    focus_editor = true;
+                    let drag_pos = pointer.or(latest_pos);
+                    if let Some(pos) = drag_pos {
+                        if primary_down {
+                            auto_scroll_editor_drag(
+                                ui, doc, pos, content, line_h, char_w, tab_width, max_scroll, dt,
+                            );
+                        }
+                    }
+                    focus_and_place(rt, doc, drag_pos, true, false);
+                    if primary_released {
+                        if doc.selection.is_some_and(|s| s.anchor == s.head) {
+                            doc.selection = None;
+                        }
+                        rt.editor_drag = None;
+                    }
                 } else {
-                    doc.scroll_line =
-                        (doc.scroll_line - dy / line_h).clamp(0.0, (max_scroll / line_h).max(0.0));
-                    doc.scroll_x = (doc.scroll_x - dx).max(0.0);
+                    rt.editor_drag = None;
+                }
+            }
+
+            if response.secondary_clicked() {
+                focus_editor = true;
+                rt.set_editor_focus(tab_id);
+                UiRuntime::clear_egui_focus(ui.ctx());
+                let path_str = doc.path.to_string_lossy().to_string();
+                let anchor = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .map(|p| Rect::from_min_size(p, Vec2::splat(1.0)))
+                    .unwrap_or(input_rect);
+                rt.open_menu(
+                    crate::runtime::MenuKind::EditorContext { project: index },
+                    anchor,
+                    Some(path_str),
+                );
+            }
+            // Wheel scrolling.
+            if response.hovered() {
+                let (dy, dx, shift) = ui.input(|input| {
+                    (
+                        input.smooth_scroll_delta.y,
+                        input.smooth_scroll_delta.x,
+                        input.modifiers.shift,
+                    )
+                });
+                if dy.abs() > 0.0 || dx.abs() > 0.0 {
+                    if shift {
+                        doc.scroll_x = (doc.scroll_x - dy).max(0.0);
+                    } else {
+                        doc.scroll_line = (doc.scroll_line - dy / line_h)
+                            .clamp(0.0, (max_scroll / line_h).max(0.0));
+                        doc.scroll_x = (doc.scroll_x - dx).max(0.0);
+                    }
                 }
             }
         }
@@ -609,7 +696,9 @@ pub(super) fn draw_file_inner(
             hover_cursor = ui
                 .input(|input| input.pointer.hover_pos())
                 .filter(|pos| content.contains(*pos) && !ui.input(|input| input.pointer.any_down()))
-                .map(|pos| cursor_from_pos(pos, content, doc, char_w, line_h, tab_width));
+                .map(|pos| {
+                    cursor_from_pos(pos, content, gutter.right(), doc, char_w, line_h, tab_width)
+                });
         }
         if let Some(cursor) = hover_cursor {
             diag_tooltip = crate::lsp_ui::diagnostic_at(doc, diagnostics, cursor)
@@ -727,9 +816,56 @@ pub(super) fn draw_line_runs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn auto_scroll_editor_drag(
+    ui: &Ui,
+    doc: &mut Document,
+    pos: Pos2,
+    content: Rect,
+    line_h: f32,
+    char_w: f32,
+    tab_width: usize,
+    max_scroll: f32,
+    dt: f32,
+) {
+    let dt = dt.clamp(1.0 / 120.0, 0.05);
+    if max_scroll > 0.0 {
+        if pos.y < content.top() {
+            let speed = ((content.top() - pos.y) * 6.0).clamp(60.0, 900.0);
+            doc.scroll_line = (doc.scroll_line - speed * dt / line_h).max(0.0);
+            ui.ctx().request_repaint();
+        } else if pos.y > content.bottom() {
+            let speed = ((pos.y - content.bottom()) * 6.0).clamp(60.0, 900.0);
+            doc.scroll_line = (doc.scroll_line + speed * dt / line_h).min(max_scroll / line_h);
+            ui.ctx().request_repaint();
+        }
+    }
+    if pos.x < content.left() && doc.scroll_x > 0.0 {
+        let speed = ((content.left() - pos.x) * 6.0).clamp(60.0, 900.0);
+        doc.scroll_x = (doc.scroll_x - speed * dt).max(0.0);
+        ui.ctx().request_repaint();
+    } else if pos.x > content.right() {
+        let line = ((pos.y - content.top()) / line_h + doc.scroll_line)
+            .floor()
+            .max(0.0) as usize;
+        let line = line.min(doc.line_count().saturating_sub(1));
+        let line_text = doc.line_content(line);
+        let line_visual_len =
+            Document::visual_col(&line_text, doc.line_content_len(line), tab_width.max(1));
+        let max_line_scroll_x =
+            ((line_visual_len as f32 + 2.0) * char_w - content.width()).max(0.0);
+        if doc.scroll_x < max_line_scroll_x {
+            let speed = ((pos.x - content.right()) * 6.0).clamp(60.0, 900.0);
+            doc.scroll_x = (doc.scroll_x + speed * dt).min(max_line_scroll_x);
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 pub(super) fn cursor_from_pos(
     pos: Pos2,
     content: Rect,
+    gutter_right: f32,
     doc: &Document,
     char_w: f32,
     line_h: f32,
@@ -737,7 +873,12 @@ pub(super) fn cursor_from_pos(
 ) -> Cursor {
     let line = ((pos.y - content.top()) / line_h + doc.scroll_line).floor();
     let line = (line.max(0.0) as usize).min(doc.line_count().saturating_sub(1));
-    let visual_col = (((pos.x - content.left() + doc.scroll_x) / char_w).round()).max(0.0) as usize;
+    let visual_x = if pos.x <= gutter_right {
+        0.0
+    } else {
+        (pos.x - content.left() + doc.scroll_x).max(0.0)
+    };
+    let visual_col = ((visual_x / char_w).round()).max(0.0) as usize;
     let text = doc.line_content(line);
     let mut visual = 0usize;
     let mut col = 0usize;
@@ -873,7 +1014,12 @@ pub(super) fn draw_minimap(
 
     // 交互：点击或拖拽 minimap 滚动编辑器
     let response = ui.interact(rect, ui.scope_id().with("minimap"), Sense::click_and_drag());
-    if (response.clicked() || response.dragged()) && max_editor_scroll > 0.0 {
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    let primary_dragging = response.is_pointer_button_down_on() && primary_down;
+    let primary_active = primary_dragging
+        || response.clicked_by(egui::PointerButton::Primary)
+        || response.drag_stopped_by(egui::PointerButton::Primary);
+    if primary_active && max_editor_scroll > 0.0 {
         if let Some(pos) = response.interact_pointer_pos() {
             if minimap_content_h <= rect.height() {
                 let clicked_line = ((pos.y - rect.top()) / MINIMAP_LINE_H).max(0.0);
@@ -889,7 +1035,7 @@ pub(super) fn draw_minimap(
     }
 
     let (slider_bg, slider_stroke) = if theme.dark {
-        let a = if response.dragged() {
+        let a = if primary_dragging {
             36
         } else if response.hovered() {
             26
@@ -901,7 +1047,7 @@ pub(super) fn draw_minimap(
             Color32::from_rgba_unmultiplied(255, 255, 255, 45),
         )
     } else {
-        let a = if response.dragged() {
+        let a = if primary_dragging {
             32
         } else if response.hovered() {
             22

@@ -182,7 +182,7 @@ pub struct UiRuntime {
     /// instead of waiting for the next poll deadline.
     pub wake_notifier: Option<std::sync::Arc<dyn lazecode_terminal::Notifier>>,
     pub editor_focus: Option<u64>,
-    pub(crate) editor_drag: bool,
+    pub(crate) editor_drag: Option<u64>,
     /// Vertical scroll offset of the project rail (0 = newest/top).
     pub(crate) project_rail_scroll: f32,
     /// Lazily uploaded titlebar copy of the packaged application icon.
@@ -369,7 +369,7 @@ impl Default for UiRuntime {
             wake_notifier: None,
             new_ignore_pattern: String::new(),
             editor_focus: None,
-            editor_drag: false,
+            editor_drag: None,
             project_rail_scroll: 0.0,
             app_icon: None,
             titlebar_controls: Vec::new(),

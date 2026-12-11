@@ -167,7 +167,24 @@ pub fn draw(
     if !cursor_blocked && !over_search && pointer.is_some_and(|pos| input_rect.contains(pos)) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
     }
-    if response.clicked() || response.dragged() {
+    let (primary_pressed, primary_down, primary_released, shift, latest_pos, escape_pressed) = ui
+        .input(|input| {
+            (
+                input.pointer.primary_pressed(),
+                input.pointer.primary_down(),
+                input.pointer.primary_released(),
+                input.modifiers.shift,
+                input.pointer.latest_pos(),
+                input.key_pressed(Key::Escape),
+            )
+        });
+    let drag_key = response.id.with("term-drag");
+    let was_dragging = ui.data(|d| d.get_temp::<bool>(drag_key)).unwrap_or(false);
+    if (response.is_pointer_button_down_on() && primary_pressed)
+        || response.clicked_by(egui::PointerButton::Primary)
+        || response.dragged_by(egui::PointerButton::Primary)
+        || (was_dragging && (primary_down || primary_released))
+    {
         focus_requested = true;
     }
     // Screen readers see the visible viewport text, cursor and selection. The
@@ -193,24 +210,21 @@ pub fn draw(
     let selection_end = |pos: Pos2| -> (i64, usize) {
         let row = ((pos.y - inner.top()) / line_h).floor().max(0.0) as usize;
         let row = row.min(rows.saturating_sub(1));
-        let col = ((pos.x - inner.left()) / char_w).round().max(0.0) as usize;
+        let col = ((pos.x - inner.left()) / char_w).floor().max(0.0) as usize;
         let col = col.min(cols.saturating_sub(1));
         (snapshot.absolute_id(row), col)
     };
 
     let mouse_reporting = modes.mouse_click || modes.mouse_drag || modes.mouse_motion;
-    if let Some(pos) = pointer {
-        let shift = ui.input(|input| input.modifiers.shift);
-        if mouse_reporting && !shift {
-            let (primary_pressed, primary_released, secondary_pressed, secondary_released) = ui
-                .input(|input| {
-                    (
-                        input.pointer.primary_pressed(),
-                        input.pointer.primary_released(),
-                        input.pointer.secondary_pressed(),
-                        input.pointer.secondary_released(),
-                    )
-                });
+    if mouse_reporting && !shift {
+        ui.data_mut(|d| d.remove::<bool>(drag_key));
+        if let Some(pos) = pointer {
+            let (secondary_pressed, secondary_released) = ui.input(|input| {
+                (
+                    input.pointer.secondary_pressed(),
+                    input.pointer.secondary_released(),
+                )
+            });
             let (middle_pressed, middle_released) = ui.input(|input| {
                 (
                     input.pointer.button_pressed(egui::PointerButton::Middle),
@@ -236,31 +250,57 @@ pub fn draw(
             if secondary_released {
                 send_mouse(session, snapshot, pos, inner, line_h, char_w, 2, false, sgr);
             }
-            // Drag motion uses button code 32 (motion with left held).
-            if snapshot.modes.mouse_drag && response.dragged() {
-                send_mouse(session, snapshot, pos, inner, line_h, char_w, 32, true, sgr);
+            // Drag motion uses button code 32 + button (left=32, middle=33, right=34).
+            if snapshot.modes.mouse_drag {
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    send_mouse(session, snapshot, pos, inner, line_h, char_w, 32, true, sgr);
+                } else if response.dragged_by(egui::PointerButton::Middle) {
+                    send_mouse(session, snapshot, pos, inner, line_h, char_w, 33, true, sgr);
+                } else if response.dragged_by(egui::PointerButton::Secondary) {
+                    send_mouse(session, snapshot, pos, inner, line_h, char_w, 34, true, sgr);
+                }
             }
-        } else if response.is_pointer_button_down_on()
-            && ui.input(|input| input.pointer.primary_down())
-        {
-            // Start on press: `clicked` fires on release, so press-and-drag
-            // never created an anchor and short selections felt dead.
+        }
+    } else if response.is_pointer_button_down_on() && primary_pressed {
+        // Start on press: `clicked` fires on release, so press-and-drag
+        // never created an anchor and short selections felt dead.
+        if let Some(pos) = pointer {
             let point = selection_end(pos);
-            let pressed = ui.input(|input| input.pointer.primary_pressed());
-            if pressed || selection.is_none() {
-                *selection = Some(TermSelection {
-                    start: point,
-                    end: point,
-                });
-            } else if let Some(sel) = selection.as_mut() {
-                sel.end = point;
+            *selection = Some(TermSelection {
+                start: point,
+                end: point,
+            });
+        }
+        ui.data_mut(|d| d.insert_temp(drag_key, true));
+    } else if was_dragging {
+        if escape_pressed || response.clicked_by(egui::PointerButton::Primary) {
+            ui.data_mut(|d| d.remove::<bool>(drag_key));
+        } else if primary_down || primary_released {
+            if let Some(pos) = pointer.or(latest_pos) {
+                let point = selection_end(pos);
+                if let Some(sel) = selection.as_mut() {
+                    sel.end = point;
+                } else {
+                    *selection = Some(TermSelection {
+                        start: point,
+                        end: point,
+                    });
+                }
             }
+            if primary_released {
+                if selection.as_ref().is_some_and(|sel| sel.start == sel.end) {
+                    *selection = None;
+                }
+                ui.data_mut(|d| d.remove::<bool>(drag_key));
+            }
+        } else {
+            ui.data_mut(|d| d.remove::<bool>(drag_key));
         }
     }
 
     // A press without movement places focus; only a drag selects. Leaving the
     // press anchor behind painted a permanent one-cell blue block.
-    clear_selection_on_click(selection, response.clicked());
+    clear_selection_on_click(selection, response.clicked_by(egui::PointerButton::Primary));
 
     // Only a real text editor should take keys away from the console.
     // `egui_wants_keyboard_input()` is "any widget has focus": one Shift+Tab

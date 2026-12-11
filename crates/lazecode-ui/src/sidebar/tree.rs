@@ -512,7 +512,9 @@ pub(super) fn draw_tree(
                 };
                 let (draw_rect, response) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), sense);
-                if response.drag_started() && !row.path.as_os_str().is_empty() {
+                if response.drag_started_by(egui::PointerButton::Primary)
+                    && !row.path.as_os_str().is_empty()
+                {
                     let mut drag_rel: Vec<std::path::PathBuf> =
                         if model.ui.tree_selection.contains(&row.path) {
                             model
@@ -875,7 +877,7 @@ pub(super) fn draw_tree(
         });
     });
     if let Some(drag_paths) = rt.tree_drag_paths.clone() {
-        if ui.input(|i| i.pointer.any_released()) {
+        if ui.input(|i| i.pointer.primary_released()) {
             rt.tree_drag_paths = None;
             if let Some(dest_dir) = drop_target_dir {
                 let mut moves = Vec::new();

@@ -637,6 +637,7 @@ pub fn draw_terminal_dock(
         }
         worktree.active_terminal = Some(pane_id);
         rt.set_terminal_focus(pane_id);
+        UiRuntime::clear_egui_focus(ui.ctx());
         rt.focus_list_region(model, crate::runtime::ActiveListRegion::Terminal);
     }
     // OSC titles are not mapped onto tab names: a shell alias must not rename

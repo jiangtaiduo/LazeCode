@@ -611,19 +611,20 @@ pub fn scrollbar(
         thumb,
         ui.scope_id()
             .with(("scrollbar", track.min.x as i32, track.min.y as i32)),
-        Sense::click_and_drag(),
+        Sense::drag(),
     );
-    let color = if response.hovered() || response.dragged() {
+    let dragging = response.dragged_by(egui::PointerButton::Primary);
+    let color = if response.hovered() || dragging {
         p.scrollbar_hover
     } else {
         p.scrollbar
     };
     ui.painter()
         .rect_filled(thumb, egui::CornerRadius::same(4), color);
-    if response.dragged() && travel > 0.0 {
+    if dragging && travel > 0.0 {
         let delta = response.drag_delta().y;
         *offset = (*offset + delta / travel * max_offset).clamp(0.0, max_offset);
-        true
+        delta.abs() > 0.0
     } else {
         false
     }

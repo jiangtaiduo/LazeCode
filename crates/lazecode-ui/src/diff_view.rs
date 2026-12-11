@@ -467,7 +467,11 @@ fn draw_ruler_viewport_and_interact(
         ui.scope_id().with(("diff-ruler", tag, jump_key)),
         Sense::click_and_drag(),
     );
-    if (resp.clicked() || resp.dragged()) && body.height() > 1.0 {
+    let primary_active = (resp.is_pointer_button_down_on()
+        && ui.input(|i| i.pointer.primary_down()))
+        || resp.clicked_by(egui::PointerButton::Primary)
+        || resp.drag_stopped_by(egui::PointerButton::Primary);
+    if primary_active && body.height() > 1.0 {
         if let Some(pointer) = resp.interact_pointer_pos() {
             let ratio = ((pointer.y - body.top()) / body.height()).clamp(0.0, 1.0);
             let max_offset = (content_h - view_h).max(0.0);

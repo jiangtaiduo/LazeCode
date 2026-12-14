@@ -1175,6 +1175,29 @@ pub(super) fn source_control(
         }
     }
 
+    let row_selected: Vec<bool> = rows
+        .iter()
+        .map(|row| match row.kind {
+            RowKind::Header => {
+                let group = &groups[row.group];
+                group.unversioned_summary_count == 0
+                    && (!group.files.is_empty() || !group.conflicts.is_empty())
+                    && group
+                        .files
+                        .iter()
+                        .chain(group.conflicts.iter())
+                        .all(|idx| selection.contains(&changes[*idx].path))
+            }
+            RowKind::ConflictHeader => false,
+            RowKind::File => match row.change {
+                Some(idx) => selection.contains(&changes[idx].path),
+                None => row.dir_file_paths.as_ref().is_some_and(|paths| {
+                    !paths.is_empty() && paths.iter().all(|p| selection.contains(p))
+                }),
+            },
+        })
+        .collect();
+
     let mut focus_changes = false;
     let selected_bg = if changes_focused {
         p.selected_row
@@ -1182,6 +1205,7 @@ pub(super) fn source_control(
         p.active.gamma_multiply(0.55)
     };
     crate::app_ui::region(ui, rows_rect, "sc-rows", |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
         let mut area = egui::ScrollArea::vertical()
             .id_salt("changes")
             .auto_shrink([false, false]);
@@ -1189,10 +1213,12 @@ pub(super) fn source_control(
             area = area.vertical_scroll_offset(offset);
         }
         area.show_rows(ui, 21.0, rows.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for row_index in range {
                 let Some(row) = rows.get(row_index) else {
                     continue;
                 };
+                let radius = crate::widgets::contiguous_row_radius(&row_selected, row_index, 3);
                 let group = &groups[row.group];
                 match row.kind {
                     RowKind::Header => {
@@ -1342,19 +1368,14 @@ pub(super) fn source_control(
                             .chain(group.conflicts.iter())
                             .map(|index| changes[*index].path.clone())
                             .collect();
-                        let is_group_selected = !group_paths.is_empty()
-                            && group_paths.iter().all(|path| selection.contains(path));
+                        let is_group_selected = row_selected[row_index];
                         let response = ui.interact(
                             rect,
                             ui.scope_id().with(("sc_header_row", row_index)),
                             Sense::click(),
                         );
                         if is_group_selected {
-                            ui.painter().rect_filled(
-                                draw_rect,
-                                egui::CornerRadius::same(3),
-                                selected_bg,
-                            );
+                            ui.painter().rect_filled(draw_rect, radius, selected_bg);
                         } else if crate::widgets::row_hovered(ui, rect, &response) {
                             ui.painter().rect_filled(
                                 draw_rect,
@@ -1551,10 +1572,14 @@ pub(super) fn source_control(
                                 Vec2::new(ui.available_width(), 21.0),
                                 Sense::click(),
                             );
-                            if crate::widgets::row_hovered(ui, rect, &response) {
+                            let draw_rect = rect.shrink2(Vec2::new(4.0, 0.0));
+                            let is_dir_selected = row_selected[row_index];
+                            if is_dir_selected {
+                                ui.painter().rect_filled(draw_rect, radius, selected_bg);
+                            } else if crate::widgets::row_hovered(ui, rect, &response) {
                                 ui.painter().rect_filled(
-                                    rect.shrink2(Vec2::new(4.0, 0.0)),
-                                    egui::CornerRadius::same(4),
+                                    draw_rect,
+                                    egui::CornerRadius::same(3),
                                     p.hover,
                                 );
                             }
@@ -1666,37 +1691,7 @@ pub(super) fn source_control(
                         );
                         let path = change.path.clone();
                         let is_checked = checked.contains(&path);
-                        let is_selected = selection.contains(&path);
-                        let prev_selected = if row_index > 0 {
-                            rows.get(row_index - 1)
-                                .and_then(|r| r.change)
-                                .is_some_and(|idx| selection.contains(&changes[idx].path))
-                        } else {
-                            false
-                        };
-                        let next_selected = if row_index + 1 < rows.len() {
-                            rows.get(row_index + 1)
-                                .and_then(|r| r.change)
-                                .is_some_and(|idx| selection.contains(&changes[idx].path))
-                        } else {
-                            false
-                        };
-                        let radius = match (prev_selected, next_selected) {
-                            (true, true) => egui::CornerRadius::ZERO,
-                            (false, true) => egui::CornerRadius {
-                                nw: 3,
-                                ne: 3,
-                                sw: 0,
-                                se: 0,
-                            },
-                            (true, false) => egui::CornerRadius {
-                                nw: 0,
-                                ne: 0,
-                                sw: 3,
-                                se: 3,
-                            },
-                            (false, false) => egui::CornerRadius::same(3),
-                        };
+                        let is_selected = row_selected[row_index];
                         let is_ignored = groups.get(row.group).is_some_and(|g| g.is_ignored);
                         let rollback_tooltip = crate::tr!(model, "Rollback…", "回滚…");
                         let (new_checked, clicked, double_clicked, secondary, discard) = change_row(

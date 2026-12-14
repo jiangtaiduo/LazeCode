@@ -184,6 +184,30 @@ pub fn live_dot(painter: &Painter, center: Pos2, on: bool, color: Color32) {
     }
 }
 
+/// Outer corner radius for a selected row inside a vertically stacked list or
+/// tree (PyCharm style): adjacent selected rows share flat seams so each
+/// contiguous run forms one continuous rounded block.
+pub fn contiguous_row_radius(selected: &[bool], index: usize, radius: u8) -> egui::CornerRadius {
+    let prev = index > 0 && selected.get(index - 1).copied().unwrap_or(false);
+    let next = selected.get(index + 1).copied().unwrap_or(false);
+    match (prev, next) {
+        (true, true) => egui::CornerRadius::ZERO,
+        (false, true) => egui::CornerRadius {
+            nw: radius,
+            ne: radius,
+            sw: 0,
+            se: 0,
+        },
+        (true, false) => egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: radius,
+            se: radius,
+        },
+        (false, false) => egui::CornerRadius::same(radius),
+    }
+}
+
 pub fn hover_rect(ui: &Ui, rect: Rect, theme: &Theme) -> Response {
     let response = ui.interact(
         rect,

@@ -491,6 +491,21 @@ pub(super) fn draw_tree(
         .filter(|(_, quiet)| !*quiet)
         .and_then(|(rel, _)| rows.iter().position(|row| &row.path == rel))
         .map(|index| crate::list_nav::centered_scroll(index, ROW_H, list_rect.height()));
+    let row_selected: Vec<bool> = rows
+        .iter()
+        .map(|row| {
+            model.ui.tree_selection.contains(&row.path)
+                || (model.ui.tree_selection.is_empty()
+                    && (model
+                        .ui
+                        .tree_selected
+                        .as_ref()
+                        .is_some_and(|sel| sel == &row.path)
+                        || (model.ui.tree_selected.is_none()
+                            && tree_focused
+                            && active_rel.as_ref().is_some_and(|rel| rel == &row.path))))
+        })
+        .collect();
     crate::app_ui::region(ui, list_rect, "tree-scroll", |ui| {
         // `show_rows` adds item spacing between virtual rows; the rows already
         // have a fixed height, so drop the gap.
@@ -502,6 +517,7 @@ pub(super) fn draw_tree(
             area = area.vertical_scroll_offset(offset);
         }
         area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             let root_abs = model.projects[active_index].active_root().to_path_buf();
             for index in range {
                 let row = &rows[index];
@@ -564,24 +580,18 @@ pub(super) fn draw_tree(
                         }
                     }
                 }
-                let selected = model.ui.tree_selection.contains(&row.path)
-                    || (model.ui.tree_selection.is_empty()
-                        && (model
-                            .ui
-                            .tree_selected
-                            .as_ref()
-                            .is_some_and(|sel| sel == &row.path)
-                            || (model.ui.tree_selected.is_none()
-                                && tree_focused
-                                && active_rel.as_ref().is_some_and(|rel| rel == &row.path))));
+                let selected = row_selected[index];
                 if selected {
                     let bg = if window_focused {
                         p.active
                     } else {
                         p.active.gamma_multiply(0.55)
                     };
-                    ui.painter()
-                        .rect_filled(draw_rect, egui::CornerRadius::same(4), bg);
+                    ui.painter().rect_filled(
+                        draw_rect,
+                        crate::widgets::contiguous_row_radius(&row_selected, index, 4),
+                        bg,
+                    );
                 } else if response.hovered() {
                     ui.painter()
                         .rect_filled(draw_rect, egui::CornerRadius::same(4), p.hover);

@@ -168,12 +168,23 @@ pub(super) fn shelf_view(
         }
     }
 
+    let row_selected: Vec<bool> = rows
+        .iter()
+        .map(|row| match row {
+            ShRow::Header { name, .. } => {
+                rt.shelf_selected.as_deref() == Some(name.as_str()) && rt.shelf_file_sel.is_empty()
+            }
+            ShRow::File { shelf, path, .. } => shelf_file_selected(rt, shelf, path),
+            ShRow::DeletedBanner { .. } => false,
+        })
+        .collect();
     let selected_bg = if region_focused {
         p.selected_row
     } else {
         p.active.gamma_multiply(0.55)
     };
     crate::app_ui::region(ui, rect, "shelf-rows", |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
         let mut area = egui::ScrollArea::vertical()
             .id_salt("shelf-scroll")
             .auto_shrink([false, false]);
@@ -181,10 +192,12 @@ pub(super) fn shelf_view(
             area = area.vertical_scroll_offset(offset);
         }
         area.show_rows(ui, 24.0, rows.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for row_index in range {
                 let Some(row) = rows.get(row_index) else {
                     continue;
                 };
+                let radius = crate::widgets::contiguous_row_radius(&row_selected, row_index, 4);
                 match row {
                     ShRow::DeletedBanner { count } => {
                         let (rect, _) = ui.allocate_exact_size(
@@ -214,13 +227,18 @@ pub(super) fn shelf_view(
                             Vec2::new(ui.available_width(), 24.0),
                             Sense::click(),
                         );
-                        let selected = rt.shelf_selected.as_deref() == Some(name.as_str())
-                            && rt.shelf_file_sel.is_empty();
-                        if selected || response.hovered() {
+                        let selected = row_selected[row_index];
+                        if selected {
+                            ui.painter().rect_filled(
+                                rect.shrink2(Vec2::new(2.0, 0.0)),
+                                radius,
+                                selected_bg,
+                            );
+                        } else if response.hovered() {
                             ui.painter().rect_filled(
                                 rect.shrink2(Vec2::new(2.0, 0.0)),
                                 egui::CornerRadius::same(4),
-                                if selected { selected_bg } else { p.hover },
+                                p.hover,
                             );
                         }
                         let expanded =
@@ -339,23 +357,23 @@ pub(super) fn shelf_view(
                             );
                         }
                     }
-                    ShRow::File {
-                        shelf, path, last, ..
-                    } => {
+                    ShRow::File { shelf, path, last } => {
                         let (rect, response) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), 24.0),
                             Sense::click(),
                         );
                         let row_rect = Rect::from_min_max(
-                            Pos2::new(rect.left() + 22.0, rect.top() + 1.0),
-                            Pos2::new(rect.right() - 2.0, rect.bottom() - 1.0),
+                            Pos2::new(rect.left() + 22.0, rect.top()),
+                            Pos2::new(rect.right() - 2.0, rect.bottom()),
                         );
-                        let selected = shelf_file_selected(rt, shelf, path);
-                        if selected || response.hovered() {
+                        let selected = row_selected[row_index];
+                        if selected {
+                            ui.painter().rect_filled(row_rect, radius, selected_bg);
+                        } else if response.hovered() {
                             ui.painter().rect_filled(
                                 row_rect,
                                 egui::CornerRadius::same(4),
-                                if selected { selected_bg } else { p.hover },
+                                p.hover,
                             );
                         }
                         let name = path.rsplit('/').next().unwrap_or(path);

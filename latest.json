@@ -1,11 +1,11 @@
 {
-  "version": "0.5.4",
-  "url": "https://raw.githubusercontent.com/jiangtaiduo/LazeCode/main/releases/LazeCode-0.5.4-macos-aarch64.app.tar.gz",
-  "sha256": "53a29a0308bd439244f12a08ea1727a5501c792e4d62bce90a407a0491b1c004",
-  "notes": "### Fixed\n\n- Opening a project (or any native file dialog) no longer closes the app:\n  `NSOpenPanel.runModal` runs a nested runloop inside our own winit callback,\n  and AppKit hands runloop blocks and delayed gesture events back to winit\n  re-entrantly, so the extra frame panicked where the panic cannot unwind and\n  the process aborted. Nested dispatches are dropped while a handler runs.\n- Panics are appended to `~/Library/Logs/LazeCode/panic.log` with the version,\n  thread, location, message and backtrace, so a Finder-launched abort no longer\n  leaves only stripped frames in the crash report.\n\n---\n\n### 修复\n\n- 打开项目（以及其他原生文件对话框）不再导致应用退出：\n  `NSOpenPanel.runModal` 在我们的 winit 回调里嵌套 runloop 时，AppKit 会把\n  runloop block 与延迟手势事件重入派发回 winit，多出来的那一帧 panic 后无法\n  unwind，进程直接被 abort。现在回调执行期间的嵌套派发会被丢弃。\n- panic 会追加写入 `~/Library/Logs/LazeCode/panic.log`（版本、线程、位置、\n  消息与堆栈），Finder 启动的进程崩溃后不再只剩无符号帧。",
+  "version": "0.5.5",
+  "url": "https://raw.githubusercontent.com/jiangtaiduo/LazeCode/main/releases/LazeCode-0.5.5-macos-aarch64.app.tar.gz",
+  "sha256": "497341cc0edef425c5eda706ee6a0f032bb40a307c7f463b3d9f46d6f85ed4eb",
+  "notes": "### Added\n\n- Terminal dock tabs now visualize the session state — outputting,\n  running, idle, cleanly ended, or non-zero exit — with a status glyph,\n  tinted titles and English/Chinese tooltips, without disturbing custom\n  tab renames.\n\n### Fixed\n\n- Press-and-drag text selection in the editor anchors at the press point\n  instead of the previous cursor, with auto-scroll while dragging, and\n  fast swipes, secondary-button drags, scrolled-gutter clicks,\n  shift-reverse, double-click and collapsed drags all behave. Terminal\n  fast swipes resolve to cell bounds, the find bar no longer lets clicks\n  fall through, sidebar-tree secondary drags no longer start file moves,\n  and scrollbars start dragging on press while ignoring the secondary\n  button.\n- Multi-selection in the Changes tree, Files tree and Shelf now renders\n  as one contiguous block — header, directory and child rows merge with\n  no gaps, and rounded corners appear only at the outer edges of a run.\n\n---\n\n### 新增\n\n- 终端 Dock 标签新增会话状态可视化：区分输出中、运行中、空闲、已正常\n  结束与非零退出，带状态字形、标题染色与中英文提示，自定义重命名不受影响。\n\n### 修复\n\n- 编辑器按住拖选文本改以按下位置为起点（拖动时自动滚动），快速滑动、\n  次按钮拖动、滚动区点击、Shift 反选、双击与折叠拖选均已覆盖；终端快速\n  滑动按单元格边界选中，查找条不再穿透点击，文件树次按钮拖动不再触发\n  文件移动，滚动条按下立即拖动并忽略次按钮。\n- 变更树、文件树与暂存架（Shelf）的多选现渲染为连续整体：表头、目录与\n  子行之间无缝隙，圆角只出现在选中块的外侧边缘。",
   "min_os": "",
   "arch": "aarch64",
   "kind": "app-bundle",
-  "signature": "48nFtgWR/vr6t2uKlxjJwnbMjbqloPPXKZdyZwDL8r5oENWU1MYF5PIpVAWR3p5u4pNI5EBwVF8qTugiFm5MDQ==",
-  "date": "2026-12-11"
+  "signature": "biWzd91EwZJvnXDbKTHkAFlyRQaEbW5nPFVEmPxs934OfpcXS+Lmr9I357ZYNBltKmsb/vTaz/8Xh3AAS94/BQ==",
+  "date": "2026-12-14"
 }

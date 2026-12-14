@@ -6,6 +6,29 @@ All notable changes to LazeCode are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.5] - 2026-12-14
+
+### Added
+
+- Terminal dock tabs now visualize the session state — outputting,
+  running, idle, cleanly ended, or non-zero exit — with a status glyph,
+  tinted titles and English/Chinese tooltips, without disturbing custom
+  tab renames.
+
+### Fixed
+
+- Press-and-drag text selection in the editor anchors at the press point
+  instead of the previous cursor, with auto-scroll while dragging, and
+  fast swipes, secondary-button drags, scrolled-gutter clicks,
+  shift-reverse, double-click and collapsed drags all behave. Terminal
+  fast swipes resolve to cell bounds, the find bar no longer lets clicks
+  fall through, sidebar-tree secondary drags no longer start file moves,
+  and scrollbars start dragging on press while ignoring the secondary
+  button.
+- Multi-selection in the Changes tree, Files tree and Shelf now renders
+  as one contiguous block — header, directory and child rows merge with
+  no gaps, and rounded corners appear only at the outer edges of a run.
+
 ## [0.5.4] - 2026-12-11
 
 ### Fixed

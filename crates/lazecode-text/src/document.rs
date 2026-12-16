@@ -288,10 +288,10 @@ impl Document {
     /// document *before* any of the edits; they must not overlap. Returns
     /// `false` (and leaves the document untouched) for an invalid batch.
     pub fn apply_text_edits(&mut self, edits: &[crate::LspTextEdit]) -> bool {
-        if edits.is_empty() {
+        if self.read_only || edits.is_empty() {
             return false;
         }
-        let mut specs: Vec<(usize, usize, &str)> = Vec::with_capacity(edits.len());
+        let mut specs: Vec<(usize, usize, String)> = Vec::with_capacity(edits.len());
         for edit in edits {
             if (edit.start_line, edit.start_character) > (edit.end_line, edit.end_character) {
                 return false;
@@ -305,7 +305,7 @@ impl Document {
             if end < start {
                 return false;
             }
-            specs.push((start, end, edit.new_text.as_str()));
+            specs.push((start, end, normalise_newlines(&edit.new_text)));
         }
         specs.sort_by_key(|(start, end, _)| (*start, *end));
         for pair in specs.windows(2) {
@@ -361,6 +361,9 @@ impl Document {
 
     /// Delete the current selection as one undoable edit.
     pub fn delete_selection(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let Some((start, end)) = self.selection_char_range() else {
             return false;
         };
@@ -480,6 +483,9 @@ impl Document {
     }
 
     pub fn insert_text(&mut self, text: &str) {
+        if self.read_only {
+            return;
+        }
         let text = normalise_newlines(text);
         if text.is_empty() {
             return;
@@ -506,11 +512,11 @@ impl Document {
     }
 
     pub fn insert_tab(&mut self) {
-        let col = self.cursor.col;
         let stops = self.tab_width.max(1);
-        let width = stops - (col % stops);
         let text = if self.use_spaces {
-            " ".repeat(width)
+            let line = self.line_content(self.cursor.line);
+            let visual = Self::visual_col(&line, self.cursor.col, stops);
+            " ".repeat(stops - (visual % stops))
         } else {
             "\t".to_string()
         };
@@ -518,6 +524,9 @@ impl Document {
     }
 
     pub fn newline(&mut self) {
+        if self.read_only {
+            return;
+        }
         let current_line = self.line_content(self.cursor.line);
         let leading: String = current_line
             .chars()
@@ -545,6 +554,9 @@ impl Document {
     }
 
     pub fn backspace(&mut self) {
+        if self.read_only {
+            return;
+        }
         if let Some((start, end)) = self.selection_char_range() {
             self.apply_edit(start, end, "", MergeKind::None);
             return;
@@ -567,6 +579,9 @@ impl Document {
     }
 
     pub fn delete_forward(&mut self) {
+        if self.read_only {
+            return;
+        }
         if let Some((start, end)) = self.selection_char_range() {
             self.apply_edit(start, end, "", MergeKind::None);
             return;
@@ -593,10 +608,10 @@ impl Document {
     }
 
     fn shift_selection(&mut self, indent: bool) {
-        let (first, last) = match self.selection_char_range() {
-            Some((start, end)) => (self.rope.char_to_line(start), self.rope.char_to_line(end)),
-            None => (self.cursor.line, self.cursor.line),
-        };
+        if self.read_only {
+            return;
+        }
+        let (first, last) = self.selected_line_range();
         let width = if self.use_spaces { self.tab_width } else { 1 };
         let indent_text = if self.use_spaces {
             " ".repeat(self.tab_width)
@@ -684,11 +699,11 @@ impl Document {
     }
 
     pub fn toggle_comment(&mut self) {
+        if self.read_only {
+            return;
+        }
         let (prefix, suffix) = comment_tokens(&self.path);
-        let (first, last) = match self.selection_char_range() {
-            Some((start, end)) => (self.rope.char_to_line(start), self.rope.char_to_line(end)),
-            None => (self.cursor.line, self.cursor.line),
-        };
+        let (first, last) = self.selected_line_range();
         let has_non_empty = (first..=last).any(|line| !self.line_content(line).trim().is_empty());
         let all_commented = has_non_empty
             && (first..=last).all(|line| {
@@ -730,7 +745,30 @@ impl Document {
         self.finish_multi_edit(undo_len, before);
     }
 
+    /// Inclusive range of the lines touched by the current selection, or the
+    /// caret's line when there is no selection. An exclusive selection end at
+    /// column 0 of the following line does not include that line.
+    fn selected_line_range(&self) -> (usize, usize) {
+        match self.selection_char_range() {
+            Some((start, end)) => {
+                let first = self.rope.char_to_line(start);
+                let end_line = self.rope.char_to_line(end);
+                let last =
+                    if end > start && end_line > first && end == self.rope.line_to_char(end_line) {
+                        end_line - 1
+                    } else {
+                        end_line
+                    };
+                (first, last)
+            }
+            None => (self.cursor.line, self.cursor.line),
+        }
+    }
+
     fn apply_edit(&mut self, start: usize, end: usize, text: &str, merge: MergeKind) {
+        if self.read_only {
+            return;
+        }
         let start = start.min(self.rope.len_chars());
         let end = end.min(self.rope.len_chars()).max(start);
         let removed = self.rope.slice(start..end).to_string();
@@ -808,7 +846,7 @@ impl Document {
         let inserted_len = edit.inserted.chars().count();
         match merge {
             MergeKind::Insert => {
-                if start == edit.start + inserted_len {
+                if removed.is_empty() && start == edit.start + inserted_len {
                     edit.inserted.push_str(inserted);
                     group.after = self.cursor;
                     group.min_line = min_line_for_edits(&self.rope, &group.edits);
@@ -840,6 +878,9 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let Some(group) = self.undo.pop() else {
             return false;
         };
@@ -863,6 +904,9 @@ impl Document {
     }
 
     pub fn redo(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let Some(group) = self.redo.pop() else {
             return false;
         };
@@ -1000,7 +1044,7 @@ impl Document {
             anyhow::bail!("file was decoded with replacement characters; saving would corrupt it");
         }
         let text = self.text();
-        lazecode_fs::file::write_text_file(
+        lazecode_fs::file::write_text_file_preserving_link(
             &self.path,
             &text,
             self.encoding,
@@ -1030,10 +1074,9 @@ impl Document {
         true
     }
 
-    /// Character ranges (start, end) of every match in the document.
-    pub fn find_all(&self, query: &str, options: MatchOptions) -> Vec<(Cursor, Cursor)> {
+    fn find_regex(query: &str, options: MatchOptions) -> Option<regex::Regex> {
         if query.is_empty() {
-            return Vec::new();
+            return None;
         }
         let pattern = if options.regex {
             query.to_string()
@@ -1045,20 +1088,29 @@ impl Document {
         } else {
             pattern
         };
-        let Ok(regex) = regex::RegexBuilder::new(&pattern)
+        regex::RegexBuilder::new(&pattern)
             .case_insensitive(!options.case_sensitive)
             .size_limit(4 * 1024 * 1024)
             .build()
-        else {
+            .ok()
+    }
+
+    /// Character ranges (start, end) of every match in the document.
+    pub fn find_all(&self, query: &str, options: MatchOptions) -> Vec<(Cursor, Cursor)> {
+        let Some(regex) = Self::find_regex(query, options) else {
             return Vec::new();
         };
         let mut matches = Vec::new();
         for line in 0..self.rope.len_lines() {
             let text = self.line_content(line);
+            let mut last_byte = 0usize;
+            let mut last_char = 0usize;
             for found in regex.find_iter(&text) {
-                let start = text[..found.start()].chars().count();
+                let start = last_char + text[last_byte..found.start()].chars().count();
                 let end = start + text[found.start()..found.end()].chars().count();
                 matches.push((Cursor { line, col: start }, Cursor { line, col: end }));
+                last_byte = found.end();
+                last_char = end;
                 if matches.len() >= 10_000 {
                     return matches;
                 }
@@ -1068,24 +1120,121 @@ impl Document {
     }
 
     pub fn replace_match(&mut self, start: Cursor, end: Cursor, replacement: &str) {
+        if self.read_only {
+            return;
+        }
+        let replacement = normalise_newlines(replacement);
         let s = self.char_index(start);
         let e = self.char_index(end);
-        self.apply_edit(s, e, replacement, MergeKind::None);
+        self.apply_edit(s, e, &replacement, MergeKind::None);
+        self.cursor = self.cursor_at(s + replacement.chars().count());
+        self.selection = None;
+    }
+
+    /// Replace one match, expanding `$1`-style captures when `options.regex`
+    /// is enabled (matching Replace in Files semantics).
+    pub fn replace_match_with_options(
+        &mut self,
+        start: Cursor,
+        end: Cursor,
+        query: &str,
+        replacement: &str,
+        options: MatchOptions,
+    ) {
+        if self.read_only {
+            return;
+        }
+        let replacement = normalise_newlines(replacement);
+        let s = self.char_index(start);
+        let e = self.char_index(end);
+        let replacement = if options.regex {
+            let expanded = Self::find_regex(query, options).and_then(|regex| {
+                if start.line == end.line {
+                    let line = self.line_content(start.line);
+                    let mut last_byte = 0usize;
+                    let mut last_char = 0usize;
+                    for captures in regex.captures_iter(&line) {
+                        let Some(found) = captures.get(0) else {
+                            continue;
+                        };
+                        let start_col = last_char + line[last_byte..found.start()].chars().count();
+                        let end_col = start_col + line[found.start()..found.end()].chars().count();
+                        last_byte = found.end();
+                        last_char = end_col;
+                        if start_col == start.col && end_col == end.col {
+                            let mut expanded = String::new();
+                            captures.expand(&replacement, &mut expanded);
+                            return Some(expanded);
+                        }
+                    }
+                }
+                let matched = self.rope.slice(s..e).to_string();
+                regex.captures(&matched).map(|captures| {
+                    let mut expanded = String::new();
+                    captures.expand(&replacement, &mut expanded);
+                    expanded
+                })
+            });
+            expanded.unwrap_or(replacement)
+        } else {
+            replacement
+        };
+        self.apply_edit(s, e, &replacement, MergeKind::None);
         self.cursor = self.cursor_at(s + replacement.chars().count());
         self.selection = None;
     }
 
     pub fn replace_all(&mut self, query: &str, replacement: &str, options: MatchOptions) -> usize {
-        let matches = self.find_all(query, options);
+        if self.read_only {
+            return 0;
+        }
+        let replacement = normalise_newlines(replacement);
         let undo_len = self.undo.len();
         let before = self.cursor;
-        for (start, end) in matches.iter().rev() {
-            let s = self.char_index(*start);
-            let e = self.char_index(*end);
-            self.apply_edit(s, e, replacement, MergeKind::None);
+        let count;
+        if options.regex {
+            let Some(regex) = Self::find_regex(query, options) else {
+                return 0;
+            };
+            let mut edits: Vec<(usize, usize, String)> = Vec::new();
+            'lines: for line in 0..self.rope.len_lines() {
+                let text = self.line_content(line);
+                let base = self.rope.line_to_char(line);
+                let mut last_byte = 0usize;
+                let mut last_char = 0usize;
+                for captures in regex.captures_iter(&text) {
+                    let Some(found) = captures.get(0) else {
+                        continue;
+                    };
+                    let start_col = last_char + text[last_byte..found.start()].chars().count();
+                    let end_col = start_col + text[found.start()..found.end()].chars().count();
+                    let mut expanded = String::new();
+                    captures.expand(&replacement, &mut expanded);
+                    edits.push((base + start_col, base + end_col, expanded));
+                    last_byte = found.end();
+                    last_char = end_col;
+                    if edits.len() >= 10_000 {
+                        break 'lines;
+                    }
+                }
+            }
+            count = edits.len();
+            for (s, e, text) in edits.iter().rev() {
+                self.apply_edit(*s, *e, text, MergeKind::None);
+            }
+        } else {
+            let matches = self.find_all(query, options);
+            count = matches.len();
+            for (start, end) in matches.iter().rev() {
+                let s = self.char_index(*start);
+                let e = self.char_index(*end);
+                self.apply_edit(s, e, &replacement, MergeKind::None);
+            }
         }
-        self.finish_multi_edit(undo_len, before);
-        matches.len()
+        if count > 0 {
+            self.finish_multi_edit(undo_len, before);
+        }
+        count
     }
 
     pub fn cursor_line_text(&self) -> String {
@@ -1344,6 +1493,22 @@ mod edit_tests {
     }
 
     #[test]
+    fn insert_tab_at_caret_advances_to_next_visual_tab_stop() {
+        let mut plain = doc("hello");
+        plain.set_cursor(Cursor { line: 0, col: 5 }, false);
+        plain.insert_tab();
+        assert_eq!(plain.text(), "hello   ");
+        assert_eq!(plain.cursor.col, 8);
+
+        // Wide glyphs occupy two visual columns when computing the next stop.
+        let mut wide = doc("商");
+        wide.set_cursor(Cursor { line: 0, col: 1 }, false);
+        wide.insert_tab();
+        assert_eq!(wide.text(), "商  ");
+        assert_eq!(wide.cursor.col, 3);
+    }
+
+    #[test]
     fn replace_all_is_one_undo_group() {
         let mut doc = doc("foo foo foo\n");
         assert_eq!(doc.replace_all("foo", "bar", MatchOptions::default()), 3);
@@ -1414,11 +1579,128 @@ mod comment_tests {
         doc.ensure_highlight(0, 11);
         assert!(!has_keyword(&doc), "redo left stale syntax spans on line 0");
     }
+
+    #[test]
+    fn merging_single_char_insert_does_not_swallow_selection_replacement() {
+        let mut doc = doc_at("test.txt", "ab");
+        doc.set_cursor(Cursor { line: 0, col: 0 }, false);
+        doc.insert_text("x");
+        doc.selection = Some(Selection {
+            anchor: Cursor { line: 0, col: 1 },
+            head: Cursor { line: 0, col: 2 },
+        });
+        doc.insert_text("y");
+        assert_eq!(doc.text(), "xyb");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "xab");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "ab");
+    }
+
+    #[test]
+    fn read_only_documents_reject_all_mutating_apis() {
+        let mut doc = doc_at("readme.txt", "hello\n");
+        doc.read_only = true;
+        doc.insert_text("x");
+        doc.newline();
+        doc.backspace();
+        doc.delete_forward();
+        doc.toggle_comment();
+        doc.indent_selection();
+        doc.replace_match(
+            Cursor { line: 0, col: 0 },
+            Cursor { line: 0, col: 5 },
+            "bye",
+        );
+        doc.replace_all("hello", "bye", MatchOptions::default());
+        assert!(!doc.apply_text_edits(&[crate::LspTextEdit::new(0, 0, 0, 5, "bye")]));
+        assert_eq!(doc.text(), "hello\n");
+    }
+
+    #[test]
+    fn read_only_undo_redo_and_delete_selection_are_rejected() {
+        let mut doc = doc_at("readme.txt", "hello\n");
+        doc.insert_text("x");
+        doc.read_only = true;
+        assert!(!doc.undo());
+        assert_eq!(doc.text(), "xhello\n");
+        doc.selection = Some(Selection {
+            anchor: Cursor { line: 0, col: 0 },
+            head: Cursor { line: 0, col: 1 },
+        });
+        assert!(!doc.delete_selection());
+        assert_eq!(doc.text(), "xhello\n");
+        doc.read_only = false;
+        assert!(doc.undo());
+        doc.read_only = true;
+        assert!(!doc.redo());
+        assert_eq!(doc.text(), "hello\n");
+    }
+
+    #[test]
+    fn lsp_text_edits_normalise_crlf_new_text() {
+        let mut doc = doc_at("test.txt", "one\ntwo\n");
+        assert!(doc.apply_text_edits(&[crate::LspTextEdit::new(0, 0, 0, 3, "a\r\nb")]));
+        assert_eq!(doc.text(), "a\nb\ntwo\n");
+    }
+
+    #[test]
+    fn multiline_ops_skip_line_started_by_selection_end() {
+        let mut doc = doc_at("test.txt", "a\nb\nc\n");
+        doc.selection = Some(Selection {
+            anchor: Cursor { line: 0, col: 0 },
+            head: Cursor { line: 2, col: 0 },
+        });
+        doc.indent_selection();
+        assert_eq!(doc.text(), "    a\n    b\nc\n");
+        let mut doc = doc_at("test.txt", "a\nb\nc\n");
+        doc.selection = Some(Selection {
+            anchor: Cursor { line: 0, col: 0 },
+            head: Cursor { line: 2, col: 0 },
+        });
+        doc.toggle_comment();
+        assert_eq!(doc.text(), "// a\n// b\nc\n");
+    }
+
+    #[test]
+    fn regex_replace_expands_captures() {
+        let mut doc = doc_at("test.txt", "foobar\n");
+        let options = MatchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        let n = doc.replace_all("(foo)(bar)", "$2$1", options);
+        assert_eq!(n, 1);
+        assert_eq!(doc.text(), "barfoo\n");
+
+        let mut single = doc_at("test.txt", "xfoobar\n");
+        let matches = single.find_all(r"\B(foo)(bar)", options);
+        assert_eq!(matches.len(), 1);
+        single.replace_match_with_options(
+            matches[0].0,
+            matches[0].1,
+            r"\B(foo)(bar)",
+            "$2-$1\r\n",
+            options,
+        );
+        assert_eq!(single.text(), "xbar-foo\n\n");
+    }
 }
 
 #[cfg(test)]
 mod reload_tests {
     use super::*;
+
+    #[test]
+    fn read_only_guard_does_not_allow_snapshot_mutation() {
+        let mut doc = Document::empty(PathBuf::from("snap.txt"), 4, true);
+        doc.rope = Rope::from_str("blob\n");
+        doc.read_only = true;
+        doc.toggle_comment();
+        assert_eq!(doc.text(), "blob\n");
+        assert!(!doc.apply_text_edits(&[crate::LspTextEdit::new(0, 0, 0, 4, "edit")]));
+        assert_eq!(doc.text(), "blob\n");
+    }
 
     #[test]
     fn reload_with_identical_content_keeps_undo_history() {

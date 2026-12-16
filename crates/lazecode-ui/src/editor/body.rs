@@ -229,14 +229,14 @@ pub(super) fn draw_file_inner(
             return;
         };
         let doc = &mut file_tab.doc;
-        let lines = doc.line_count();
+        let mut lines = doc.line_count();
         let view_h = content.height();
         let visible_rows = (view_h / line_h).ceil() as usize + 2;
         let scroll_offset = doc.scroll_line * line_h;
-        let max_scroll = ((lines as f32 * line_h) - view_h).max(0.0);
+        let mut max_scroll = ((lines as f32 * line_h) - view_h).max(0.0);
         doc.scroll_line = (scroll_offset / line_h).clamp(0.0, max_scroll / line_h);
-        let first = doc.scroll_line.floor() as usize;
-        let last = (first + visible_rows).min(lines.saturating_sub(1));
+        let mut first = doc.scroll_line.floor() as usize;
+        let mut last = (first + visible_rows).min(lines.saturating_sub(1));
         doc.ensure_highlight(
             first.saturating_sub(20),
             (last + 20).min(lines.saturating_sub(1)),
@@ -303,11 +303,13 @@ pub(super) fn draw_file_inner(
                 rt.editor_cursor_moved_at = Some(now_t);
                 if let Some(pos) = pos {
                     let cursor = cursor_from_pos(
+                        ui.ctx(),
                         pos,
                         content,
                         gutter.right(),
                         doc,
-                        char_w,
+                        &font,
+                        theme,
                         line_h,
                         tab_width,
                     );
@@ -324,11 +326,13 @@ pub(super) fn draw_file_inner(
                     rt.editor_cursor_moved_at = Some(now_t);
                     if let Some(pos) = pos {
                         let cursor = cursor_from_pos(
+                            ui.ctx(),
                             pos,
                             content,
                             gutter.right(),
                             doc,
-                            char_w,
+                            &font,
+                            theme,
                             line_h,
                             tab_width,
                         );
@@ -362,7 +366,8 @@ pub(super) fn draw_file_inner(
                     if let Some(pos) = drag_pos {
                         if primary_down {
                             auto_scroll_editor_drag(
-                                ui, doc, pos, content, line_h, char_w, tab_width, max_scroll, dt,
+                                ui, doc, pos, content, line_h, char_w, &font, theme, tab_width,
+                                max_scroll, dt,
                             );
                         }
                     }
@@ -418,9 +423,25 @@ pub(super) fn draw_file_inner(
         // navigation moving focus onto some button must not mute the editor.
         if focused && !overlays_open && !ui.ctx().text_edit_focused() {
             let prev_cursor = doc.cursor;
+            let prev_rev = doc.revision;
+            let prev_dirty = doc.dirty;
             handle_editor_input(ui, doc, &mut pending, tab_id, rt);
             if doc.cursor != prev_cursor || !pending.is_empty() || !rt.ime_preedit.is_empty() {
                 rt.editor_cursor_moved_at = Some(now_t);
+            }
+            if doc.dirty != prev_dirty {
+                ui.ctx().request_repaint();
+            }
+            if doc.revision != prev_rev {
+                lines = doc.line_count();
+                max_scroll = ((lines as f32 * line_h) - view_h).max(0.0);
+                doc.scroll_line = doc.scroll_line.clamp(0.0, max_scroll / line_h);
+                first = doc.scroll_line.floor() as usize;
+                last = (first + visible_rows).min(lines.saturating_sub(1));
+                doc.ensure_highlight(
+                    first.saturating_sub(20),
+                    (last + 20).min(lines.saturating_sub(1)),
+                );
             }
         }
 
@@ -447,10 +468,17 @@ pub(super) fn draw_file_inner(
         let scroll_line = doc.scroll_line;
         let scroll_x = doc.scroll_x;
         let tab_w = tab_width.max(1);
-        let mut line_chars: Vec<char> = Vec::new();
-        let mut line_kinds: Vec<TokenKind> = Vec::new();
         for line_index in first..=last {
             let y = content.top() + (line_index as f32 - scroll_line) * line_h;
+            let text = doc.line_content(line_index);
+            let line_layout = layout_line(
+                ui.ctx(),
+                &text,
+                doc.highlighter.spans(line_index),
+                &font,
+                theme,
+                tab_w,
+            );
             if line_index == first && scroll_line.fract() > 0.0 {
                 // still draw; clipping handles the partial row
             }
@@ -465,7 +493,6 @@ pub(super) fn draw_file_inner(
                 );
             }
             if rt.find.open && !rt.find.matches.is_empty() {
-                let line_text = doc.line_content(line_index);
                 let active_idx = rt.find.index % rt.find.matches.len();
                 for (mi, &(m_start, m_end)) in rt.find.matches.iter().enumerate() {
                     if m_end.line < line_index || m_start.line > line_index {
@@ -482,11 +509,11 @@ pub(super) fn draw_file_inner(
                         doc.line_content_len(line_index)
                     };
                     if c0 < c1 {
-                        let v0 = Document::visual_col(&line_text, c0, tab_w);
-                        let v1 = Document::visual_col(&line_text, c1, tab_w);
+                        let x0 = line_layout.x_at(c0);
+                        let x1 = line_layout.x_at(c1);
                         let m_rect = Rect::from_min_size(
-                            Pos2::new(content.left() + v0 as f32 * char_w - scroll_x, y),
-                            Vec2::new(((v1 - v0) as f32 * char_w).max(2.0), line_h),
+                            Pos2::new(content.left() + x0 - scroll_x, y),
+                            Vec2::new((x1 - x0).max(2.0), line_h),
                         );
                         let is_cur = mi == active_idx;
                         painter.rect_filled(
@@ -511,13 +538,12 @@ pub(super) fn draw_file_inner(
                 let a = start.max(line_start);
                 let b = end.min(line_start + line_len);
                 if a < b {
-                    let line_text = doc.line_content(line_index);
-                    let v0 = Document::visual_col(&line_text, a - line_start, tab_w);
-                    let v1 = Document::visual_col(&line_text, b - line_start, tab_w);
+                    let x0 = line_layout.x_at(a - line_start);
+                    let x1 = line_layout.x_at(b - line_start);
                     painter.rect_filled(
                         Rect::from_min_size(
-                            Pos2::new(content.left() + v0 as f32 * char_w - scroll_x, y),
-                            Vec2::new(((v1 - v0) as f32 * char_w).max(2.0), line_h),
+                            Pos2::new(content.left() + x0 - scroll_x, y),
+                            Vec2::new((x1 - x0).max(2.0), line_h),
                         ),
                         0.0,
                         p.selection,
@@ -550,21 +576,11 @@ pub(super) fn draw_file_inner(
                     },
                 );
             }
-            let text = doc.line_content(line_index);
-            let spans = doc.highlighter.spans(line_index);
-            draw_line_runs(
+            paint_line_layout(
                 &painter,
-                &text,
-                spans,
+                &line_layout,
                 content.left() - scroll_x,
-                y,
-                line_h,
-                char_w,
-                tab_w,
-                &font,
-                theme,
-                &mut line_chars,
-                &mut line_kinds,
+                y + line_h * 0.5,
             );
             // LSP diagnostics: one underline per diagnostic per visible line.
             // Multi-line ranges clip to the current row.
@@ -595,10 +611,9 @@ pub(super) fn draw_file_inner(
                         }
                         end_col = (start_col + 1).min(text_len);
                     }
-                    let v0 = Document::visual_col(&text, start_col, tab_w);
-                    let v1 = Document::visual_col(&text, end_col, tab_w);
-                    let x0 = (content.left() + v0 as f32 * char_w - scroll_x).max(content.left());
-                    let x1 = (content.left() + v1 as f32 * char_w - scroll_x)
+                    let x0 = (content.left() + line_layout.x_at(start_col) - scroll_x)
+                        .max(content.left());
+                    let x1 = (content.left() + line_layout.x_at(end_col) - scroll_x)
                         .max(x0 + 2.0)
                         .min(content.right());
                     if x1 <= content.left() || x0 >= content.right() {
@@ -635,8 +650,15 @@ pub(super) fn draw_file_inner(
         if focused && !overlays_open {
             let line = cursor.line.min(lines.saturating_sub(1));
             let line_text = doc.line_content(line);
-            let vcol = Document::visual_col(&line_text, cursor.col, tab_w);
-            let x = content.left() + vcol as f32 * char_w - doc.scroll_x;
+            let line_layout = layout_line(
+                ui.ctx(),
+                &line_text,
+                doc.highlighter.spans(line),
+                &font,
+                theme,
+                tab_w,
+            );
+            let x = content.left() + line_layout.x_at(cursor.col) - doc.scroll_x;
             let y = content.top() + (line as f32 - doc.scroll_line) * line_h;
             let cursor_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(char_w, line_h));
             if let Some(state) = rt.lsp.completion.as_mut() {
@@ -667,21 +689,21 @@ pub(super) fn draw_file_inner(
                     );
                 }
                 if !rt.ime_preedit.is_empty() {
-                    let preedit_rect = Rect::from_min_size(
-                        Pos2::new(x, y),
-                        Vec2::new(char_w * rt.ime_preedit.chars().count() as f32, line_h),
-                    );
-                    ui.painter().text(
-                        Pos2::new(x, y + line_h * 0.5),
-                        Align2::LEFT_CENTER,
-                        &rt.ime_preedit,
-                        font.clone(),
+                    let preedit =
+                        ui.painter()
+                            .layout_no_wrap(rt.ime_preedit.clone(), font.clone(), p.text);
+                    let preedit_size = preedit.size();
+                    let preedit_left = x;
+                    let preedit_bottom = y + line_h - 1.0;
+                    ui.painter().galley(
+                        Pos2::new(x, y + line_h * 0.5 - preedit_size.y * 0.5),
+                        preedit,
                         p.text,
                     );
                     ui.painter().line_segment(
                         [
-                            Pos2::new(preedit_rect.left(), preedit_rect.bottom() - 1.0),
-                            Pos2::new(preedit_rect.right(), preedit_rect.bottom() - 1.0),
+                            Pos2::new(preedit_left, preedit_bottom),
+                            Pos2::new(preedit_left + preedit_size.x, preedit_bottom),
                         ],
                         Stroke::new(1.0, p.accent),
                     );
@@ -697,7 +719,17 @@ pub(super) fn draw_file_inner(
                 .input(|input| input.pointer.hover_pos())
                 .filter(|pos| content.contains(*pos) && !ui.input(|input| input.pointer.any_down()))
                 .map(|pos| {
-                    cursor_from_pos(pos, content, gutter.right(), doc, char_w, line_h, tab_width)
+                    cursor_from_pos(
+                        ui.ctx(),
+                        pos,
+                        content,
+                        gutter.right(),
+                        doc,
+                        &font,
+                        theme,
+                        line_h,
+                        tab_w,
+                    )
                 });
         }
         if let Some(cursor) = hover_cursor {
@@ -750,70 +782,139 @@ pub(super) fn draw_file_inner(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_line_runs(
-    painter: &egui::Painter,
+/// A single editor line laid out with the font's real glyph metrics.
+///
+/// The editor used to position text, selections and the caret on a
+/// `unicode-width` grid (`CJK = 2 × monospace cell`). On macOS the CJK
+/// fallback fonts (PingFang/Hiragino) advance by one em, which is narrower
+/// than two Menlo cells, so the rendered line ended before the grid cursor and
+/// every CJK character added another sliver of phantom trailing space. Laying
+/// the line out through egui keeps painting, highlights, hit-testing and the
+/// caret on the same measured coordinates.
+struct LineLayout {
+    galley: Option<std::sync::Arc<egui::Galley>>,
+    /// Caret x offset (relative to the line start) for every source character
+    /// boundary, including the end of the line.
+    x: Vec<f32>,
+}
+
+impl LineLayout {
+    fn x_at(&self, col: usize) -> f32 {
+        let last = self.x.len().saturating_sub(1);
+        self.x.get(col.min(last)).copied().unwrap_or(0.0)
+    }
+
+    fn width(&self) -> f32 {
+        self.x.last().copied().unwrap_or(0.0)
+    }
+
+    /// Source column whose caret boundary is closest to `x`.
+    fn col_at_x(&self, x: f32) -> usize {
+        if self.x.len() <= 1 {
+            return 0;
+        }
+        let index = self.x.partition_point(|&boundary| boundary < x);
+        if index == 0 {
+            0
+        } else if index >= self.x.len() {
+            self.x.len() - 1
+        } else if x - self.x[index - 1] <= self.x[index] - x {
+            index - 1
+        } else {
+            index
+        }
+    }
+}
+
+fn layout_line(
+    ctx: &egui::Context,
     text: &str,
-    spans: &[lazecode_text::HighlightSpan],
-    origin_x: f32,
-    y: f32,
-    line_h: f32,
-    char_w: f32,
-    tab_width: usize,
+    spans: &[HighlightSpan],
     font: &FontId,
     theme: &Theme,
-    chars: &mut Vec<char>,
-    kinds: &mut Vec<TokenKind>,
-) {
-    if text.is_empty() {
-        return;
-    }
-    chars.clear();
-    chars.extend(text.chars());
-    kinds.clear();
-    kinds.resize(chars.len(), TokenKind::Text);
+    tab_width: usize,
+) -> LineLayout {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut kinds = vec![TokenKind::Text; len];
     for span in spans {
-        for kind in kinds
-            .iter_mut()
-            .take(span.end.min(chars.len()))
-            .skip(span.start)
-        {
+        for kind in kinds.iter_mut().take(span.end.min(len)).skip(span.start) {
             *kind = span.kind;
         }
     }
+
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap = egui::text::TextWrapping::no_max_width();
+    job.break_on_newline = false;
+    let mut source_to_expanded = Vec::with_capacity(len + 1);
+    source_to_expanded.push(0usize);
+    let mut expanded_chars = 0usize;
     let mut visual = 0usize;
     let mut index = 0usize;
-    while index < chars.len() {
+    while index < len {
         let kind = kinds[index];
-        let start_visual = visual;
         let mut run = String::new();
-        while index < chars.len() && kinds[index] == kind {
+        while index < len && kinds[index] == kind {
             let ch = chars[index];
             if ch == '\t' {
-                let width = tab_width - (visual % tab_width);
+                let width = tab_width.max(1) - (visual % tab_width.max(1));
                 for _ in 0..width {
                     run.push(' ');
-                    visual += 1;
+                    expanded_chars += 1;
                 }
+                visual += width;
             } else {
-                let width = unicode_width::UnicodeWidthChar::width(ch)
+                run.push(ch);
+                expanded_chars += 1;
+                visual += unicode_width::UnicodeWidthChar::width(ch)
                     .unwrap_or(1)
                     .max(1);
-                run.push(ch);
-                visual += width;
             }
+            source_to_expanded.push(expanded_chars);
             index += 1;
         }
         if !run.is_empty() {
-            painter.text(
-                Pos2::new(origin_x + start_visual as f32 * char_w, y + line_h * 0.5),
-                Align2::LEFT_CENTER,
-                run,
-                font.clone(),
-                token_color(kind, theme),
+            job.append(
+                &run,
+                0.0,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color: token_color(kind, theme),
+                    ..Default::default()
+                },
             );
         }
     }
+
+    if expanded_chars == 0 {
+        return LineLayout {
+            galley: None,
+            x: vec![0.0],
+        };
+    }
+    let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+    let x = source_to_expanded
+        .into_iter()
+        .map(|col| {
+            if galley.rows.is_empty() {
+                0.0
+            } else {
+                galley.pos_from_cursor(egui::text::CCursor::new(col)).left()
+            }
+        })
+        .collect();
+    LineLayout {
+        galley: Some(galley),
+        x,
+    }
+}
+
+fn paint_line_layout(painter: &egui::Painter, layout: &LineLayout, x: f32, center_y: f32) {
+    let Some(galley) = layout.galley.as_ref() else {
+        return;
+    };
+    let pos = Pos2::new(x, center_y - galley.size().y * 0.5);
+    painter.galley(pos, galley.clone(), Color32::WHITE);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -824,6 +925,8 @@ fn auto_scroll_editor_drag(
     content: Rect,
     line_h: f32,
     char_w: f32,
+    font: &FontId,
+    theme: &Theme,
     tab_width: usize,
     max_scroll: f32,
     dt: f32,
@@ -850,10 +953,15 @@ fn auto_scroll_editor_drag(
             .max(0.0) as usize;
         let line = line.min(doc.line_count().saturating_sub(1));
         let line_text = doc.line_content(line);
-        let line_visual_len =
-            Document::visual_col(&line_text, doc.line_content_len(line), tab_width.max(1));
-        let max_line_scroll_x =
-            ((line_visual_len as f32 + 2.0) * char_w - content.width()).max(0.0);
+        let line_layout = layout_line(
+            ui.ctx(),
+            &line_text,
+            doc.highlighter.spans(line),
+            font,
+            theme,
+            tab_width.max(1),
+        );
+        let max_line_scroll_x = (line_layout.width() + 2.0 * char_w - content.width()).max(0.0);
         if doc.scroll_x < max_line_scroll_x {
             let speed = ((pos.x - content.right()) * 6.0).clamp(60.0, 900.0);
             doc.scroll_x = (doc.scroll_x + speed * dt).min(max_line_scroll_x);
@@ -862,41 +970,38 @@ fn auto_scroll_editor_drag(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn cursor_from_pos(
+    ctx: &egui::Context,
     pos: Pos2,
     content: Rect,
     gutter_right: f32,
     doc: &Document,
-    char_w: f32,
+    font: &FontId,
+    theme: &Theme,
     line_h: f32,
     tab_width: usize,
 ) -> Cursor {
     let line = ((pos.y - content.top()) / line_h + doc.scroll_line).floor();
     let line = (line.max(0.0) as usize).min(doc.line_count().saturating_sub(1));
-    let visual_x = if pos.x <= gutter_right {
+    let line_x = if pos.x <= gutter_right {
         0.0
     } else {
         (pos.x - content.left() + doc.scroll_x).max(0.0)
     };
-    let visual_col = ((visual_x / char_w).round()).max(0.0) as usize;
     let text = doc.line_content(line);
-    let mut visual = 0usize;
-    let mut col = 0usize;
-    for ch in text.chars() {
-        if visual >= visual_col {
-            break;
-        }
-        if ch == '\t' {
-            let width = tab_width.max(1) - (visual % tab_width.max(1));
-            visual += width;
-        } else {
-            visual += unicode_width::UnicodeWidthChar::width(ch)
-                .unwrap_or(1)
-                .max(1);
-        }
-        col += 1;
+    let layout = layout_line(
+        ctx,
+        &text,
+        doc.highlighter.spans(line),
+        font,
+        theme,
+        tab_width.max(1),
+    );
+    Cursor {
+        line,
+        col: layout.col_at_x(line_x),
     }
-    Cursor { line, col }
 }
 
 pub(super) fn select_word(doc: &mut Document, cursor: Cursor) {
@@ -974,14 +1079,16 @@ pub(super) fn draw_minimap(
         (m_scroll, s_top, s_h)
     };
 
-    // 绘制代码微缩行（带缩进投影，与编辑器代码轮廓一比一对应）
-    for line_index in 0..total {
+    // 绘制代码微缩行（带缩进投影，与编辑器代码轮廓一比一对应）。
+    // Only iterate rows inside the minimap viewport: scanning from line 0
+    // made every frame O(total lines) for large files even when scrolled.
+    let first_visible = ((minimap_scroll_y / MINIMAP_LINE_H).floor() as usize).min(total);
+    let last_visible =
+        (((minimap_scroll_y + rect.height()) / MINIMAP_LINE_H).ceil() as usize + 1).min(total);
+    for line_index in first_visible..last_visible {
         let y = rect.top() + line_index as f32 * MINIMAP_LINE_H - minimap_scroll_y;
-        if y + MINIMAP_LINE_H < rect.top() {
+        if y + MINIMAP_LINE_H < rect.top() || y > rect.bottom() {
             continue;
-        }
-        if y > rect.bottom() {
-            break;
         }
         let text = doc.line_content(line_index);
         let trimmed = text.trim_start();
@@ -1021,6 +1128,7 @@ pub(super) fn draw_minimap(
         || response.drag_stopped_by(egui::PointerButton::Primary);
     if primary_active && max_editor_scroll > 0.0 {
         if let Some(pos) = response.interact_pointer_pos() {
+            let before = doc.scroll_line;
             if minimap_content_h <= rect.height() {
                 let clicked_line = ((pos.y - rect.top()) / MINIMAP_LINE_H).max(0.0);
                 let target_line = clicked_line - visible_lines * 0.5;
@@ -1030,6 +1138,11 @@ pub(super) fn draw_minimap(
                     / (rect.height() - slider_h).max(1.0))
                 .clamp(0.0, 1.0);
                 doc.scroll_line = (rel_y * max_editor_scroll).clamp(0.0, max_editor_scroll);
+            }
+            if doc.scroll_line != before {
+                // The code lines were painted before the minimap updated the
+                // scroll position; repaint so the new viewport shows now.
+                ui.ctx().request_repaint();
             }
         }
     }

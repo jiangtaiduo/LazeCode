@@ -190,6 +190,7 @@ struct CandidateFile {
     encoding: Option<&'static encoding_rs::Encoding>,
     eol: crate::Eol,
     had_bom: bool,
+    lossy: bool,
     /// Original on-disk bytes, kept only for Replace in Files rollback.
     raw: Option<Vec<u8>>,
 }
@@ -253,6 +254,7 @@ fn candidate_files<'a>(
                 encoding: file.encoding,
                 eol: file.eol,
                 had_bom: file.had_bom,
+                lossy: file.lossy,
                 raw: keep_raw.then_some(bytes),
             })
         }))
@@ -416,6 +418,11 @@ fn replace_in_files_bounded(
         if count == 0 {
             continue;
         }
+        if candidate.lossy {
+            return Err(FsError::Lossy {
+                path: candidate.path,
+            });
+        }
         // A literal query's replacement is text, not a regex expansion:
         // `$HOME` and `$1` must survive verbatim. Real regex queries keep
         // capture expansion.
@@ -435,7 +442,14 @@ fn replace_in_files_bounded(
             candidate.encoding,
             candidate.eol,
             candidate.had_bom,
-        )?;
+        )
+        .map_err(|err| match err {
+            FsError::Unmappable { encoding, .. } => FsError::Unmappable {
+                path: candidate.path.clone(),
+                encoding,
+            },
+            other => other,
+        })?;
         let before_bytes = candidate
             .raw
             .expect("replace walks always keep the original bytes");
@@ -590,6 +604,29 @@ mod tests {
         let hits = search_in_files(dir.path(), "main", &options, None).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].start, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_in_files_skips_leaf_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target.txt");
+        std::fs::write(&target, "needle\n").unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let options = SearchOptions::default();
+        assert_eq!(
+            replace_in_files(dir.path(), "needle", "changed", &options, None).unwrap(),
+            0,
+            "replace must not follow a symlink out of the search root"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "needle\n");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[test]

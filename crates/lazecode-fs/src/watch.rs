@@ -263,7 +263,11 @@ fn is_watch_ignored(root: &Path, path: &Path, ignored_patterns: &[String]) -> bo
     relative.components().enumerate().any(|(idx, component)| {
         let name = component.as_os_str().to_string_lossy();
         let is_dir = idx + 1 < count || path.is_dir();
-        matches!(&*name, "target" | "dist") || crate::is_ignored_pattern(&name, is_dir, configured)
+        // The tree scanner keeps a top-level `target`/`dist` node but does
+        // not descend into it by default. Ignore descendants only; the
+        // directory node itself must still produce create/delete events.
+        (idx + 1 < count && matches!(&*name, "target" | "dist"))
+            || crate::is_ignored_pattern(&name, is_dir, configured)
     })
 }
 

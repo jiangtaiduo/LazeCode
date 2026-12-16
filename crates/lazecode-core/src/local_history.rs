@@ -528,8 +528,14 @@ impl LocalHistoryStore {
             label,
             changes: records,
         });
-        self.prune_locked(&mut index, now_ms);
+        let stale_blobs = self.prune_locked(&mut index, now_ms);
         self.save_index_locked(&index)?;
+        // Delete orphaned blobs only after the index that no longer references
+        // them is durable; a crash in between can leak files, never dangle a
+        // live reference.
+        for path in stale_blobs {
+            let _ = std::fs::remove_file(path);
+        }
         Ok(Some(id))
     }
 
@@ -627,14 +633,21 @@ impl LocalHistoryStore {
 
     /// Read stored bytes for a [`SnapshotState::Blob`].
     pub fn read_blob_bytes(&self, state: &SnapshotState) -> Option<Vec<u8>> {
-        let SnapshotState::Blob { sha256, .. } = state else {
+        let SnapshotState::Blob { sha256, size, .. } = state else {
             return None;
         };
         let path = self.blobs_dir().join(sha256);
         let compressed = std::fs::read(&path).ok()?;
-        let mut decoder = ZlibDecoder::new(compressed.as_slice());
+        let decoder = ZlibDecoder::new(compressed.as_slice());
+        let limit = (*size).min(MAX_HISTORY_FILE_BYTES as u64).saturating_add(1);
         let mut out = Vec::new();
-        decoder.read_to_end(&mut out).ok()?;
+        decoder.take(limit).read_to_end(&mut out).ok()?;
+        if out.len() as u64 != *size || out.len() > MAX_HISTORY_FILE_BYTES {
+            return None;
+        }
+        if short_sha256_hex(&out, 64) != *sha256 {
+            return None;
+        }
         Some(out)
     }
 
@@ -848,7 +861,9 @@ impl LocalHistoryStore {
         Ok(())
     }
 
-    fn prune_locked(&self, index: &mut HistoryIndex, now_ms: u64) {
+    /// Trim entries and compute the orphan blob files to delete. Deletion is
+    /// deferred to the caller until the updated index is persisted.
+    fn prune_locked(&self, index: &mut HistoryIndex, now_ms: u64) -> Vec<PathBuf> {
         let cutoff = now_ms.saturating_sub(MAX_HISTORY_AGE_MS);
         index.entries.retain(|e| e.timestamp_ms >= cutoff);
         if index.entries.len() > MAX_ENTRIES_PER_PROJECT {
@@ -856,6 +871,7 @@ impl LocalHistoryStore {
             index.entries.drain(0..excess);
         }
 
+        let mut stale = Vec::new();
         // Collect referenced blobs and drop unreferenced or over-budget blobs.
         let referenced = collect_referenced_blobs(&index.entries);
         let blobs_dir = self.blobs_dir();
@@ -869,7 +885,7 @@ impl LocalHistoryStore {
                     .and_then(|n| n.to_str())
                     .unwrap_or_default();
                 if !referenced.contains(name) {
-                    let _ = std::fs::remove_file(&path);
+                    stale.push(path);
                     continue;
                 }
                 if let Ok(meta) = entry.metadata() {
@@ -892,7 +908,7 @@ impl LocalHistoryStore {
                             .and_then(|n| n.to_str())
                             .unwrap_or_default();
                         if !still_needed.contains(name) {
-                            let _ = std::fs::remove_file(&path);
+                            stale.push(path);
                         } else {
                             total_bytes = total_bytes.saturating_add(len);
                             retained.push((path, len, mtime));
@@ -902,6 +918,7 @@ impl LocalHistoryStore {
                 }
             }
         }
+        stale
     }
 }
 

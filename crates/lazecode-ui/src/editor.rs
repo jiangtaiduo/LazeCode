@@ -24,6 +24,44 @@ const CRUMBS_H: f32 = 26.0;
 const GUTTER: f32 = 52.0;
 const SCROLLBAR_W: f32 = 9.0;
 
+fn draw_deleted_file_banner(ui: &mut Ui, theme: &Theme, rect: Rect, zh: bool, title: &str) {
+    let p = theme.palette;
+    ui.painter()
+        .rect_filled(rect, 0.0, p.amber.gamma_multiply(0.12));
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, p.amber.gamma_multiply(0.45)),
+    );
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(
+            Pos2::new(rect.left() + 16.0, rect.center().y),
+            Vec2::splat(13.0),
+        ),
+        Icon::Alert,
+        p.amber,
+    );
+    let message = if zh {
+        format!("{title} 已在磁盘上被删除或移动。内容仍保留在此标签页中，保存将重新创建该文件。")
+    } else {
+        format!(
+            "{title} was deleted or moved on disk. Its contents stay in this tab; saving recreates it."
+        )
+    };
+    text_clipped(
+        ui.painter(),
+        Rect::from_min_max(
+            Pos2::new(rect.left() + 30.0, rect.top()),
+            Pos2::new(rect.right() - 10.0, rect.bottom()),
+        ),
+        &message,
+        FontId::proportional(12.5),
+        p.amber,
+        Align2::LEFT_CENTER,
+    );
+}
+
 pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme, rect: Rect) {
     if rect.height() < 35.0 || rect.width() < 10.0 {
         return;
@@ -88,34 +126,47 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                 crate::compare::draw_page(ui, model, rt, theme, content, &left, &right);
             }
             ActiveKind::File => {
-                let is_md =
-                    model.projects[index]
-                        .tab_by_id(active)
-                        .is_some_and(|tab| match &tab.kind {
-                            TabKind::File(file) => file
-                                .doc
+                let (is_md, deleted_title) = model.projects[index]
+                    .tab_by_id(active)
+                    .map(|tab| match &tab.kind {
+                        TabKind::File(file) => (
+                            file.doc
                                 .path
                                 .extension()
                                 .is_some_and(|ext| ext == "md" || ext == "markdown"),
-                            _ => false,
-                        });
-                if is_md {
+                            file.deleted_on_disk().then(|| tab.title()),
+                        ),
+                        _ => (false, None),
+                    })
+                    .unwrap_or((false, None));
+                let mut body = if is_md {
                     let toolbar_rect =
                         Rect::from_min_size(content.min, Vec2::new(content.width(), 32.0));
                     draw_markdown_toolbar(ui, model, theme, toolbar_rect, index, active);
-                    let body = Rect::from_min_max(
+                    Rect::from_min_max(
                         Pos2::new(content.left(), toolbar_rect.bottom()),
                         content.max,
-                    );
-                    draw_file(ui, model, rt, theme, body, index, active);
+                    )
                 } else {
                     let crumbs =
                         Rect::from_min_size(content.min, Vec2::new(content.width(), CRUMBS_H));
                     draw_crumbs(ui, model, rt, theme, crumbs, index, active);
-                    let body =
-                        Rect::from_min_max(Pos2::new(content.left(), crumbs.bottom()), content.max);
-                    draw_file(ui, model, rt, theme, body, index, active);
+                    Rect::from_min_max(Pos2::new(content.left(), crumbs.bottom()), content.max)
+                };
+                // The buffer stays editable after an external delete/move; a
+                // persistent strip explains the state instead of error toasts.
+                if let Some(title) = deleted_title {
+                    let banner = Rect::from_min_size(body.min, Vec2::new(body.width(), 28.0));
+                    draw_deleted_file_banner(
+                        ui,
+                        theme,
+                        banner,
+                        model.settings.language.is_zh(),
+                        &title,
+                    );
+                    body = Rect::from_min_max(Pos2::new(body.left(), banner.bottom()), body.max);
                 }
+                draw_file(ui, model, rt, theme, body, index, active);
             }
             ActiveKind::Image(img) => {
                 let crumbs = Rect::from_min_size(content.min, Vec2::new(content.width(), CRUMBS_H));

@@ -137,7 +137,11 @@ fn start_format(model: &mut AppModel, rt: &mut UiRuntime, tab_id: u64, zh: bool)
     let Some(file) = file_tab(model, tab_id) else {
         return;
     };
+    if file.doc.read_only {
+        return;
+    }
     let path = file.doc.path.clone();
+    let revision = file.doc.revision;
     let settings = model.settings.editor.clone();
     let Some(id) = model
         .lsp
@@ -151,7 +155,7 @@ fn start_format(model: &mut AppModel, rt: &mut UiRuntime, tab_id: u64, zh: bool)
         );
         return;
     };
-    rt.lsp.format_pending = Some((tab_id, id));
+    rt.lsp.format_pending = Some((tab_id, id, revision));
 }
 
 fn start_symbols(model: &mut AppModel, rt: &mut UiRuntime, tab_id: u64, zh: bool) {
@@ -321,9 +325,22 @@ fn poll_goto(model: &mut AppModel, rt: &mut UiRuntime, zh: bool) {
 }
 
 fn poll_format(model: &mut AppModel, rt: &mut UiRuntime, ctx: &egui::Context, zh: bool) {
-    let Some((tab_id, id)) = rt.lsp.format_pending else {
+    let Some((tab_id, id, revision)) = rt.lsp.format_pending else {
         return;
     };
+    // Formatting edits are positions in the document snapshot the request was
+    // sent for. If the tab closed, became read-only, or was edited while the
+    // server was computing, applying them would corrupt newer edits.
+    let current = file_tab(model, tab_id).map(|file| (file.doc.revision, file.doc.read_only));
+    let stale = match current {
+        None => true,
+        Some((current_revision, read_only)) => read_only || current_revision != revision,
+    };
+    if stale {
+        model.lsp.cancel(id);
+        rt.lsp.format_pending = None;
+        return;
+    }
     match model.lsp.take_response(id) {
         Some(Ok(value)) => {
             rt.lsp.format_pending = None;
@@ -334,6 +351,9 @@ fn poll_format(model: &mut AppModel, rt: &mut UiRuntime, ctx: &egui::Context, zh
             let Some(file) = file_tab_mut(model, tab_id) else {
                 return;
             };
+            if file.doc.read_only || file.doc.revision != revision {
+                return;
+            }
             if file.doc.apply_text_edits(&edits) {
                 ctx.request_repaint();
             } else {
@@ -371,7 +391,7 @@ fn poll_rename(model: &mut AppModel, rt: &mut UiRuntime, ctx: &egui::Context, zh
     }
 }
 
-fn toast(model: &mut AppModel, zh: bool, en: &str, cn: &str) {
+fn toast(model: &mut AppModel, zh: bool, cn: &str, en: &str) {
     model.toast(if zh { cn } else { en }, lazecode_core::ToastKind::Error);
 }
 
@@ -693,6 +713,9 @@ pub fn accept_completion(doc: &mut Document, state: &LspCompletionState) -> bool
     let Some(item) = state.items.get(state.selected) else {
         return false;
     };
+    if doc.read_only || doc.revision != state.revision || doc.cursor != state.request_cursor {
+        return false;
+    }
     if state.prefix_start.line != doc.cursor.line || state.prefix_start.col > doc.cursor.col {
         return false;
     }
@@ -770,4 +793,72 @@ pub fn draw_popups(ui: &egui::Ui, model: &AppModel, rt: &mut UiRuntime, theme: &
     draw_completion(ui, rt, theme, line_h);
     draw_symbols(ui, model, rt, theme);
     draw_hover(ui, rt, theme);
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use lazecode_core::lsp::CompletionItem;
+
+    fn state(prefix_start: Cursor, cursor: Cursor, revision: u64) -> LspCompletionState {
+        LspCompletionState {
+            tab_id: 1,
+            request: None,
+            requested_at: None,
+            items: vec![CompletionItem {
+                label: "println".to_string(),
+                detail: None,
+                documentation: None,
+                insert_text: "println!".to_string(),
+                kind: None,
+            }],
+            selected: 0,
+            prefix_start,
+            request_cursor: cursor,
+            revision,
+            anchor: egui::Pos2::ZERO,
+        }
+    }
+
+    #[test]
+    fn accept_completion_rejects_stale_revision_or_moved_cursor() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "lazecode-lsp-completion-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, "pri").unwrap();
+        let mut doc = Document::open(&path, 4, true).unwrap();
+        doc.set_cursor(Cursor { line: 0, col: 3 }, false);
+        let fresh = state(
+            Cursor { line: 0, col: 0 },
+            Cursor { line: 0, col: 3 },
+            doc.revision,
+        );
+        assert!(accept_completion(&mut doc, &fresh));
+        assert_eq!(doc.text(), "println!");
+
+        let stale = state(
+            Cursor { line: 0, col: 0 },
+            Cursor { line: 0, col: 3 },
+            fresh.revision,
+        );
+        assert!(!accept_completion(&mut doc, &stale));
+        let moved = state(
+            Cursor { line: 0, col: 0 },
+            Cursor { line: 0, col: 0 },
+            doc.revision,
+        );
+        assert!(!accept_completion(&mut doc, &moved));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn lsp_error_toast_uses_selected_language() {
+        let mut model = AppModel::new(lazecode_core::Settings::default(), None);
+        toast(&mut model, true, "没有找到定义", "No definition found");
+        assert_eq!(model.toasts.last().unwrap().message, "没有找到定义");
+        toast(&mut model, false, "没有找到定义", "No definition found");
+        assert_eq!(model.toasts.last().unwrap().message, "No definition found");
+    }
 }

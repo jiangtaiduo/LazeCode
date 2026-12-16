@@ -181,6 +181,16 @@ fn git_fingerprint(root: &std::path::Path) -> Option<Vec<(std::path::PathBuf, u6
     Some(entries)
 }
 
+fn install_repaint_callback(egui_ctx: &egui::Context, notifier: Arc<dyn Notifier>) {
+    // Background workers (e.g. async image decoding) only call
+    // `Context::request_repaint()`; forward immediate repaints to winit.
+    egui_ctx.set_request_repaint_callback(move |info| {
+        if info.delay.is_zero() {
+            notifier.notify();
+        }
+    });
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum AppEvent {
     Wake,
@@ -774,6 +784,9 @@ impl LazeApp {
             lazecode_ui::set_max_double_click_delay(&egui_ctx, system_delay);
         }
         lazecode_ui::install_fonts(&egui_ctx, &self.model.settings);
+        if let Some(notifier) = self.model.notifier.clone() {
+            install_repaint_callback(&egui_ctx, notifier);
+        }
         egui_ctx.style_mut_of(egui::Theme::Dark, |style| {
             style.animation_time = 0.08;
         });
@@ -1249,6 +1262,7 @@ impl LazeApp {
         }
         let mut had_changes = !changed.is_empty();
         let mut warnings = Vec::new();
+        let zh = self.model.settings.language.is_zh();
         for (root, paths, git_changed, structure_changed, _ignored_touched) in changed {
             // Find the worktree (its path) whose watcher fired.
             let Some((position, wt_index)) =
@@ -1301,29 +1315,11 @@ impl LazeApp {
                 if !canonical_paths.contains(&file.doc.path) {
                     continue;
                 }
-                if file.doc.dirty {
-                    // Our own atomic save also fires a watcher event; do not
-                    // report it. Keep the load-time stamp so a later save
-                    // still detects the external write instead of silently
-                    // overwriting it, and warn only once per conflict.
-                    if !self.jobs.is_saving(&file.doc.path) {
-                        let first_report = !self.jobs.is_conflicted(&file.doc.path);
-                        self.jobs.mark_conflict(&file.doc.path);
-                        if first_report {
-                            warnings.push(format!(
-                                "{} changed on disk; save or reload it",
-                                file.doc.title()
-                            ));
-                        }
-                    }
-                } else {
-                    let is_saving = self.jobs.is_saving(&file.doc.path);
-                    if let Err(err) = reload_file_with_history(file, is_saving, &store) {
-                        warnings.push(format!("Cannot reload {}: {err}", file.doc.title()));
-                    } else {
-                        file.stamp_disk();
-                        self.jobs.clear_conflict(&file.doc.path);
-                    }
+                let is_saving = self.jobs.is_saving(&file.doc.path);
+                if let Some(warning) =
+                    reconcile_open_file(file, is_saving, &store, &mut self.jobs, zh)
+                {
+                    warnings.push(warning);
                 }
             }
             if git_changed || had_paths {
@@ -1333,44 +1329,43 @@ impl LazeApp {
         // Watcher events are best effort (FSEvents can coalesce or miss an
         // atomic replace). A cheap metadata poll guarantees that an open file
         // edited by another tool is reloaded even when no event arrived.
-        let project_roots: Vec<std::path::PathBuf> = self
-            .model
-            .projects
-            .iter()
-            .map(|p| p.active_root().to_path_buf())
-            .collect();
-        let stores: Vec<lazecode_core::LocalHistoryStore> = project_roots
-            .iter()
-            .map(|r| self.model.local_history_for(r))
-            .collect();
-        for (project, store) in self.model.projects.iter_mut().zip(stores.iter()) {
-            for tab in &mut project.tabs {
-                let lazecode_core::TabKind::File(file) = &mut tab.kind else {
+        let mut reload_targets: Vec<(usize, usize)> = Vec::new();
+        for (p_idx, project) in self.model.projects.iter().enumerate() {
+            for (t_idx, tab) in project.tabs.iter().enumerate() {
+                let lazecode_core::TabKind::File(file) = &tab.kind else {
                     continue;
                 };
                 if !file.disk_changed() {
                     continue;
                 }
                 had_changes = true;
-                if file.doc.dirty {
-                    if !self.jobs.is_saving(&file.doc.path) {
-                        let first_report = !self.jobs.is_conflicted(&file.doc.path);
-                        self.jobs.mark_conflict(&file.doc.path);
-                        if first_report {
-                            warnings.push(format!(
-                                "{} changed on disk; save or reload it",
-                                file.doc.title()
-                            ));
-                        }
-                    }
-                } else {
-                    let is_saving = self.jobs.is_saving(&file.doc.path);
-                    if let Err(err) = reload_file_with_history(file, is_saving, store) {
-                        warnings.push(format!("Cannot reload {}: {err}", file.doc.title()));
-                    } else {
-                        file.stamp_disk();
-                        self.jobs.clear_conflict(&file.doc.path);
-                    }
+                reload_targets.push((p_idx, t_idx));
+            }
+        }
+        if !reload_targets.is_empty() {
+            let mut stores: std::collections::HashMap<
+                std::path::PathBuf,
+                lazecode_core::LocalHistoryStore,
+            > = std::collections::HashMap::new();
+            for &(p_idx, t_idx) in &reload_targets {
+                let worktree = &self.model.projects[p_idx].tabs[t_idx].worktree;
+                if !stores.contains_key(worktree) {
+                    stores.insert(worktree.clone(), self.model.local_history_for(worktree));
+                }
+            }
+            for (p_idx, t_idx) in reload_targets {
+                let tab = &mut self.model.projects[p_idx].tabs[t_idx];
+                let Some(store) = stores.get(&tab.worktree) else {
+                    continue;
+                };
+                let lazecode_core::TabKind::File(file) = &mut tab.kind else {
+                    continue;
+                };
+                let is_saving = self.jobs.is_saving(&file.doc.path);
+                if let Some(warning) =
+                    reconcile_open_file(file, is_saving, store, &mut self.jobs, zh)
+                {
+                    warnings.push(warning);
                 }
             }
         }
@@ -1466,11 +1461,11 @@ impl LazeApp {
         // bounded job pool so a slow disk cannot stall input or painting.
         let mut saves = Vec::new();
         for project in &self.model.projects {
-            let root = project.active_root().to_path_buf();
             for tab in &project.tabs {
                 let TabKind::File(file) = &tab.kind else {
                     continue;
                 };
+                let root = tab.worktree.clone();
                 if !file.doc.dirty || file.doc.read_only || file.doc.lossy {
                     continue;
                 }
@@ -1478,10 +1473,14 @@ impl LazeApp {
                     continue;
                 }
                 // Auto-save must never overwrite a write made by another
-                // tool: hold the buffer until the user saves or reloads
-                // explicitly. The worker also rejects the save when the
-                // recorded baseline no longer matches the disk.
-                if file.disk_changed() || self.jobs.is_conflicted(&file.doc.path) {
+                // tool, and never silently recreate a file that was deleted
+                // or moved on disk: only an explicit save does that. The
+                // worker also rejects the save when the recorded baseline no
+                // longer matches the disk.
+                if file.disk_state != lazecode_core::DiskState::Synced
+                    || file.disk_changed()
+                    || self.jobs.is_conflicted(&file.doc.path)
+                {
                     continue;
                 }
                 saves.push((
@@ -2160,12 +2159,17 @@ impl ApplicationHandler<AppEvent> for LazeApp {
                     self.request_quit(event_loop);
                 }
                 if self.model.should_quit {
+                    // A cloned repository can be gigabytes; do not make window
+                    // close wait for the whole network copy. The worker kills
+                    // its git process group, then the normal quit guard applies.
+                    lazecode_git::cancel_clone();
                     // The updater runs on its own thread, outside the job
                     // queue. Only the install/rename phase is unsafe to
                     // interrupt; checks and downloads can be abandoned.
                     if quit_waits_for(&self.jobs, || self.runtime.update.install_in_progress()) {
-                        self.wants_frame = true;
-                        window.request_redraw();
+                        // Poll periodically instead of requesting an immediate
+                        // redraw in a tight loop while waiting on long jobs.
+                        self.repaint_at = Some(Instant::now() + Duration::from_millis(100));
                     } else {
                         if self.pending_restore.is_none() {
                             self.model.save_workspace();
@@ -2358,6 +2362,31 @@ mod handler_guard_tests {
             HandlerGuard::acquire().is_some(),
             "the guard must reset after the outer handler"
         );
+    }
+
+    #[test]
+    fn repaint_callback_forwards_immediate_background_wakes_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountNotifier(Arc<AtomicUsize>);
+        impl Notifier for CountNotifier {
+            fn notify(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let ctx = egui::Context::default();
+        install_repaint_callback(&ctx, Arc::new(CountNotifier(wakes.clone())));
+
+        ctx.request_repaint_after(Duration::from_millis(500));
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+
+        let wake_ctx = ctx.clone();
+        std::thread::spawn(move || wake_ctx.request_repaint())
+            .join()
+            .expect("join wake thread");
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
     }
 }
 
@@ -2671,6 +2700,113 @@ fn build_menu(zh: bool) -> Option<Menu> {
     .ok()?;
     menu.append(&window).ok()?;
     Some(menu)
+}
+
+/// Reconcile one open file tab with the disk after a watcher event or a
+/// metadata change. Returns at most one warning worth toasting.
+///
+/// Mature editors keep the buffer open when the file disappears (VS Code,
+/// JetBrains, Zed): the tab shows a deleted state, the user is told once,
+/// repeated polls stay silent, and an explicit save recreates the file.
+/// A clean reload failure is likewise reported once per disk metadata
+/// snapshot instead of on every 600 ms poll.
+fn reconcile_open_file(
+    file: &mut lazecode_core::FileTab,
+    is_saving: bool,
+    store: &lazecode_core::LocalHistoryStore,
+    jobs: &mut JobQueue,
+    zh: bool,
+) -> Option<String> {
+    use lazecode_core::{model::DiskStamp, DiskState};
+    let path = file.doc.path.clone();
+    let title = file.doc.title();
+    let deleted_warning = |zh: bool| {
+        if zh {
+            format!("{title} 已在磁盘上被删除或移动；内容仍保留在标签页中，保存将重新创建该文件")
+        } else {
+            format!(
+                "{title} was deleted or moved on disk; its contents stay in the tab and saving recreates it"
+            )
+        }
+    };
+    match DiskStamp::read(&path) {
+        None => {
+            // Our own atomic save briefly removes the target name between the
+            // temp-file rename and the directory entry swap.
+            if is_saving {
+                return None;
+            }
+            if file.doc.dirty {
+                // Deleted under a dirty buffer: keep the edits, hold auto-save
+                // (so the file is not resurrected behind the user's back), and
+                // let an explicit save recreate it.
+                let first = !file.deleted_on_disk();
+                file.note_disk_missing();
+                jobs.mark_conflict(&path);
+                return first.then(|| {
+                    if zh {
+                        format!("{title} 已在磁盘上被删除或移动；保存可重新创建该文件")
+                    } else {
+                        format!("{title} was deleted or moved on disk; save to recreate it")
+                    }
+                });
+            }
+            if file.deleted_on_disk() {
+                return None;
+            }
+            file.note_disk_missing();
+            Some(deleted_warning(zh))
+        }
+        Some(stamp) => {
+            if file.doc.dirty {
+                if is_saving {
+                    return None;
+                }
+                if file.disk_state == DiskState::Synced && file.disk_stamp == Some(stamp) {
+                    return None;
+                }
+                if file.disk_state == DiskState::Conflict(Some(stamp)) {
+                    return None;
+                }
+                // Keep the load-time baseline so saving cannot overwrite the
+                // external write, and warn only once per conflict.
+                let first_report = !jobs.is_conflicted(&path);
+                file.note_disk_conflict(Some(stamp));
+                jobs.mark_conflict(&path);
+                return first_report.then(|| {
+                    if zh {
+                        format!("{title} 已在磁盘上被修改；请保存或重新加载")
+                    } else {
+                        format!("{title} changed on disk; save or reload it")
+                    }
+                });
+            }
+            match reload_file_with_history(file, is_saving, store) {
+                Ok(()) => {
+                    file.stamp_disk();
+                    jobs.clear_conflict(&path);
+                    None
+                }
+                Err(err) => {
+                    // Vanished between the metadata check and the read.
+                    if !is_saving && DiskStamp::read(&path).is_none() {
+                        let first = !file.deleted_on_disk();
+                        file.note_disk_missing();
+                        return first.then(|| deleted_warning(zh));
+                    }
+                    let first = file.disk_state != DiskState::Failed(Some(stamp));
+                    file.note_disk_failure(Some(stamp));
+                    first.then(|| {
+                        if zh {
+                            format!("无法重新加载 {title}：{err}")
+                        } else {
+                            format!("Cannot reload {title}: {err}")
+                        }
+                    })
+                }
+            }
+        }
+    }
 }
 
 fn reload_file_with_history(
@@ -3231,6 +3367,165 @@ mod tests {
         assert_eq!(model.projects[0].root, root.path().canonicalize().unwrap());
     }
 
+    fn poll_after_disk_change(app: &mut LazeApp) -> bool {
+        app.last_watch_poll = Instant::now() - Duration::from_secs(1);
+        app.poll_watchers()
+    }
+
+    #[test]
+    fn deleted_open_file_warns_once_and_explicit_save_recreates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, "start\n").unwrap();
+        let mut app = app_for_file(&path);
+        let tab_id = app.model.active_project().unwrap().tabs[0].id;
+        app.model.toasts.clear();
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(poll_after_disk_change(&mut app));
+        let deletion_toasts = |app: &LazeApp| {
+            app.model
+                .toasts
+                .iter()
+                .filter(|toast| toast.message.contains("deleted or moved on disk"))
+                .count()
+        };
+        assert_eq!(deletion_toasts(&app), 1, "toasts: {:?}", app.model.toasts);
+        assert!(
+            !app.model
+                .toasts
+                .iter()
+                .any(|toast| toast.message.contains("Cannot reload")),
+            "a deleted file is a state, not a reload error: {:?}",
+            app.model.toasts
+        );
+        {
+            let lazecode_core::TabKind::File(file) =
+                &app.model.active_project().unwrap().tabs[0].kind
+            else {
+                panic!("expected a file tab");
+            };
+            assert!(file.deleted_on_disk());
+            assert_eq!(file.doc.text(), "start\n", "buffer contents stay intact");
+            assert!(file.disk_stamp.is_none());
+            assert!(!file.doc.dirty);
+        }
+
+        // Repeated 600ms polls must stay silent instead of toasting every time.
+        for _ in 0..6 {
+            assert!(!poll_after_disk_change(&mut app));
+        }
+        assert_eq!(deletion_toasts(&app), 1);
+        assert_eq!(app.model.toasts.len(), 1);
+
+        // Editing a deleted file is fine, but auto-save must not resurrect it
+        // behind the user's back; an explicit save recreates the file.
+        app.model.settings.editor.auto_save = true;
+        app.last_autosave = Instant::now() - Duration::from_secs(5);
+        {
+            let lazecode_core::TabKind::File(file) =
+                &mut app.model.active_project_mut().unwrap().tabs[0].kind
+            else {
+                panic!("expected a file tab");
+            };
+            file.doc.select_all();
+            file.doc.insert_text("recreated\n");
+            assert!(file.doc.dirty);
+        }
+        assert_eq!(app.autosave(), 0, "auto-save must skip deleted files");
+        assert!(!path.exists());
+        assert!(!poll_after_disk_change(&mut app));
+        assert_eq!(deletion_toasts(&app), 1, "editing must not re-toast");
+
+        app.model.queue(lazecode_core::Command::SaveTab(tab_id));
+        app.process_commands();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.jobs.has_pending_work() && Instant::now() < deadline {
+            app.poll_jobs();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.jobs.has_pending_work());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "recreated\n");
+        let lazecode_core::TabKind::File(file) = &app.model.active_project().unwrap().tabs[0].kind
+        else {
+            panic!("expected a file tab");
+        };
+        assert!(!file.deleted_on_disk());
+        assert!(!file.doc.dirty);
+        assert!(file.disk_stamp.is_some());
+    }
+
+    #[test]
+    fn recreated_deleted_file_reloads_without_extra_toasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, "old\n").unwrap();
+        let mut app = app_for_file(&path);
+        app.model.toasts.clear();
+        std::fs::remove_file(&path).unwrap();
+        assert!(poll_after_disk_change(&mut app));
+        assert_eq!(app.model.toasts.len(), 1);
+        for _ in 0..4 {
+            assert!(!poll_after_disk_change(&mut app));
+        }
+        assert_eq!(app.model.toasts.len(), 1);
+
+        // Moving/restoring the file brings the buffer back in sync silently.
+        std::fs::write(&path, "restored\n").unwrap();
+        assert!(poll_after_disk_change(&mut app));
+        let lazecode_core::TabKind::File(file) = &app.model.active_project().unwrap().tabs[0].kind
+        else {
+            panic!("expected a file tab");
+        };
+        assert_eq!(file.doc.text(), "restored\n");
+        assert!(!file.deleted_on_disk());
+        assert_eq!(app.model.toasts.len(), 1, "recovery does not add a toast");
+    }
+
+    #[test]
+    fn repeated_reload_failure_reports_once_until_disk_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, "start\n").unwrap();
+        let mut app = app_for_file(&path);
+        // Same path, now a directory: metadata exists but reading it fails.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(poll_after_disk_change(&mut app));
+        let failures = |app: &LazeApp| {
+            app.model
+                .toasts
+                .iter()
+                .filter(|toast| toast.message.contains("Cannot reload"))
+                .count()
+        };
+        assert_eq!(failures(&app), 1);
+        for _ in 0..5 {
+            assert!(!poll_after_disk_change(&mut app));
+        }
+        assert_eq!(failures(&app), 1, "unchanged failure must not re-toast");
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "back\n").unwrap();
+        assert!(poll_after_disk_change(&mut app));
+        let lazecode_core::TabKind::File(file) = &app.model.active_project().unwrap().tabs[0].kind
+        else {
+            panic!("expected a file tab");
+        };
+        assert_eq!(file.doc.text(), "back\n");
+        assert!(!file.deleted_on_disk());
+    }
+
+    #[test]
+    fn toast_dedupes_identical_live_messages() {
+        let mut model = empty_model();
+        model.toast("same", lazecode_core::ToastKind::Warning);
+        model.toast("same", lazecode_core::ToastKind::Warning);
+        assert_eq!(model.toasts.len(), 1);
+        model.toast("same", lazecode_core::ToastKind::Error);
+        assert_eq!(model.toasts.len(), 2, "different kinds stay distinct");
+    }
+
     #[test]
     fn reload_file_with_history_records_external_reload_unless_saving() {
         let dir = tempfile::tempdir().unwrap();
@@ -3246,6 +3541,7 @@ mod tests {
             annotate: false,
             blame: None,
             disk_stamp: None,
+            disk_state: lazecode_core::DiskState::Synced,
         };
         let hist_base = tempfile::tempdir().unwrap();
         let store =
@@ -3265,5 +3561,39 @@ mod tests {
         reload_file_with_history(&mut file_tab, true, &store).unwrap();
         assert_eq!(file_tab.doc.text(), "from_our_save\n");
         assert_eq!(store.list_entries_for_path("ext.txt", false).len(), 1);
+    }
+
+    #[test]
+    fn clean_conflict_tab_reconciles_to_disk_and_clears_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conflict.txt");
+        std::fs::write(&path, "external\n").unwrap();
+        let doc = lazecode_text::Document::open(&path, 4, true).unwrap();
+        let stamp = lazecode_core::model::DiskStamp::read(&path);
+        assert!(stamp.is_some());
+        let mut file = lazecode_core::FileTab {
+            doc,
+            external: false,
+            title_override: None,
+            md_mode: lazecode_core::MarkdownViewMode::default(),
+            annotate: false,
+            blame: None,
+            disk_stamp: stamp,
+            disk_state: lazecode_core::DiskState::Conflict(stamp),
+        };
+        let hist_base = tempfile::tempdir().unwrap();
+        let store =
+            lazecode_core::LocalHistoryStore::open_at(hist_base.path().to_path_buf(), dir.path());
+        let mut jobs = JobQueue::new(Arc::new(TestNotifier));
+        jobs.mark_conflict(&path);
+        assert!(
+            file.disk_changed(),
+            "a clean conflict tab must request reconciliation"
+        );
+        let warning = reconcile_open_file(&mut file, false, &store, &mut jobs, false);
+        assert!(warning.is_none());
+        assert_eq!(file.doc.text(), "external\n");
+        assert_eq!(file.disk_state, lazecode_core::DiskState::Synced);
+        assert!(!jobs.is_conflicted(&path));
     }
 }

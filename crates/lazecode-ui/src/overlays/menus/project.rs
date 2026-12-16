@@ -587,13 +587,24 @@ pub(super) fn draw_worktree_menu(
         close = true;
     }
     if let Some(name) = remove {
-        if let Some(worktree) = rows.iter().find(|worktree| worktree.name == name) {
-            let changes = lazecode_git::snapshot(&worktree.path)
-                .map(|snapshot| snapshot.changes.len())
+        if let Some(row) = rows.iter().find(|worktree| worktree.name == name) {
+            // Use the cached worktree snapshot only; a fresh scan happens on
+            // the worker after confirmation if this cached state looks clean.
+            let changes = model
+                .projects
+                .get(index)
+                .and_then(|project| {
+                    project
+                        .worktrees
+                        .iter()
+                        .find(|worktree| worktree.name == name)
+                })
+                .and_then(|worktree| worktree.git.as_ref())
+                .map(|git| git.changes.len())
                 .unwrap_or(0);
             rt.dialog = DialogState::RemoveWorktree {
-                name: name.clone(),
-                worktree_path: worktree.path.clone(),
+                name,
+                worktree_path: row.path.clone(),
                 dirty: changes > 0,
                 changes,
             };

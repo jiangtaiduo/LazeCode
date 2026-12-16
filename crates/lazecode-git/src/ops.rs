@@ -189,7 +189,20 @@ pub(crate) fn ensure_safe_ancestors_ignoring(
         current.push(component.as_os_str());
         let prefix: PathBuf = components[..=index].iter().collect();
         if ignored.contains(&prefix.to_string_lossy().to_string()) {
-            continue;
+            match std::fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    anyhow::bail!(
+                        "refusing to write through symlink {} while checking out {path}",
+                        current.display()
+                    );
+                }
+                // A plain file scheduled for replacement cannot contain nested
+                // entries on disk, so deeper prefixes need no stat calls.
+                Ok(metadata) if metadata.file_type().is_file() => return Ok(()),
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) => {
@@ -274,29 +287,35 @@ pub(crate) fn plan_file_directory_switches<'a>(
 ) -> Result<BTreeSet<String>> {
     let mut switched = BTreeSet::new();
     for target in target_paths {
-        for old in owned.iter() {
-            if old.len() < target.len()
-                && target.starts_with(old)
-                && target.as_bytes()[old.len()] == b'/'
-                && match std::fs::symlink_metadata(workdir.join(old)) {
+        // Only proper path prefixes of `target` can match an owned file; walk
+        // the components instead of scanning every tracked path per target.
+        let mut split = 0usize;
+        while let Some(offset) = target[split..].find('/') {
+            let end = split + offset;
+            let prefix = &target[..end];
+            if owned.contains(prefix) {
+                let is_plain_file = match std::fs::symlink_metadata(workdir.join(prefix)) {
                     Ok(metadata) => metadata.file_type().is_file(),
                     Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                };
+                if is_plain_file {
+                    // A tracked symlink is not a plain file: replacing it with a
+                    // directory must still trip the symlink ancestor guard.
+                    switched.insert(prefix.to_string());
                 }
-            {
-                // A tracked symlink is not a plain file: replacing it with a
-                // directory must still trip the symlink ancestor guard.
-                switched.insert(old.clone());
             }
+            split = end + 1;
         }
         if !owned.contains(target) && directory_only_tracked(workdir, target, owned)? {
             owned.insert(target.clone());
-            for old in old_paths {
-                if old.len() > target.len()
-                    && old.starts_with(target)
-                    && old.as_bytes()[target.len()] == b'/'
-                {
-                    switched.insert(target.clone());
-                }
+            let start = format!("{target}/");
+            let has_descendants = old_paths
+                .range(start.clone()..)
+                .take_while(|old| old.starts_with(&start))
+                .next()
+                .is_some();
+            if has_descendants {
+                switched.insert(target.clone());
             }
         }
     }
@@ -1470,6 +1489,22 @@ pub fn rename_branch(root: &Path, from: &str, to: &str) -> Result<String> {
         .try_id()
         .map(|id| id.to_owned())
         .ok_or_else(|| anyhow::anyhow!("branch '{from}' has no target"))?;
+    // Other worktrees carry their own HEAD symref; renaming a branch checked out
+    // elsewhere would leave that worktree pointing at a deleted ref.
+    let current_workdir = repo
+        .workdir()
+        .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    if let Ok(worktrees) = crate::worktree::list_worktrees(root) {
+        for wt in worktrees {
+            let wt_canon = std::fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
+            if current_workdir.as_ref() != Some(&wt_canon) && wt.branch.as_deref() == Some(from) {
+                anyhow::bail!(
+                    "cannot rename branch '{from}': checked out in worktree '{}'",
+                    wt.name
+                );
+            }
+        }
+    }
     let log = format!("branch: renamed {from} to {to}");
     let mut edits = vec![
         RefEdit::update(
@@ -1606,6 +1641,57 @@ pub fn apply_patch(root: &Path, patch: &str, cached: bool, reverse: bool) -> Res
                 },
             });
         }
+        // Validate file/directory switches against the whole index. The index
+        // cannot hold both `foo` and `foo/bar`; writing such a state produces
+        // an invalid tree.
+        let existing_paths: BTreeSet<String> = index
+            .entries()
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .path(&index)
+                    .to_str()
+                    .ok()
+                    .map(|path| path.to_string())
+            })
+            .collect();
+        let deleted_paths: BTreeSet<&str> = planned
+            .iter()
+            .filter(|item| matches!(item.update, Update::Delete))
+            .map(|item| item.path.as_str())
+            .collect();
+        let written_paths: BTreeSet<&str> = planned
+            .iter()
+            .filter(|item| matches!(item.update, Update::Write { .. }))
+            .map(|item| item.path.as_str())
+            .collect();
+        for item in &planned {
+            if !matches!(item.update, Update::Write { .. }) {
+                continue;
+            }
+            let mut split = 0usize;
+            while let Some(offset) = item.path[split..].find('/') {
+                let end = split + offset;
+                let ancestor = &item.path[..end];
+                if (existing_paths.contains(ancestor) && !deleted_paths.contains(ancestor))
+                    || written_paths.contains(ancestor)
+                {
+                    anyhow::bail!("patch writes '{}' beneath file '{ancestor}'", item.path);
+                }
+                split = end + 1;
+            }
+            let prefix = format!("{}/", item.path);
+            if existing_paths
+                .range(prefix.clone()..)
+                .take_while(|path| path.starts_with(&prefix))
+                .any(|path| !deleted_paths.contains(path.as_str()))
+            {
+                anyhow::bail!(
+                    "patch writes file '{}' over indexed directory entries",
+                    item.path
+                );
+            }
+        }
         let index_path = lock.path();
         let (mut state, _) = index.into_parts();
         for item in planned {
@@ -1635,34 +1721,29 @@ pub fn apply_patch(root: &Path, patch: &str, cached: bool, reverse: bool) -> Res
     // Shelf patches are generated from canonical blobs, so compare and apply
     // them to cleaned bytes, then convert the result back for the worktree.
     let mut filters = crate::filter::FilterContext::new(&repo)?;
-    // Paths this patch removes. A create like `foo/bar` can legitimately sit
-    // behind a tracked file `foo` that the same patch deletes first.
-    let mut deleted_paths: BTreeSet<String> = BTreeSet::new();
+    // Plain regular files this patch deletes. A create like `foo/bar` can
+    // legitimately sit behind a tracked file `foo` removed by the same patch,
+    // whereas a symlink `foo` must still trip the ancestor guard.
+    let mut deleted_plain_files: BTreeSet<String> = BTreeSet::new();
     for file in &files {
         let (path, _, delete) = file.operation(reverse)?;
         if delete {
-            deleted_paths.insert(path.to_string());
+            let relative = validate_repo_path_in(&repo, path)?;
+            let rel = relative.to_string_lossy().to_string();
+            if ensure_safe_ancestors(&worktree, &rel).is_ok()
+                && std::fs::symlink_metadata(worktree.join(&relative))
+                    .is_ok_and(|meta| meta.file_type().is_file())
+            {
+                deleted_plain_files.insert(rel);
+            }
         }
     }
     for file in &files {
         let (path, create, delete) = file.operation(reverse)?;
         let relative = validate_repo_path_in(&repo, path)?;
         let path = relative.to_string_lossy().to_string();
-        let abs = match safe_worktree_join(&worktree, &path) {
-            Ok(abs) => abs,
-            Err(error) => {
-                let behind_deleted_ancestor = deleted_paths.iter().any(|old| {
-                    path.len() > old.len()
-                        && path.starts_with(old)
-                        && path.as_bytes()[old.len()] == b'/'
-                });
-                if behind_deleted_ancestor {
-                    worktree.join(&relative)
-                } else {
-                    return Err(error);
-                }
-            }
-        };
+        ensure_safe_ancestors_ignoring(&worktree, &path, &deleted_plain_files)?;
+        let abs = worktree.join(&relative);
         let metadata = std::fs::symlink_metadata(&abs);
         if create && metadata.is_ok() {
             anyhow::bail!("patch creates '{path}', which already exists");
@@ -1777,6 +1858,57 @@ pub fn git_init(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Return the worktree paths that must be moved to the Trash before
+/// `discard_file_changes` can safely operate on `rel_path`.
+///
+/// A path with no HEAD entry is untracked/staged-new: moving it to Trash first
+/// keeps discard recoverable. For a mixed directory, only staged-new index
+/// entries under it are returned; untracked siblings are already preserved by
+/// `discard_file_changes`.
+pub fn paths_to_trash_before_discard(root: &Path, rel_path: &str) -> Result<Vec<String>> {
+    let repo = discover(root)?;
+    let workdir = workdir(&repo)?;
+    let relative = validate_repo_path_in(&repo, rel_path)?;
+    let rel_path = relative.to_string_lossy().to_string();
+    ensure_safe_ancestors(&workdir, &rel_path)?;
+    let prefix = format!("{rel_path}/");
+    let head_map = head_tree_map(&repo)?;
+    let head_matches = head_map
+        .keys()
+        .any(|path| path == &rel_path || path.starts_with(&prefix));
+    let lock = IndexLock::acquire(&repo)?;
+    let opened = lock.open()?;
+    let mut index_under: Vec<String> = opened
+        .entries()
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .path(&opened)
+                .to_str()
+                .ok()
+                .filter(|path| *path == rel_path || path.starts_with(&prefix))
+                .map(str::to_string)
+        })
+        .collect();
+    if !head_matches {
+        if let Ok(metadata) = std::fs::symlink_metadata(workdir.join(&relative)) {
+            if metadata.is_dir() && !index_under.is_empty() {
+                for indexed in &index_under {
+                    ensure_safe_ancestors(&workdir, indexed)?;
+                }
+                return Ok(index_under);
+            }
+            return Ok(vec![rel_path]);
+        }
+    } else {
+        index_under.retain(|path| !head_map.contains_key(path));
+    }
+    for indexed in &index_under {
+        ensure_safe_ancestors(&workdir, indexed)?;
+    }
+    Ok(index_under)
+}
+
 /// Discard changes for a file or directory (rollback to HEAD or delete untracked).
 pub fn discard_file_changes(root: &Path, rel_path: &str) -> Result<()> {
     let repo = discover(root)?;
@@ -1788,6 +1920,18 @@ pub fn discard_file_changes(root: &Path, rel_path: &str) -> Result<()> {
     let index_path = lock.path();
     let opened = lock.open()?;
     let prefix = format!("{rel_path}/");
+    let index_paths: Vec<String> = opened
+        .entries()
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .path(&opened)
+                .to_str()
+                .ok()
+                .filter(|path| *path == rel_path || path.starts_with(&prefix))
+                .map(str::to_string)
+        })
+        .collect();
     let head_matches: TreeMap = head_map
         .iter()
         .filter(|(path, _)| *path == &rel_path || path.starts_with(&prefix))
@@ -1796,16 +1940,11 @@ pub fn discard_file_changes(root: &Path, rel_path: &str) -> Result<()> {
     let mut state = if !head_matches.is_empty() {
         // Delete any staged/newly tracked paths under `rel_path` that were not in HEAD.
         let (mut old_state, _) = opened.into_parts();
-        let mut to_remove: Vec<String> = Vec::new();
-        for entry in old_state.entries() {
-            if let Ok(candidate) = entry.path(&old_state).to_str() {
-                if (candidate == rel_path || candidate.starts_with(&prefix))
-                    && !head_matches.contains_key(candidate)
-                {
-                    to_remove.push(candidate.to_string());
-                }
-            }
-        }
+        let to_remove: Vec<String> = index_paths
+            .iter()
+            .filter(|candidate| !head_matches.contains_key(candidate.as_str()))
+            .cloned()
+            .collect();
         for stale in &to_remove {
             let abs = safe_worktree_join(&workdir, stale)?;
             if let Ok(meta) = std::fs::symlink_metadata(&abs) {
@@ -1814,8 +1953,8 @@ pub fn discard_file_changes(root: &Path, rel_path: &str) -> Result<()> {
                 } else {
                     let _ = std::fs::remove_file(&abs);
                 }
-                remove_empty_parents(&workdir, Path::new(stale));
             }
+            remove_empty_parents(&workdir, Path::new(stale));
         }
         if !to_remove.is_empty() {
             old_state.remove_entries(|_, candidate, _| {
@@ -1831,9 +1970,31 @@ pub fn discard_file_changes(root: &Path, rel_path: &str) -> Result<()> {
     } else {
         ensure_safe_ancestors(&workdir, &rel_path)?;
         let full = workdir.join(&relative);
+        let to_remove = index_paths;
         if let Ok(metadata) = std::fs::symlink_metadata(&full) {
             if metadata.is_dir() {
-                std::fs::remove_dir_all(&full)?;
+                // Only remove worktree files that are actually indexed under
+                // this path; untracked siblings must survive a discard.
+                for stale in &to_remove {
+                    let abs = safe_worktree_join(&workdir, stale)?;
+                    if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+                        if meta.is_dir() {
+                            let _ = std::fs::remove_dir(&abs);
+                        } else {
+                            std::fs::remove_file(&abs)?;
+                        }
+                    }
+                    // The caller may already have moved staged-new files to
+                    // Trash, so prune now-empty directories even when `abs` is
+                    // already gone.
+                    remove_empty_parents(&workdir, Path::new(stale));
+                }
+                if to_remove.is_empty() {
+                    // No indexed entry belongs under this path: the caller is
+                    // discarding a wholly untracked directory, so remove its
+                    // content. Mixed directories keep untracked siblings above.
+                    std::fs::remove_dir_all(&full)?;
+                }
             } else {
                 std::fs::remove_file(&full)?;
             }

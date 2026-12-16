@@ -48,19 +48,16 @@ impl ProjectState {
             commit_file_dirs_collapsed: std::collections::HashSet::new(),
             commit_files_root_collapsed: false,
             tags: Vec::new(),
-            tag_targets: Vec::new(),
             remotes: Vec::new(),
-            pending_push: 0,
             conflicts: Vec::new(),
             sequencer: None,
             log_query: LogQuery::default(),
-            log_loaded: 0,
-            log_seed: Vec::new(),
             log_paging: false,
             log_reached_end: true,
             log_branch: None,
             selected_commit: None,
             selected_commits: Vec::new(),
+            log_anchor: None,
             is_single_file: true,
             commit_details: None,
             commit_details_attempted: None,
@@ -180,19 +177,16 @@ impl ProjectState {
             commit_file_dirs_collapsed: std::collections::HashSet::new(),
             commit_files_root_collapsed: false,
             tags,
-            tag_targets: Vec::new(),
             remotes: Vec::new(),
-            pending_push: 0,
             conflicts: Vec::new(),
             sequencer: None,
             log_query: LogQuery::default(),
-            log_loaded: 0,
-            log_seed: Vec::new(),
             log_paging: false,
             log_reached_end: false,
             log_branch: None,
             selected_commit: None,
             selected_commits: Vec::new(),
+            log_anchor: None,
             is_single_file,
             commit_details: None,
             commit_details_attempted: None,
@@ -239,8 +233,7 @@ impl ProjectState {
         project.refresh_branches();
         if let Some(first) = project.log.first() {
             project.selected_commit = Some(first.id.clone());
-        }
-        if let Some(first) = project.log.first() {
+            project.log_anchor = Some(first.id.clone());
             project.selected_commits = vec![first.id.clone()];
         }
         if let Some(file_path) = file_to_open {
@@ -273,6 +266,77 @@ impl ProjectState {
         for rel in expanded {
             self.ensure_tree_children(&rel, &settings.ignored_patterns);
         }
+    }
+
+    /// Refresh only the ancestor directories along `rel` that are missing
+    /// children, instead of rescanning the entire repository on the UI thread.
+    /// Existing loaded subtrees on sibling folders are preserved.
+    pub fn ensure_tree_path(&mut self, rel: &Path, ignored_patterns: &[String]) -> bool {
+        if self.is_single_file || rel.as_os_str().is_empty() {
+            return false;
+        }
+        let wt_index = self.active_worktree;
+        let Some(worktree) = self.worktrees.get_mut(wt_index) else {
+            return false;
+        };
+        let root = worktree.path.clone();
+        let tree = &mut worktree.tree;
+        if let Some(node) = lazecode_fs::tree::find_mut(tree, rel) {
+            let expected = disk_node_kind(&root, rel);
+            if expected.is_none_or(|kind| kind == node.kind) {
+                return true;
+            }
+        }
+
+        let mut changed = false;
+        let mut parent_rel = PathBuf::new();
+        for component in rel.components() {
+            let child_rel = if parent_rel.as_os_str().is_empty() {
+                PathBuf::from(component.as_os_str())
+            } else {
+                parent_rel.join(component.as_os_str())
+            };
+            let expected_kind = disk_node_kind(&root, &child_rel);
+            if parent_rel.as_os_str().is_empty() {
+                let missing = !tree.nodes.iter().any(|node| node.path == child_rel);
+                let stale_kind = tree.nodes.iter().any(|node| {
+                    node.path == child_rel && expected_kind.is_some_and(|kind| kind != node.kind)
+                });
+                if missing || stale_kind {
+                    refresh_dir_children(&root, &mut tree.nodes, &parent_rel, ignored_patterns);
+                    changed = true;
+                }
+            } else if let Some(parent_node) = lazecode_fs::tree::find_mut(tree, &parent_rel) {
+                if parent_node.kind != NodeKind::Folder {
+                    break;
+                }
+                let missing = !parent_node
+                    .children
+                    .iter()
+                    .any(|node| node.path == child_rel);
+                let stale_kind = parent_node.children.iter().any(|node| {
+                    node.path == child_rel && expected_kind.is_some_and(|kind| kind != node.kind)
+                });
+                if !parent_node.children_loaded || missing || stale_kind {
+                    refresh_dir_children(
+                        &root,
+                        &mut parent_node.children,
+                        &parent_rel,
+                        ignored_patterns,
+                    );
+                    parent_node.children_loaded = true;
+                    changed = true;
+                }
+            } else {
+                break;
+            }
+            parent_rel = child_rel;
+        }
+
+        if changed {
+            tree.file_count = lazecode_fs::file_count(tree);
+        }
+        lazecode_fs::tree::find_mut(tree, rel).is_some()
     }
 
     /// Fill a folder's direct children when the bounded scan skipped them.
@@ -485,6 +549,12 @@ impl ProjectState {
             }
         }
         if active {
+            if self.active_git().is_none() {
+                self.conflicts.clear();
+                self.sequencer = None;
+            } else {
+                self.refresh_conflicts();
+            }
             self.prune_unchecked();
         }
         true
@@ -534,6 +604,7 @@ impl ProjectState {
                     .any(|commit| Some(&commit.id) == self.selected_commit.as_ref())
                 {
                     self.selected_commit = self.log.first().map(|commit| commit.id.clone());
+                    self.log_anchor = self.selected_commit.clone();
                     self.selected_commits = self
                         .log
                         .first()
@@ -550,47 +621,34 @@ impl ProjectState {
         self.log_loading = false;
     }
 
+    /// Apply every branch-related snapshot field together so asynchronous
+    /// refreshes cannot leave remotes/tags/worktrees stale relative to
+    /// `branches`.
+    pub fn apply_branches_snapshot(
+        &mut self,
+        branches: Vec<BranchInfo>,
+        tags: Vec<String>,
+        worktrees: Vec<lazecode_git::WorktreeInfo>,
+        remotes: Vec<lazecode_git::RemoteInfo>,
+    ) {
+        let new_dirs = expanded_ref_dirs(&branches);
+        self.ref_dirs_expanded.extend(new_dirs);
+        self.branches = branches;
+        self.tags = tags;
+        self.git_worktrees = worktrees;
+        self.remotes = remotes;
+    }
+
     pub fn refresh_branches(&mut self) {
-        if let Ok(branches) = lazecode_git::branches(&self.root) {
-            // Expand any new directories the refresh brought in.
-            let new_dirs = expanded_ref_dirs(&branches);
-            let dirs: Vec<String> = new_dirs.into_iter().collect();
-            self.ref_dirs_expanded.extend(dirs);
-            self.branches = branches;
-        }
-        if let Ok(remotes) = lazecode_git::remote_list(&self.root) {
-            self.remotes = remotes;
-        }
-        self.pending_push = self
-            .remotes
-            .first()
-            .and(Some(
-                lazecode_git::pending_count(&self.root, &self.branch()).unwrap_or(0),
-            ))
-            .unwrap_or(0);
-        if let Ok(tags) = lazecode_git::tags(&self.root) {
-            self.tags = tags;
-        }
-        if let Ok(worktrees) = lazecode_git::list_worktrees(&self.root) {
-            self.git_worktrees = worktrees;
-        }
-        // Target of each tag => short-commit-id rows.
-        let mut targets = Vec::new();
-        for tag in &self.tags {
-            let target = lazecode_git::log_ref(
-                &self.root,
-                tag,
-                lazecode_git::LogOptions {
-                    limit: 1,
-                    ..Default::default()
-                },
-            )
-            .ok()
-            .and_then(|commits| commits.first().map(|commit| commit.short.clone()))
-            .unwrap_or_default();
-            targets.push((tag.clone(), target));
-        }
-        self.tag_targets = targets;
+        // Keep the last good projection for a field whose probe fails instead
+        // of blanking the whole branch/remote UI on a transient Git error.
+        let branches = lazecode_git::branches(&self.root).unwrap_or_else(|_| self.branches.clone());
+        let tags = lazecode_git::tags(&self.root).unwrap_or_else(|_| self.tags.clone());
+        let worktrees =
+            lazecode_git::list_worktrees(&self.root).unwrap_or_else(|_| self.git_worktrees.clone());
+        let remotes =
+            lazecode_git::remote_list(&self.root).unwrap_or_else(|_| self.remotes.clone());
+        self.apply_branches_snapshot(branches, tags, worktrees, remotes);
     }
 
     pub fn refresh_conflicts(&mut self) {
@@ -718,7 +776,10 @@ impl ProjectState {
         self.change_anchor = None;
         // Conflicts/sequencer state is project-level but belongs to the active
         // checkout; carrying it across a worktree switch showed a stale
-        // conflict banner over a clean tree.
+        // conflict banner over a clean tree. Clear first because lazy-loaded
+        // targets have no git snapshot yet, so refresh_conflicts returns early.
+        self.conflicts.clear();
+        self.sequencer = None;
         self.refresh_conflicts();
     }
 
@@ -747,7 +808,8 @@ impl ProjectState {
     }
 
     /// Switch to an attached worktree and rescan its tree from disk. The scan
-    /// is intentional: a checkout can change while another one is focused.
+    /// is intentional for direct callers; the app shell uses
+    /// [`Self::switch_worktree_lazy`] and rescans on a worker instead.
     pub fn switch_worktree(
         &mut self,
         name: &str,
@@ -756,6 +818,29 @@ impl ProjectState {
         let attached = self.ensure_worktree(name, &settings.ignored_patterns)?;
         self.reload_tree(settings);
         Ok(attached)
+    }
+
+    /// UI switch: attach without scanning a checkout synchronously; the app
+    /// shell refreshes the tree/git state on workers after the switch.
+    pub fn switch_worktree_lazy(
+        &mut self,
+        name: &str,
+        settings: &Settings,
+    ) -> Result<Option<()>, String> {
+        if let Some(index) = self.worktree_index(name) {
+            self.focus_worktree(index);
+            return Ok(None);
+        }
+        let all = lazecode_git::list_worktrees(&self.root).map_err(|err| err.to_string())?;
+        let Some(info) = all.into_iter().find(|worktree| worktree.name == name) else {
+            return Err(format!("worktree '{name}' does not exist"));
+        };
+        let worktree =
+            WorktreeState::load_lazy(info.name, info.path, false, &settings.ignored_patterns);
+        let index = self.worktrees.len();
+        self.worktrees.push(worktree);
+        self.focus_worktree(index);
+        Ok(Some(()))
     }
 
     /// Register a freshly created worktree and focus it.
@@ -776,15 +861,57 @@ impl ProjectState {
 
     /// Drop the model entry for a linked worktree after git removal.
     pub fn detach_worktree(&mut self, name: &str) {
+        self.detach_worktree_inner(name, false);
+    }
+
+    /// Detach a removed linked worktree while re-homing any unsaved editor tabs
+    /// to the main worktree so edits are not lost when the directory vanishes
+    /// mid-operation. Returns `true` if at least one dirty tab was preserved.
+    pub fn detach_worktree_preserving_dirty(&mut self, name: &str) -> bool {
+        self.detach_worktree_inner(name, true)
+    }
+
+    fn detach_worktree_inner(&mut self, name: &str, preserve_dirty_tabs: bool) -> bool {
         let Some(index) = self.worktrees.iter().position(|wt| wt.name == name) else {
-            return;
+            return false;
         };
         if index == 0 || self.worktrees[index].is_main {
-            return;
+            return false;
         }
         let removed_path = self.worktrees[index].path.clone();
+        let main_root = self.worktrees[0].path.clone();
+        let removed_name = name.to_string();
         self.worktrees.remove(index);
-        self.tabs.retain(|tab| tab.worktree != removed_path);
+        let mut kept_dirty = false;
+        let mut reserved = std::collections::HashSet::new();
+        self.tabs.retain_mut(|tab| {
+            if tab.worktree != removed_path {
+                return true;
+            }
+            if preserve_dirty_tabs && tab.is_dirty() {
+                tab.worktree = main_root.clone();
+                if let TabKind::File(file) = &mut tab.kind {
+                    if let Ok(rel) = file.doc.path.strip_prefix(&removed_path) {
+                        if let Some(recovered) = recovery_path_for_removed_worktree(
+                            &main_root,
+                            rel,
+                            &removed_name,
+                            &mut reserved,
+                        ) {
+                            file.doc.path = recovered;
+                            file.external = false;
+                            file.title_override = None;
+                            file.disk_stamp = None;
+                            file.disk_state = crate::model::DiskState::Missing;
+                        }
+                    }
+                }
+                kept_dirty = true;
+                true
+            } else {
+                false
+            }
+        });
         if self.active_worktree >= self.worktrees.len() {
             self.active_worktree = self.worktrees.len().saturating_sub(1);
         } else if self.active_worktree > index {
@@ -803,6 +930,7 @@ impl ProjectState {
         self.checked_paths.clear();
         self.change_selection.clear();
         self.change_anchor = None;
+        kept_dirty
     }
 
     /// Point open tabs and path-keyed project state at a renamed file or
@@ -811,7 +939,7 @@ impl ProjectState {
     /// watcher does not try to reload the old path.
     pub fn retarget_path(&mut self, old: &Path, new: &Path) -> bool {
         let old = canonical_after_rename(old);
-        let new = new.canonicalize().unwrap_or_else(|_| new.to_path_buf());
+        let new = canonical_after_rename(new);
 
         // Tree-relative state belongs to the checkout that owns the renamed
         // path; pick the deepest prefix so nested worktrees resolve accurately.
@@ -962,4 +1090,83 @@ impl ProjectState {
             self.ensure_tree_children(&current, ignored_patterns);
         }
     }
+}
+
+fn disk_node_kind(root: &Path, rel: &Path) -> Option<NodeKind> {
+    let meta = std::fs::symlink_metadata(root.join(rel)).ok()?;
+    Some(if meta.is_dir() {
+        NodeKind::Folder
+    } else {
+        NodeKind::File
+    })
+}
+
+fn recovery_path_for_removed_worktree(
+    main_root: &Path,
+    relative: &Path,
+    worktree_name: &str,
+    reserved: &mut std::collections::HashSet<PathBuf>,
+) -> Option<PathBuf> {
+    let usable = |path: &Path| std::fs::symlink_metadata(path).is_err() && !reserved.contains(path);
+    let candidate = main_root.join(relative);
+    if candidate
+        .parent()
+        .is_some_and(|parent| parent.is_dir() && usable(&candidate))
+    {
+        reserved.insert(candidate.clone());
+        return Some(candidate);
+    }
+    let file_name = relative.file_name()?.to_string_lossy();
+    let (stem, ext) = match file_name.rfind('.') {
+        Some(dot) if dot > 0 => (&file_name[..dot], &file_name[dot..]),
+        _ => (file_name.as_ref(), ""),
+    };
+    let safe_name: String = worktree_name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    for attempt in 0..1000 {
+        let suffix = if attempt == 0 {
+            format!(".recovered-{safe_name}")
+        } else {
+            format!(".recovered-{safe_name}-{attempt}")
+        };
+        let candidate = main_root.join(format!("{stem}{suffix}{ext}"));
+        if usable(&candidate) {
+            reserved.insert(candidate.clone());
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn refresh_dir_children(
+    root: &Path,
+    nodes: &mut Vec<lazecode_fs::TreeNode>,
+    rel: &Path,
+    ignored_patterns: &[String],
+) {
+    let mut existing: HashMap<PathBuf, (Vec<lazecode_fs::TreeNode>, bool)> = std::mem::take(nodes)
+        .into_iter()
+        .filter(|node| {
+            node.kind == NodeKind::Folder && (node.children_loaded || !node.children.is_empty())
+        })
+        .map(|node| (node.path, (node.children, node.children_loaded)))
+        .collect();
+    let mut fresh = lazecode_fs::tree::load_children(root, rel, Some(ignored_patterns), 20_000);
+    for node in &mut fresh {
+        if node.kind == NodeKind::Folder {
+            if let Some((children, loaded)) = existing.remove(&node.path) {
+                node.children = children;
+                node.children_loaded = loaded;
+            }
+        }
+    }
+    *nodes = fresh;
 }

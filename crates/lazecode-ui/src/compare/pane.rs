@@ -118,6 +118,10 @@ pub(super) fn draw_pane(
                 let state = &mut model.ui.compare_branches;
                 std::mem::swap(&mut state.left_ref, &mut state.right_ref);
                 std::mem::swap(&mut state.left_path, &mut state.right_path);
+                // Filters follow the branch they were applied to. The path
+                // fields and the per-side views must swap together or the
+                // next reload sends paths that disagree with what is shown.
+                std::mem::swap(&mut state.left_view, &mut state.right_view);
                 state.sides = None;
                 state.error = None;
                 // 换向后旧选择/详情全部作废（回填成功也会再清一次兜底）。
@@ -130,20 +134,34 @@ pub(super) fn draw_pane(
                 }
                 state.loading = true;
             }
-            // 换向后同步标签页身份（标题/refs），下一帧整页重查。
-            let (l, r, title) = {
+            rt.compare_filter_cache = [None, None];
+            rt.compare_dag_cache = [None, None];
+            // 换向后同步标签页身份（标题/refs），并立即重查。
+            let (l, r, lp, rp, title) = {
                 let state = &model.ui.compare_branches;
                 let tab_title = if zh {
                     format!("比较：{} 和 {}", state.left_ref, state.right_ref)
                 } else {
                     format!("Compare: {} and {}", state.left_ref, state.right_ref)
                 };
-                (state.left_ref.clone(), state.right_ref.clone(), tab_title)
+                (
+                    state.left_ref.clone(),
+                    state.right_ref.clone(),
+                    state.left_path.clone(),
+                    state.right_path.clone(),
+                    tab_title,
+                )
             };
             model
                 .active_project_mut()
                 .unwrap()
-                .open_compare_branches(l, r, title);
+                .open_compare_branches(l.clone(), r.clone(), title);
+            model.queue(Command::CompareBranches {
+                left: l,
+                right: r,
+                left_path: lp,
+                right_path: rp,
+            });
         }
     }
 
@@ -1126,6 +1144,10 @@ pub(super) fn draw_pane(
 /// 过滤条件变化后的整页重查（稳定版 onPathFilterChange 触发重载）。
 fn state_reload(model: &mut AppModel) {
     let state = &mut model.ui.compare_branches;
+    // Path edits live in each side view; the job identity/path matcher reads
+    // the top-level fields, so mirror them before issuing the reload.
+    state.left_path = state.left_view.path.clone();
+    state.right_path = state.right_view.path.clone();
     state.loading = true;
     let (l, r, lp, rp) = (
         state.left_ref.clone(),

@@ -176,6 +176,11 @@ pub(super) fn draw_diff(
         nav_request = 1;
     }
 
+    if rt.diff_mode_open.is_some_and(|open| open != tab_id) || rt.blocks_input(model) {
+        rt.diff_mode_open = None;
+        rt.diff_mode_menu_rect = None;
+    }
+
     let zh = model.settings.language.is_zh();
     let worktree_mode = matches!(diff_source, DiffSource::Worktree { .. });
 
@@ -369,6 +374,7 @@ pub(super) fn draw_diff(
     );
     lx += 122.0;
     let select_open = rt.diff_mode_open == Some(tab_id);
+    rt.diff_mode_select_rect = Some(select_rect);
     ui.painter()
         .rect_filled(select_rect, egui::CornerRadius::same(4), p.panel2);
     ui.painter().rect_stroke(
@@ -411,6 +417,113 @@ pub(super) fn draw_diff(
         .clicked()
     {
         rt.diff_mode_open = if select_open { None } else { Some(tab_id) };
+    }
+    // The dropdown must live on a foreground layer: the diff body is painted
+    // later in the frame and would otherwise cover the menu or steal clicks.
+    // Drawing it here also keeps it available while loading/empty instead of
+    // being skipped by the body early-returns below.
+    if rt.diff_mode_open == Some(tab_id) {
+        let menu_pos = Pos2::new(select_rect.left(), toolbar.bottom() + 2.0);
+        let menu_size = Vec2::new(150.0, 48.0);
+        let menu_rect = Rect::from_min_size(menu_pos, menu_size);
+        rt.diff_mode_menu_rect = Some(menu_rect);
+        rt.menu_hit_rects.push(menu_rect);
+        let clicked_mode = egui::Area::new(ui.scope_id().with(("diff-mode-menu", tab_id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu_pos)
+            .constrain(false)
+            .show(ui.ctx(), |ui| {
+                let (rect, _) = ui.allocate_exact_size(menu_size, Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, egui::CornerRadius::same(6), p.menu_bg);
+                ui.painter().rect_stroke(
+                    rect,
+                    egui::CornerRadius::same(6),
+                    Stroke::new(1.0, p.menu_border),
+                    StrokeKind::Inside,
+                );
+                let mut picked = None;
+                for (row, mode, label) in [
+                    (
+                        0usize,
+                        DiffViewMode::Unified,
+                        crate::tr!(model, "Unified view", "统一视图"),
+                    ),
+                    (
+                        1,
+                        DiffViewMode::SideBySide,
+                        crate::tr!(model, "Side by Side", "并排对比"),
+                    ),
+                ] {
+                    let row_rect = Rect::from_min_size(
+                        Pos2::new(rect.left() + 4.0, rect.top() + 4.0 + row as f32 * 20.0),
+                        Vec2::new(menu_size.x - 8.0, 20.0),
+                    );
+                    let response = ui.interact(
+                        row_rect,
+                        ui.scope_id().with(("diff-mode-item", row)),
+                        Sense::click(),
+                    );
+                    if response.hovered() {
+                        ui.painter().rect_filled(
+                            row_rect,
+                            egui::CornerRadius::same(4),
+                            p.menu_item_hover,
+                        );
+                    }
+                    ui.painter().text(
+                        Pos2::new(row_rect.left() + 8.0, row_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        FontId::proportional(11.0),
+                        if view_mode == mode {
+                            p.text_bright
+                        } else {
+                            p.text2
+                        },
+                    );
+                    if view_mode == mode {
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                Pos2::new(row_rect.right() - 12.0, row_rect.center().y),
+                                Vec2::splat(12.0),
+                            ),
+                            Icon::Check,
+                            p.text_bright,
+                        );
+                    }
+                    if response.clicked() {
+                        picked = Some(mode);
+                    }
+                }
+                picked
+            })
+            .inner;
+        if let Some(mode) = clicked_mode {
+            if view_mode != mode {
+                if let Some(tab) = model.projects[index].tab_mut_by_id(tab_id) {
+                    if let TabKind::Diff(d) = &mut tab.kind {
+                        d.view_mode = mode;
+                    }
+                }
+            }
+            rt.diff_mode_open = None;
+            rt.diff_mode_menu_rect = None;
+            // The body is painted later in this frame; drop the pointer click
+            // that selected this menu row so it cannot activate diff content.
+            ui.ctx().input_mut(|input| {
+                input.pointer = egui::PointerState::default();
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::PointerButton { .. }));
+            });
+        } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            rt.diff_mode_open = None;
+            rt.diff_mode_menu_rect = None;
+        }
+    } else {
+        rt.diff_mode_menu_rect = None;
     }
     // 统计：git hunk 数（对齐稳定版 t().diff.stats(a, d, hunkOffsets.length)）。
     let stats = if loading {
@@ -866,104 +979,6 @@ pub(super) fn draw_diff(
             p.text3,
         );
         return;
-    }
-
-    // 视图模式下拉（两行小菜单）。
-    if select_open {
-        let menu_w = 150.0;
-        let menu_rect = Rect::from_min_size(
-            Pos2::new(select_rect.left(), toolbar.bottom() + 2.0),
-            Vec2::new(menu_w, 48.0),
-        );
-        // Register for the shell's wheel interception (next frame).
-        rt.menu_hit_rects.push(menu_rect);
-        // Register the outside-click catcher BEFORE the menu rows: egui gives
-        // the later interaction precedence, and the expanded rect overlaps
-        // the two rows. With the old order every row click only dismissed
-        // the menu, making Side by Side unreachable.
-        if ui
-            .interact(
-                rect.expand(40.0),
-                ui.scope_id().with("diff-mode-dismiss"),
-                Sense::click(),
-            )
-            .clicked()
-        {
-            rt.diff_mode_open = None;
-        }
-        ui.painter()
-            .rect_filled(menu_rect, egui::CornerRadius::same(6), p.menu_bg);
-        ui.painter().rect_stroke(
-            menu_rect,
-            egui::CornerRadius::same(6),
-            Stroke::new(1.0, p.menu_border),
-            StrokeKind::Inside,
-        );
-        for (row, mode, label) in [
-            (
-                0usize,
-                DiffViewMode::Unified,
-                crate::tr!(model, "Unified view", "统一视图"),
-            ),
-            (
-                1,
-                DiffViewMode::SideBySide,
-                crate::tr!(model, "Side by Side", "并排对比"),
-            ),
-        ] {
-            let row_rect = Rect::from_min_size(
-                Pos2::new(
-                    menu_rect.left() + 4.0,
-                    menu_rect.top() + 4.0 + row as f32 * 20.0,
-                ),
-                Vec2::new(menu_w - 8.0, 20.0),
-            );
-            let hovered =
-                row_rect.contains(ui.input(|i| i.pointer.latest_pos().unwrap_or_default()));
-            if hovered {
-                ui.painter()
-                    .rect_filled(row_rect, egui::CornerRadius::same(4), p.menu_item_hover);
-            }
-            ui.painter().text(
-                Pos2::new(row_rect.left() + 8.0, row_rect.center().y),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::proportional(11.0),
-                if view_mode == mode {
-                    p.text_bright
-                } else {
-                    p.text2
-                },
-            );
-            if view_mode == mode {
-                paint_icon(
-                    ui.painter(),
-                    Rect::from_center_size(
-                        Pos2::new(row_rect.right() - 12.0, row_rect.center().y),
-                        Vec2::splat(12.0),
-                    ),
-                    Icon::Check,
-                    p.text_bright,
-                );
-            }
-            if ui
-                .interact(
-                    row_rect,
-                    ui.scope_id().with(("diff-mode-item", row)),
-                    Sense::click(),
-                )
-                .clicked()
-            {
-                if view_mode != mode {
-                    if let Some(tab) = model.projects[index].tab_mut_by_id(tab_id) {
-                        if let TabKind::Diff(d) = &mut tab.kind {
-                            d.view_mode = mode;
-                        }
-                    }
-                }
-                rt.diff_mode_open = None;
-            }
-        }
     }
 
     let ctx = crate::diff_view::DiffBodyCtx {

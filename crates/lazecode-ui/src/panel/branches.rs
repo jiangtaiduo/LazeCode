@@ -207,7 +207,6 @@ pub(super) fn draw_branch_list(
     branches: &[lazecode_git::BranchInfo],
     current: &str,
     tags: &[String],
-    _tag_targets: &[(String, String)],
 ) {
     let p = theme.palette;
     let favorite_root = model.projects[index].root.clone();

@@ -64,7 +64,7 @@ pub use model::*;
 pub use ops::{
     apply_patch, checkout_branch, commit, commit_checked, create_branch, create_branch_from,
     create_tag, delete_branch, delete_tag, discard_file_changes, force_delete_branch, git_init,
-    rename_branch, stage, unstage,
+    paths_to_trash_before_discard, rename_branch, stage, unstage,
 };
 pub use shelf::{
     diff_patch_paths, head_file_bytes, shelf_delete, shelf_files, shelf_import_patch, shelf_list,
@@ -76,10 +76,10 @@ pub use shelf::{
 };
 pub use status::{ignored_entries, ignored_files, invalidate_ignored_cache, snapshot};
 pub use sync::{
-    clone, delete_remote_branch, fetch_all, pending_commits, pending_commits_for_target,
-    pending_count, pull, pull_branch, push, push_branch_tags, push_tag, push_tags, push_to,
-    remote_add, remote_list, remote_remove, remote_rename, remote_set_url, update_branch, PullMode,
-    RemoteInfo,
+    cancel_clone, clone, clone_with_cancellation, delete_remote_branch, fetch_all, pending_commits,
+    pending_commits_for_target, pending_count, pull, pull_branch, push, push_branch_tags, push_tag,
+    push_tags, push_to, remote_add, remote_list, remote_remove, remote_rename, remote_set_url,
+    update_branch, CloneCancellation, PullMode, RemoteInfo,
 };
 pub use worktree::{
     add_worktree, add_worktree_detached_at_head, ensure_worktree_gitignored, is_linked_worktree,

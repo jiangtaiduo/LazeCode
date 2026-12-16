@@ -149,9 +149,12 @@ fn log_walk(
         return Ok(Vec::new());
     }
     let refs = ref_map(repo)?;
-    let head_branch = repo
-        .head()
-        .ok()
+    let head = repo.head().ok();
+    let head_id = head
+        .as_ref()
+        .and_then(|head| head.id().map(|id| id.detach()));
+    let head_branch = head
+        .as_ref()
         .and_then(|head| head.referent_name().map(|name| name.shorten().to_string()));
     let limit = if options.limit == 0 {
         300
@@ -245,23 +248,25 @@ fn log_walk(
         if let Some(branch) = head_branch.as_deref() {
             // The log label shows the checked-out branch first (PyCharm's
             // current-branch group sits right after HEAD): move it ahead of
-            // the other local branches and mark the commit with HEAD.
+            // the other local branches before inserting the HEAD marker.
             if let Some(position) = labels
                 .iter()
                 .position(|label| label.kind == RefKind::LocalBranch && label.label == branch)
             {
                 let current = labels.remove(position);
                 labels.insert(0, current);
-                labels.insert(
-                    0,
-                    RefLabel {
-                        label: "HEAD".to_string(),
-                        kind: RefKind::Head,
-                    },
-                );
             }
         }
-        let in_head = if head_ancestors.is_empty() || head_branch.is_none() {
+        if head_id == Some(id) {
+            labels.insert(
+                0,
+                RefLabel {
+                    label: "HEAD".to_string(),
+                    kind: RefKind::Head,
+                },
+            );
+        }
+        let in_head = if head_ancestors.is_empty() {
             None
         } else {
             Some(head_ancestors.contains(&id.to_string()))

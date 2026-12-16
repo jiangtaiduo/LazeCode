@@ -4,9 +4,11 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
+use gix::bstr::ByteSlice;
 use gix::refs::transaction::{PreviousValue, RefEdit};
 
 use crate::{discover, Result};
@@ -14,6 +16,56 @@ use crate::{discover, Result};
 /// Documented network watchdog. A hung transport (including its ssh/askpass
 /// children) must never block the UI forever.
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Quit cancels active and queued clones so closing the window does not wait
+/// for a large network copy. A token can be created before the job is queued,
+/// so cancellation also works while the worker has not started yet.
+static CLONE_TOKENS: std::sync::Mutex<Vec<std::sync::Arc<AtomicBool>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Cancellation handle for one clone request. Registering at command-dispatch
+/// time (rather than inside the worker) covers queued/deferred jobs too.
+pub struct CloneCancellation {
+    flag: std::sync::Arc<AtomicBool>,
+}
+
+impl CloneCancellation {
+    pub fn new() -> Self {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let mut tokens = CLONE_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+        tokens.push(std::sync::Arc::clone(&flag));
+        Self { flag }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+
+    /// Cancel only this clone request, useful for scoped cancellation/tests.
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Default for CloneCancellation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for CloneCancellation {
+    fn drop(&mut self) {
+        let mut tokens = CLONE_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+        tokens.retain(|item| !std::sync::Arc::ptr_eq(item, &self.flag));
+    }
+}
+
+pub fn cancel_clone() {
+    let tokens = CLONE_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+    for token in tokens.iter() {
+        token.store(true, Ordering::Relaxed);
+    }
+}
 
 #[cfg(unix)]
 extern "C" {
@@ -47,11 +99,24 @@ fn kill_process_group(child: &mut std::process::Child) {
 /// child fills a pipe before exiting. On expiry the whole process group is
 /// killed before reaping the child.
 fn output_with_timeout(
-    mut command: Command,
+    command: Command,
     args: &[&str],
     timeout: Duration,
     label: &str,
 ) -> Result<Output> {
+    output_with_timeout_cancelable(command, args, timeout, label, None)
+}
+
+fn output_with_timeout_cancelable(
+    mut command: Command,
+    args: &[&str],
+    timeout: Duration,
+    label: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Output> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(anyhow!("{label} cancelled"));
+    }
     let mut child = command
         .args(args)
         .stdout(Stdio::piped())
@@ -88,6 +153,13 @@ fn output_with_timeout(
             .map_err(|error| anyhow!("{label} failed to wait: {error}"))?
         {
             Some(status) => break status,
+            None if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) => {
+                kill_process_group(&mut child);
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(anyhow!("{label} cancelled"));
+            }
             None if Instant::now() >= deadline => {
                 kill_process_group(&mut child);
                 let _ = child.wait();
@@ -163,23 +235,24 @@ pub struct RemoteInfo {
 }
 
 pub fn remote_list(root: &Path) -> Result<Vec<RemoteInfo>> {
-    let output = run_git(root, &["remote", "-v"])?;
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::new();
-    for line in output.lines() {
-        // "<name>\t<url> (fetch)"
-        let Some((name, rest)) = line.split_once('\t') else {
+    let repo = discover(root)?;
+    let mut remotes = Vec::new();
+    for name in repo.remote_names() {
+        let Some(name_str) = name.to_str().ok() else {
             continue;
         };
-        let url = rest.trim().trim_end_matches(" (fetch)").trim();
-        if seen.insert(name.to_string()) {
-            out.push(RemoteInfo {
-                name: name.to_string(),
-                url: url.to_string(),
-            });
-        }
+        let Ok(remote) = repo.find_remote(name_str) else {
+            continue;
+        };
+        let Some(url) = remote.url(gix::remote::Direction::Fetch) else {
+            continue;
+        };
+        remotes.push(RemoteInfo {
+            name: name_str.to_string(),
+            url: url.to_bstring().to_string(),
+        });
     }
-    Ok(out)
+    Ok(remotes)
 }
 
 pub fn remote_add(root: &Path, name: &str, url: &str) -> Result<()> {
@@ -592,19 +665,64 @@ pub enum PullMode {
     FastForwardOnly,
 }
 
+fn cleanup_failed_clone(destination: &Path, pre_existing_empty: bool) {
+    if !pre_existing_empty {
+        let _ = std::fs::remove_dir_all(destination);
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(destination) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                let _ = std::fs::remove_dir_all(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 /// Clone `url` into `destination` (directory must not exist or be empty).
 ///
 /// Native git: the same pack-indexing cost as fetch made gix clones of large
 /// repositories much slower than the `git` binary.
 pub fn clone(url: &str, destination: &Path) -> Result<PathBuf> {
-    if destination.exists() {
-        let empty = std::fs::read_dir(destination)
-            .map(|mut entries| entries.next().is_none())
-            .unwrap_or(false);
-        if !empty {
-            anyhow::bail!("{} already exists and is not empty", destination.display());
-        }
+    let cancel = CloneCancellation::new();
+    clone_with_cancellation(url, destination, &cancel)
+}
+
+/// Clone using a cancellation handle created before the job was queued.
+pub fn clone_with_cancellation(
+    url: &str,
+    destination: &Path,
+    cancel: &CloneCancellation,
+) -> Result<PathBuf> {
+    clone_inner(url, destination, Some(&cancel.flag))
+}
+
+fn clone_inner(url: &str, destination: &Path, cancel: Option<&AtomicBool>) -> Result<PathBuf> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(anyhow!("git clone cancelled"));
     }
+    let pre_existing_empty = match std::fs::symlink_metadata(destination) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                anyhow::bail!(
+                    "{} already exists and is not an empty directory",
+                    destination.display()
+                );
+            }
+            let empty = std::fs::read_dir(destination)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+            if !empty {
+                anyhow::bail!("{} already exists and is not empty", destination.display());
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -613,13 +731,18 @@ pub fn clone(url: &str, destination: &Path) -> Result<PathBuf> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("clone destination has no directory name"))?;
-    let output = output_with_timeout(
+    let output = output_with_timeout_cancelable(
         crate::porcelain(parent),
         &["clone", "--", url, target],
         timeout(),
         "git clone",
-    )?;
+        cancel,
+    )
+    .inspect_err(|_err| {
+        cleanup_failed_clone(destination, pre_existing_empty);
+    })?;
     if !output.status.success() {
+        cleanup_failed_clone(destination, pre_existing_empty);
         return Err(anyhow!(
             "{}",
             String::from_utf8_lossy(&output.stderr).trim()

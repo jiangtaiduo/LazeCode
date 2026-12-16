@@ -1949,6 +1949,25 @@ fn selection_text_covers_rows_scrolled_out_of_view() {
 }
 
 #[test]
+fn parse_slicer_batches_newlines_and_caps_scroll_escape_bursts() {
+    let plain = b"line one\nline two\nline three\n".repeat(30); // 870 bytes
+    assert_eq!(
+        next_parse_slice(&plain, 40, MIN_SPOOL_SLACK),
+        plain.len(),
+        "plain multi-line text must batch up to PARSE_SLICE instead of splitting per newline"
+    );
+
+    let scroll_bomb = b"\x1b[99S".repeat(300); // 1500 bytes, 300 scroll escapes
+    let first = next_parse_slice(&scroll_bomb, 40, MIN_SPOOL_SLACK);
+    assert!(first < PARSE_SLICE);
+    let esc_count = scroll_bomb[..first].iter().filter(|&&b| b == 0x1b).count();
+    assert!(
+        esc_count * 40 <= MIN_SPOOL_SLACK,
+        "chunk escapes ({esc_count} * 40) must fit inside slack ({MIN_SPOOL_SLACK})"
+    );
+}
+
+#[test]
 fn terminate_after_child_is_reaped_does_not_signal_a_recycled_pid() {
     let session = spawn(SpawnOptions {
         cwd: std::env::temp_dir(),
@@ -2249,5 +2268,200 @@ fn kitty_virtual_placeholders_survive_cold_spool() {
         rebuilt,
         "cold-spooled chip produced no run: cold={} offset={} images={:?} runs={:?}",
         snap.cold_lines, snap.display_offset, snap.graphics_images, snap.virtual_graphics
+    );
+}
+
+#[test]
+fn widening_after_narrowing_cancels_pending_cold_reflow() {
+    let session = spawn(SpawnOptions {
+        cwd: std::env::temp_dir(),
+        cols: 40,
+        rows: 4,
+        scrollback: 16,
+        // Leave enough line budget that an uncancelled narrow reflow would
+        // measurably change cold_lines instead of being capped back to 200.
+        cold_lines: 2000,
+        cold_bytes: 1 << 20,
+        command: Some("stty raw -echo; cat".to_string()),
+        ..Default::default()
+    })
+    .expect("spawn");
+
+    // Wait for `cat` before generating cold scrollback rows.
+    let mut probe = Snapshot::default();
+    assert!(wait_until(
+        || {
+            session.write(b"READY\r\n");
+            session.snapshot_into(&mut probe);
+            (0..probe.rows).any(|r| probe.cell(r, 0).ch == 'R')
+        },
+        std::time::Duration::from_secs(4)
+    ));
+
+    // Spill hundreds of wide cold rows so the narrowing reflow worker takes
+    // longer than an immediate widen back out.
+    let payload = "0123456789abcdefghij0123456789\r\n".repeat(40);
+    for _ in 0..8 {
+        session.write(payload.as_bytes());
+    }
+    // Leave short rows in the hot ring so narrowing the hot grid below does
+    // not itself spill additional wrapped hot rows into the cold spool.
+    session.write("x\r\n".repeat(24).as_bytes());
+    // Wait for a trailing marker so every payload byte has reached the grid
+    // before sampling cold_lines; otherwise output still in flight changes the
+    // count during the resize and makes the assertion racy.
+    session.write(b"PAYLOAD-END\r\n");
+    assert!(
+        wait_until(
+            || {
+                session.snapshot_into(&mut probe);
+                snapshot_text(&probe).contains("PAYLOAD-END")
+            },
+            std::time::Duration::from_secs(8)
+        ),
+        "payload was not fully consumed: cold={}",
+        probe.cold_lines
+    );
+    assert!(
+        probe.cold_lines >= 120,
+        "cold scrollback did not populate: cold={}",
+        probe.cold_lines
+    );
+    let cold_before = probe.cold_lines;
+
+    // Narrow then immediately widen back to 40 cols.
+    session.resize(12, 4);
+    session.resize(40, 4);
+
+    // Give the reader loop >100ms to poll any uncancelled worker if the bug existed.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    session.snapshot_into(&mut probe);
+    assert_eq!(
+        probe.cold_lines, cold_before,
+        "widening back to 40 cols must cancel narrow reflow instead of splitting cold rows"
+    );
+}
+
+#[test]
+fn partial_widen_after_narrowing_reflows_cold_rows_without_truncating() {
+    let session = spawn(SpawnOptions {
+        cwd: std::env::temp_dir(),
+        cols: 80,
+        rows: 4,
+        scrollback: 16,
+        cold_lines: 200,
+        cold_bytes: 1 << 20,
+        command: Some("stty raw -echo; cat".to_string()),
+        ..Default::default()
+    })
+    .expect("spawn");
+
+    let mut probe = Snapshot::default();
+    assert!(wait_until(
+        || {
+            session.write(b"READY\r\n");
+            session.snapshot_into(&mut probe);
+            (0..probe.rows).any(|r| probe.cell(r, 0).ch == 'R')
+        },
+        std::time::Duration::from_secs(4)
+    ));
+
+    // Write 60-col wide rows into cold storage (40x4 < 60).
+    let line = format!("{}TAILMARKER\r\n", "x".repeat(50));
+    for _ in 0..8 {
+        session.write(line.repeat(20).as_bytes());
+    }
+    assert!(
+        wait_until(
+            || {
+                session.snapshot_into(&mut probe);
+                probe.cold_lines >= 100
+            },
+            std::time::Duration::from_secs(6)
+        ),
+        "cold scrollback did not populate: cold={}",
+        probe.cold_lines
+    );
+
+    // Narrow deeply (80 -> 20) and immediately widen partially (20 -> 30):
+    // 30 is wider than 20, yet still narrower than the 60-col cold lines.
+    session.resize(20, 4);
+    session.resize(30, 4);
+
+    assert!(
+        wait_until(
+            || {
+                session.scroll_top();
+                session.snapshot_into(&mut probe);
+                (0..probe.rows).any(|r| {
+                    let row_str: String = (0..probe.cols).map(|c| probe.cell(r, c).ch).collect();
+                    row_str.contains("TAILMARKER")
+                })
+            },
+            std::time::Duration::from_secs(6)
+        ),
+        "TAILMARKER in cold history must be preserved after 80 -> 20 -> 30 reflow"
+    );
+}
+
+#[test]
+fn exited_session_reflow_notifies_and_adopts_on_snapshot() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct FlagNotifier(Arc<AtomicUsize>);
+    impl crate::Notifier for FlagNotifier {
+        fn notify(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let notifier: Arc<dyn crate::Notifier> = Arc::new(FlagNotifier(notifications.clone()));
+    let payload = format!("{}EXITEDTAIL", "a".repeat(50));
+    let session = spawn(SpawnOptions {
+        cwd: std::env::temp_dir(),
+        cols: 80,
+        rows: 4,
+        scrollback: 16,
+        cold_lines: 200,
+        cold_bytes: 1 << 20,
+        command: Some(format!(
+            "for i in $(seq 1 40); do printf '%s\\n' '{payload}'; done"
+        )),
+        notifier: Some(notifier),
+        ..Default::default()
+    })
+    .expect("spawn");
+    // Wait until exited and cold scrollback populated.
+    let mut probe = Snapshot::default();
+    assert!(
+        wait_until(
+            || {
+                session.snapshot_into(&mut probe);
+                !session.is_running() && probe.cold_lines >= 20
+            },
+            std::time::Duration::from_secs(5)
+        ),
+        "session did not exit with cold rows: running={} cold={}",
+        session.is_running(),
+        probe.cold_lines
+    );
+
+    let before_notes = notifications.load(Ordering::Relaxed);
+    let cold_before = probe.cold_lines;
+    session.resize(25, 4);
+
+    // Wait for the reflow worker's completion notification and confirm snapshot
+    // adopts the rewrapped cold rows without a running reader thread.
+    assert!(
+        wait_until(
+            || notifications.load(Ordering::Relaxed) > before_notes + 1 && {
+                session.snapshot_into(&mut probe);
+                probe.cold_lines > cold_before
+            },
+            std::time::Duration::from_secs(5)
+        ),
+        "exited session reflow did not notify and adopt: cold_before={cold_before} now={}",
+        probe.cold_lines
     );
 }

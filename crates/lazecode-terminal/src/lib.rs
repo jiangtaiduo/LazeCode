@@ -14,7 +14,7 @@ pub use session::{
     HistoryStats, ImagePlacement, KittyImage, KittyKeyboard, Modes, Notifier, Session, SessionKind,
     Snapshot, SpawnOptions, TerminalMatch, VirtualImageRun, ATTR_BOLD, ATTR_DIM, ATTR_HIDDEN,
     ATTR_INVERSE, ATTR_ITALIC, ATTR_LEADING_SPACER, ATTR_SPACER, ATTR_STRIKEOUT, ATTR_UNDERLINE,
-    ATTR_WIDE,
+    ATTR_WIDE, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS,
 };
 
 use std::sync::atomic::{AtomicU64, Ordering};

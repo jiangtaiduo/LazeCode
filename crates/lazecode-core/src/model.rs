@@ -22,6 +22,7 @@ mod project;
 mod tabs;
 mod terminals;
 
+pub use ops::capture_deleted_entries;
 pub use tabs::{is_revision_snapshot_path, revision_snapshot_dir};
 
 /// Hard cap per worktree. Agent consoles get a separate global cap, but a
@@ -408,6 +409,27 @@ impl DiskStamp {
     }
 }
 
+/// What an open buffer last observed for its path on disk. The buffer itself
+/// always stays in memory; this only drives change detection and the
+/// deleted-file UI (the editor keeps the tab open and lets an explicit save
+/// recreate the file, like VS Code / JetBrains).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiskState {
+    /// Disk metadata matches the loaded/saved baseline.
+    #[default]
+    Synced,
+    /// The path disappeared (deleted or moved outside the app). Saving
+    /// recreates it at the original path.
+    Missing,
+    /// An external write was seen under a dirty buffer; `disk_stamp` stays the
+    /// load-time baseline so saving cannot overwrite the external content.
+    Conflict(Option<DiskStamp>),
+    /// A clean reload failed at this metadata snapshot. Keeping the snapshot
+    /// stops the poll loop from retrying and re-toasting until the file
+    /// changes again.
+    Failed(Option<DiskStamp>),
+}
+
 pub struct FileTab {
     pub doc: Document,
     pub external: bool,
@@ -420,19 +442,50 @@ pub struct FileTab {
     /// Last observed disk metadata, checked periodically so a missed watcher
     /// event cannot leave a stale buffer.
     pub disk_stamp: Option<DiskStamp>,
+    /// Result of the last disk reconciliation.
+    pub disk_state: DiskState,
 }
 
 impl FileTab {
     pub fn stamp_disk(&mut self) {
         self.disk_stamp = DiskStamp::read(&self.doc.path);
+        self.disk_state = if self.disk_stamp.is_some() {
+            DiskState::Synced
+        } else {
+            DiskState::Missing
+        };
+    }
+
+    /// Record that the path is gone. Clears the baseline so a later explicit
+    /// save matches the missing disk state and recreates the file.
+    pub fn note_disk_missing(&mut self) {
+        self.disk_stamp = None;
+        self.disk_state = DiskState::Missing;
+    }
+
+    pub fn note_disk_conflict(&mut self, stamp: Option<DiskStamp>) {
+        self.disk_state = DiskState::Conflict(stamp);
+    }
+
+    pub fn note_disk_failure(&mut self, stamp: Option<DiskStamp>) {
+        self.disk_state = DiskState::Failed(stamp);
+    }
+
+    pub fn deleted_on_disk(&self) -> bool {
+        self.disk_state == DiskState::Missing
     }
 
     pub fn disk_changed(&self) -> bool {
-        match DiskStamp::read(&self.doc.path) {
-            Some(stamp) => self.disk_stamp != Some(stamp),
-            // A file removed elsewhere is an external change too; reload
-            // surfaces the error instead of keeping the old buffer.
-            None => self.disk_stamp.is_some(),
+        let current = DiskStamp::read(&self.doc.path);
+        match self.disk_state {
+            // While missing, only a recreated file is a new change.
+            DiskState::Missing => current.is_some(),
+            // A clean buffer that conflicted with disk should be reloaded as
+            // soon as it becomes clean again (e.g. after undoing its edits);
+            // otherwise the Conflict state can never leave the tab.
+            DiskState::Conflict(stamp) => current != stamp || !self.doc.dirty,
+            DiskState::Failed(stamp) => current != stamp,
+            DiskState::Synced => current != self.disk_stamp,
         }
     }
 }
@@ -941,6 +994,28 @@ impl WorktreeState {
         Self::from_loaded(name, path, is_main, tree, watcher, git, git_error)
     }
 
+    /// Attach an existing linked worktree without scanning its tree or
+    /// snapshot synchronously. Background refresh jobs populate both.
+    pub fn load_lazy(
+        name: String,
+        path: PathBuf,
+        is_main: bool,
+        ignored_patterns: &[String],
+    ) -> Self {
+        let watcher = lazecode_fs::watch_project(&path, ignored_patterns).ok();
+        let mut worktree = Self::from_loaded(
+            name,
+            path,
+            is_main,
+            FileTree::default(),
+            watcher,
+            None,
+            None,
+        );
+        worktree.git_loading = true;
+        worktree
+    }
+
     /// Build a worktree from already-loaded state. Used for the main checkout,
     /// whose watcher/tree/snapshot are owned by [`ProjectState`], so opening a
     /// project does not scan or watch the same root twice.
@@ -1092,13 +1167,8 @@ pub struct ProjectState {
     pub commit_file_dirs_collapsed: std::collections::HashSet<String>,
     pub commit_files_root_collapsed: bool,
     pub tags: Vec<String>,
-    /// HEAD anchor of each tag (short hash), for the tags rows.
-    pub tag_targets: Vec<(String, String)>,
     /// Cached remotes (name, url) of the project, refreshed on `refresh_branches`.
     pub remotes: Vec<lazecode_git::RemoteInfo>,
-    /// Commits the current branch has that `origin/<branch>` does not.
-    /// Remains 0 when no upstream is configured.
-    pub pending_push: usize,
     /// Conflicted paths while a sequencer operation (merge/rebase/cherry-
     /// pick/revert) is in flight; empty otherwise.
     pub conflicts: Vec<lazecode_git::ConflictEntry>,
@@ -1106,10 +1176,6 @@ pub struct ProjectState {
     pub sequencer: Option<lazecode_git::SequencerState>,
     /// The Git log filter state (text filter lives here; branch mirrors log_branch).
     pub log_query: LogQuery,
-    /// Continuation state of the pager: the offset the next page starts at.
-    pub log_loaded: usize,
-    /// The final lane state of the loaded prefix (the next page's seed).
-    pub log_seed: Vec<Option<String>>,
     /// True while another page fetch is in flight.
     pub log_paging: bool,
     /// True if the history walk has reached the root commit (no more commits to load).
@@ -1120,6 +1186,8 @@ pub struct ProjectState {
     pub selected_commit: Option<String>,
     /// Current multi-selection; empty means no explicit selection.
     pub selected_commits: Vec<String>,
+    /// Shift-range anchor commit id, preserved across consecutive Shift steps/clicks.
+    pub log_anchor: Option<String>,
     pub is_single_file: bool,
     pub commit_details: Option<CommitDetails>,
     pub commit_details_attempted: Option<String>,

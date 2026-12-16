@@ -34,6 +34,10 @@ enum Entry {
     Pending {
         rx: Receiver<DecodeOutcome>,
         last_used: u64,
+        /// Longest side this decode was actually started for. The viewport
+        /// can resize while the worker runs; tagging the result with the
+        /// current viewport target would claim a low-res texture is sharp.
+        target: usize,
     },
     /// The last decode failed. Kept so the draw path can show the error and
     /// the cache does not retry per frame.
@@ -140,7 +144,7 @@ impl ImageCache {
         match state {
             State::Ready { requested_side } => {
                 if target > requested_side + requested_side / 4 {
-                    self.start_decode(path, target, frame);
+                    self.start_decode(ctx, path, target, frame);
                 } else if let Some(Entry::Ready(entry)) = self.entries.get_mut(path) {
                     entry.last_used = frame;
                 }
@@ -151,12 +155,22 @@ impl ImageCache {
                 }
                 // Take the receiver out to poll it; the entry is put back
                 // (either as Ready, Failed, or still Pending) below.
-                let rx = match self.entries.remove(path) {
-                    Some(Entry::Pending { rx, .. }) => rx,
+                let (rx, decoded_target) = match self.entries.remove(path) {
+                    Some(Entry::Pending { rx, target, .. }) => (rx, target),
                     _ => unreachable!("state said Pending"),
                 };
                 match rx.try_recv() {
-                    Ok(Ok(decoded)) => self.finish_decode(ctx, path, decoded, target, frame),
+                    Ok(Ok(decoded)) => {
+                        self.finish_decode(ctx, path, decoded, decoded_target, frame);
+                        if target > decoded_target + decoded_target / 4 {
+                            // The viewport grew while the low-resolution decode
+                            // was running. The worker's wake has already been
+                            // consumed by this frame, so start the larger decode
+                            // immediately instead of leaving a low-res texture
+                            // parked until unrelated user input.
+                            self.start_decode(ctx, path, target, frame);
+                        }
+                    }
                     Ok(Err(error)) => {
                         self.entries.insert(
                             path.to_path_buf(),
@@ -183,6 +197,7 @@ impl ImageCache {
                             Entry::Pending {
                                 rx,
                                 last_used: frame,
+                                target: decoded_target,
                             },
                         );
                     }
@@ -190,10 +205,10 @@ impl ImageCache {
             }
             State::Failed { retry_at } => {
                 if Instant::now() >= retry_at {
-                    self.start_decode(path, target, frame);
+                    self.start_decode(ctx, path, target, frame);
                 }
             }
-            State::Missing => self.start_decode(path, target, frame),
+            State::Missing => self.start_decode(ctx, path, target, frame),
         }
         match self.entries.get(path) {
             Some(Entry::Ready(entry)) => ImageLoad::Ready(entry),
@@ -205,22 +220,27 @@ impl ImageCache {
 
     /// Replace the path's entry with a Pending decode, subtracting any Ready
     /// texture so the budget never double-counts.
-    fn start_decode(&mut self, path: &Path, target: usize, frame: u64) {
+    fn start_decode(&mut self, ctx: &Context, path: &Path, target: usize, frame: u64) {
         if let Some(Entry::Ready(old)) = self.entries.get(path) {
             self.bytes = self.bytes.saturating_sub(old.bytes);
         }
         let (tx, rx) = channel();
         let job_path = path.to_path_buf();
+        let wake = ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("lazecode-image-decode".to_string())
             .spawn(move || {
                 let outcome = decode(&job_path, target);
                 let _ = tx.send(outcome);
+                // The UI only polls pending decodes while a frame runs; wake
+                // it instead of waiting for an unrelated input event.
+                wake.request_repaint();
             });
         let entry = if spawned.is_ok() {
             Entry::Pending {
                 rx,
                 last_used: frame,
+                target,
             }
         } else {
             Entry::Failed {
@@ -450,6 +470,31 @@ mod tests {
         );
         cache.retain_paths(&HashSet::new());
         assert_eq!(cache.bytes, 0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn pending_decode_keeps_its_own_target_across_viewport_growth() {
+        let path = temp_png("target-growth", 1024, 1024);
+        let ctx = Context::default();
+        let mut cache = ImageCache::with_budget(64 * 1024 * 1024);
+        let _ = cache.get_or_load(&ctx, &path, 256, 1);
+        let mut largest = 0;
+        let mut ready_target = None;
+        for frame in 2..=1000 {
+            if let ImageLoad::Ready(image) = cache.get_or_load(&ctx, &path, 1024, frame) {
+                largest = largest.max(image.texture.size()[0]);
+                ready_target = Some(image.requested_side);
+                if largest >= 1024 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            largest >= 1024,
+            "a decode started at 256 must not satisfy a 1024 request (texture {largest}, target {ready_target:?})"
+        );
         let _ = std::fs::remove_file(path);
     }
 

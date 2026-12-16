@@ -14,7 +14,9 @@ pub(super) use egui::{
 pub(super) use lazecode_core::{
     AppModel, Command, DiffSource, DiffTab, DiffViewMode, ProjectState, TabKind,
 };
-pub(super) use lazecode_text::{Cursor, Document, MatchOptions, Motion, Selection, TokenKind};
+pub(super) use lazecode_text::{
+    Cursor, Document, HighlightSpan, MatchOptions, Motion, Selection, TokenKind,
+};
 
 pub(super) use crate::icons::{paint as paint_icon, Icon};
 pub(super) use crate::runtime::{DialogState, UiRuntime};

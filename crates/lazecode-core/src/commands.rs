@@ -12,6 +12,11 @@ pub enum PushTagsMode {
 pub enum Command {
     OpenProjectDialog,
     OpenProject(std::path::PathBuf),
+    /// Clone a remote repository off the UI thread, then open the new project.
+    CloneRepository {
+        url: String,
+        dest: std::path::PathBuf,
+    },
     CloseProject(usize),
     ReloadGit,
     ReloadTree,

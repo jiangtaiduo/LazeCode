@@ -107,3 +107,64 @@ fn hunk_context_outside_search_window_is_rejected() {
         content
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn apply_patch_refuses_symlink_ancestor_even_when_deleted_by_same_patch() {
+    let dir = repo();
+    let root = dir.path();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "top secret\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+    git(root, &["add", "link"]);
+    git(root, &["commit", "-q", "-m", "add symlink"]);
+
+    let target = outside.path().to_string_lossy().to_string();
+    let patch = format!(
+        "diff --git a/link b/link\n\
+         deleted file mode 120000\n\
+         --- a/link\n\
+         +++ /dev/null\n\
+         @@ -1 +0,0 @@\n\
+         -{target}\n\
+         \\ No newline at end of file\n\
+         diff --git a/link/pwn.txt b/link/pwn.txt\n\
+         new file mode 100644\n\
+         --- /dev/null\n\
+         +++ b/link/pwn.txt\n\
+         @@ -0,0 +1 @@\n\
+         +owned\n"
+    );
+    let err = apply_patch(root, &patch, false, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("symlink"), "{err}");
+    assert!(!outside.path().join("pwn.txt").exists());
+}
+
+#[test]
+fn apply_patch_switches_deleted_file_to_nested_directory() {
+    let dir = repo();
+    let root = dir.path();
+    std::fs::write(root.join("foo"), "old\n").unwrap();
+    git(root, &["add", "foo"]);
+    git(root, &["commit", "-q", "-m", "add file foo"]);
+
+    let patch = "diff --git a/foo b/foo\n\
+                 deleted file mode 100644\n\
+                 --- a/foo\n\
+                 +++ /dev/null\n\
+                 @@ -1 +0,0 @@\n\
+                 -old\n\
+                 diff --git a/foo/sub/bar.txt b/foo/sub/bar.txt\n\
+                 new file mode 100644\n\
+                 --- /dev/null\n\
+                 +++ b/foo/sub/bar.txt\n\
+                 @@ -0,0 +1 @@\n\
+                 +nested\n";
+    apply_patch(root, patch, false, false).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("foo/sub/bar.txt")).unwrap(),
+        "nested\n"
+    );
+}

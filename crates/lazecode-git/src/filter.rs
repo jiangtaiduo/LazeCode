@@ -102,15 +102,29 @@ fn run_filter(cwd: &Path, command: &str, path: &str, data: &[u8]) -> Result<Vec<
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("cannot start filter command: {command}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        stdin
-            .write_all(data)
-            .with_context(|| format!("cannot write to filter command: {command}"))?;
-    }
+    // Feed stdin from a separate thread while `wait_with_output` drains stdout
+    // and stderr; writing synchronously first deadlocks streaming filters as
+    // soon as either pipe fills (~64 KiB).
+    let writer = child.stdin.take().map(|mut stdin| {
+        let data = data.to_vec();
+        let command = command.clone();
+        std::thread::spawn(move || -> Result<()> {
+            use std::io::Write;
+            stdin
+                .write_all(&data)
+                .with_context(|| format!("cannot write to filter command: {command}"))
+        })
+    });
     let output = child
         .wait_with_output()
         .with_context(|| format!("cannot wait for filter command: {command}"))?;
+    let writer_result = match writer {
+        Some(handle) => match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("filter stdin writer panicked: {command}")),
+        },
+        None => Ok(()),
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!(
@@ -118,6 +132,7 @@ fn run_filter(cwd: &Path, command: &str, path: &str, data: &[u8]) -> Result<Vec<
             stderr.trim()
         ));
     }
+    writer_result?;
     Ok(output.stdout)
 }
 

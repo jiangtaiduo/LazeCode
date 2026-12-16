@@ -664,7 +664,16 @@ pub fn stash_apply_with(root: &Path, stash: &str, options: &StashApplyOptions) -
     let mut filters = crate::filter::FilterContext::new(&repo)?;
     let mut actions: Vec<(String, StashAction)> = Vec::new();
     let mut conflicts: Vec<StashConflict> = Vec::new();
+    // A tracked path present in both base and stash trees must be processed
+    // once: chaining both key sets double-applies writes, merges and LFS copies.
+    let mut seen_paths = std::collections::BTreeSet::new();
+    let mut paths: Vec<&String> = Vec::new();
     for path in new.keys().chain(base.keys()) {
+        if seen_paths.insert(path.as_str()) {
+            paths.push(path);
+        }
+    }
+    for path in paths {
         if options
             .paths
             .as_ref()
@@ -1492,7 +1501,8 @@ pub fn shelf_list_deleted(root: &Path) -> Result<Vec<ShelfEntry>> {
         }
     }
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.created));
-    entries.dedup_by(|a, b| a.name == b.name);
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|entry| seen.insert(entry.name.clone()));
     Ok(entries)
 }
 

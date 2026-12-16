@@ -166,6 +166,10 @@ pub enum ColorSpec {
     DefaultBg,
     Cursor,
     Indexed(u8),
+    /// SGR 30–37 / 90–97 named ANSI colours. Kept distinct from
+    /// `Indexed` because kitty placeholder image ids encode only SGR
+    /// 38;5 indexed colours; named colours decode to image id 0.
+    Named(u8),
     Rgb(u8, u8, u8),
 }
 
@@ -179,6 +183,9 @@ pub const ATTR_HIDDEN: u16 = 1 << 6;
 pub const ATTR_WIDE: u16 = 1 << 7;
 pub const ATTR_SPACER: u16 = 1 << 8;
 pub const ATTR_LEADING_SPACER: u16 = 1 << 9;
+/// Soft-wrap marker stored on the last cell of a wrapped row in the cold
+/// spool so later reflows can reunite the logical line.
+pub const ATTR_WRAPLINE: u16 = 1 << 10;
 
 #[derive(Clone)]
 pub struct CellData {
@@ -260,10 +267,12 @@ pub struct KittyImage {
     pub generation: u64,
 }
 
-/// Sanity caps for terminal geometry, so a layout glitch cannot allocate a
-/// gigantic grid or snapshot buffer.
-const MAX_COLS: u16 = 1_024;
-const MAX_ROWS: u16 = 512;
+/// Sanity bounds for terminal geometry, so a layout glitch cannot allocate a
+/// gigantic grid or snapshot buffer, and UI resize requests agree on minimums.
+pub const MIN_COLS: u16 = 10;
+pub const MIN_ROWS: u16 = 2;
+pub const MAX_COLS: u16 = 1_024;
+pub const MAX_ROWS: u16 = 512;
 
 /// Rebuild the snapshot buffer once its capacity is this many times the live
 /// cell count, so a one-off huge geometry does not keep gigabytes resident.
@@ -472,6 +481,14 @@ impl Shared {
         if let Some(notifier) = &self.notifier {
             notifier.notify();
         }
+    }
+}
+
+struct SharedWake(Arc<Shared>);
+
+impl Notifier for SharedWake {
+    fn notify(&self) {
+        self.0.notify();
     }
 }
 
@@ -728,9 +745,33 @@ fn reset_history_for_ris(
     view_offset.store(0, Ordering::Relaxed);
 }
 
-/// Max bytes fed to the parser between spool observations; one byte scrolls at
-/// most one line, so the ring's slack is never exceeded.
+/// Max bytes fed to the parser between spool observations.
 const PARSE_SLICE: usize = 1024;
+/// Minimum headroom above `hot_cap` so batching plain text or multiple escape
+/// sequences never overflows the ring before `spool_scrollback` captures it.
+const MIN_SPOOL_SLACK: usize = PARSE_SLICE * 4;
+
+fn slack_for_rows(rows: u16) -> usize {
+    MIN_SPOOL_SLACK.max((rows as usize).saturating_mul(2))
+}
+
+/// Choose the longest prefix of `pending` (up to `PARSE_SLICE`) whose worst-case
+/// scroll count fits within `budget`: plain text and `\n` batch at full slice
+/// size while bursts of scroll-capable `0x1b` sequences split cleanly.
+pub(super) fn next_parse_slice(pending: &[u8], screen_lines: usize, budget: usize) -> usize {
+    let limit = pending.len().min(PARSE_SLICE);
+    let screen_lines = screen_lines.max(1);
+    let budget = budget.max(1);
+    let mut worst_lines = 0usize;
+    for (index, &byte) in pending[..limit].iter().enumerate() {
+        let step = if byte == 0x1b { screen_lines } else { 1 };
+        if index > 0 && worst_lines.saturating_add(step) > budget {
+            return index;
+        }
+        worst_lines = worst_lines.saturating_add(step);
+    }
+    limit.max(1)
+}
 
 /// Move history that fell out of the hot window into the disk spool and shrink
 /// the in-memory ring back to its budget.
@@ -1112,8 +1153,8 @@ impl Session {
     }
 
     fn apply_geometry(&self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
-        let cols = cols.clamp(10, MAX_COLS);
-        let rows = rows.clamp(2, MAX_ROWS);
+        let cols = cols.clamp(MIN_COLS, MAX_COLS);
+        let rows = rows.clamp(MIN_ROWS, MAX_ROWS);
         let mut geom = self.geom.lock();
         if *geom == (cols, rows, cell_w, cell_h) {
             return;
@@ -1162,14 +1203,21 @@ impl Session {
             // history cap for the duration of the reflow so nothing is
             // dropped; the spool below trims back to the configured budget
             // once the rows are safely captured at the new width.
-            let narrowing = (cols as usize) < term.grid.columns();
+            let old_columns = term.grid.columns();
+            let narrowing = (cols as usize) < old_columns;
             let mut limit_raised = false;
             if narrowing && !term.mode().contains(RioMode::ALT_SCREEN) {
-                let has_store = self.spool.lock().store.is_some();
+                let (has_store, slack) = {
+                    let spool = self.spool.lock();
+                    (spool.store.is_some(), spool.slack)
+                };
                 if has_store {
                     let total_rows = term.history_size() + term.grid.screen_lines();
-                    let factor = term.grid.columns().div_ceil(cols as usize).max(1);
-                    let bound = total_rows.saturating_mul(factor).saturating_add(8);
+                    let factor = old_columns.div_ceil(cols as usize).max(1);
+                    let bound = total_rows
+                        .saturating_mul(factor)
+                        .saturating_add(slack)
+                        .saturating_add(8);
                     term.grid.update_history(bound);
                     limit_raised = true;
                 }
@@ -1212,6 +1260,7 @@ impl Session {
                 self.store_view_offset(view - pinned + stabilized);
             }
             let mut spool = self.spool.lock();
+            spool.slack = slack_for_rows(rows);
             if term.history_size() > spool.hot_cap {
                 spool_scrollback(&mut term, &mut spool, &self.shared.view_offset, None);
             }
@@ -1220,6 +1269,26 @@ impl Session {
                 // the temporary reflow headroom permanent only if it did not.
                 term.grid.update_history(spool.hot_cap);
                 term.grid.update_history(spool.hot_cap + spool.slack);
+            }
+            // Widening past all live content only pads cold rows when rendered,
+            // so it needs no rewrite. Narrowing—or widening to a width still
+            // narrower than existing cold rows—genuinely re-wraps rows on a
+            // worker and notifies once ready.
+            if let Some(store) = spool.store.as_mut() {
+                let target_cols = cols as usize;
+                let need_reflow = (target_cols < old_columns || store.needs_reflow(target_cols))
+                    && store.reflow_cols() != Some(target_cols);
+                if need_reflow {
+                    let wake: Arc<dyn Notifier> = Arc::new(SharedWake(self.shared.clone()));
+                    if let Err(err) = store.start_reflow_with_notifier(target_cols, Some(wake)) {
+                        log::warn!("cold scrollback reflow failed to start: {err}");
+                    }
+                } else if target_cols > old_columns && !store.needs_reflow(target_cols) {
+                    // Widening past every row's live content only pads cold rows
+                    // on read, so cancel any in-flight narrowing worker before it
+                    // can overwrite the wider scrollback later.
+                    store.cancel_async_reflow();
+                }
             }
             // Re-render everything once the grid is reflowed.
             *self.dirty_rows.lock() = Vec::new();
@@ -1273,6 +1342,9 @@ impl Session {
         let (cold_lines, first_cold) = if in_alt {
             (0, None)
         } else {
+            // Reflow adoption belongs to the reader/session worker. Doing the
+            // tail copy or fsync here would block a UI snapshot; the reader
+            // polls promptly and notifies the view once the swap is complete.
             match spool.store.as_ref() {
                 Some(store) => (store.len(), store.first_id()),
                 None => (0, None),
@@ -1742,7 +1814,6 @@ impl Session {
         // pid after the kernel reaped it can hit an unrelated process that
         // reused the number, so every pid/pgid signal is gated on this.
         let reaped = self.shared.reaped.load(Ordering::SeqCst);
-        let signal = was_running && !reaped;
         let mut groups = Vec::new();
         // Prefer the live master's process group; it is authoritative for the
         // pty the child actually owns. The stored spawn-time pgid is only a
@@ -1759,7 +1830,9 @@ impl Session {
         }
         groups.sort_unstable();
         groups.dedup();
-        if signal && !groups.is_empty() {
+        let any_alive = groups.iter().any(|pgid| group_is_alive(*pgid));
+        let signal = !reaped && (was_running || any_alive);
+        if signal && !groups.is_empty() && !self.shared.reaped.load(Ordering::SeqCst) {
             // Polite first: give the shell a window to handle SIGHUP and save history.
             for pgid in &groups {
                 unsafe {
@@ -1772,23 +1845,28 @@ impl Session {
         // the pty is safe even when the child is already reaped: it releases
         // our handle instead of addressing a pid.
         let _ = self.master.lock().take();
-        if signal
-            && !groups.is_empty()
-            && (was_running || groups.iter().any(|pgid| group_is_alive(*pgid)))
-        {
+        if signal && !groups.is_empty() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
             while std::time::Instant::now() < deadline
+                && !self.shared.reaped.load(Ordering::SeqCst)
                 && groups.iter().any(|pgid| group_is_alive(*pgid))
             {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            for pgid in groups {
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
+            if !self.shared.reaped.load(Ordering::SeqCst) {
+                for pgid in groups {
+                    if self.shared.reaped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if group_is_alive(pgid) {
+                        unsafe {
+                            libc::kill(-pgid, libc::SIGKILL);
+                        }
+                    }
                 }
             }
         }
-        if signal {
+        if signal && !self.shared.reaped.load(Ordering::SeqCst) {
             let _ = self.killer.lock().kill();
         }
         self.shared.notify();
@@ -1930,8 +2008,8 @@ impl Drop for SpawnGuard {
 }
 
 pub fn spawn(options: SpawnOptions) -> anyhow::Result<Session> {
-    let cols = options.cols.max(10);
-    let rows = options.rows.max(2);
+    let cols = options.cols.clamp(MIN_COLS, MAX_COLS);
+    let rows = options.rows.clamp(MIN_ROWS, MAX_ROWS);
     let pty_system = portable_pty::native_pty_system();
     let pair = pty_system.openpty(PtySize {
         rows,
@@ -2108,10 +2186,9 @@ pub fn spawn(options: SpawnOptions) -> anyhow::Result<Session> {
         writer: writer_tx.clone(),
     };
     let hot_cap = options.scrollback.clamp(16, 200_000);
-    // The ring may run ahead of the hot budget by one parse slice, where a
-    // byte can scroll at most one line; `spool_scrollback` trims it back after
-    // every slice, so no row is evicted before it is captured.
-    let slack = PARSE_SLICE;
+    // Keep enough slack above `hot_cap` to absorb a full parse slice (even
+    // with scroll escapes) so `spool_scrollback` runs per batch instead of per line.
+    let slack = slack_for_rows(rows);
     let store = if options.cold_lines > 0 && options.cold_bytes > 0 {
         match ColdStore::create(options.cold_lines, options.cold_bytes) {
             Ok(store) => Some(store),
@@ -2172,11 +2249,49 @@ pub fn spawn(options: SpawnOptions) -> anyhow::Result<Session> {
                 // thread, and the swap must not happen while the VT lock is
                 // held (UI snapshots share that lock). Polling on every loop
                 // iteration also picks results up once output pauses.
-                {
+                let reflow_view = {
                     let mut spool = reader_spool.lock();
                     if let Some(store) = spool.store.as_mut() {
                         store.poll_compaction();
+                        let old_last = store.last_id();
+                        if store.poll_reflow() {
+                            Some((old_last, store.first_id(), store.take_reflow_view_delta()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
+                };
+                if let Some((old_last, new_first, delta)) = reflow_view {
+                    if delta != 0 {
+                        let offset = reader_shared.view_offset.load(Ordering::Relaxed);
+                        if offset > 0 {
+                            // Keep hot-grid scroll positions untouched; only a
+                            // viewport anchored in cold history needs its offset
+                            // adjusted when cold rows split or truncate.
+                            let base = {
+                                let term = reader_term.lock();
+                                term.grid.lines_evicted() as i64 + term.history_size() as i64
+                            };
+                            let anchor = base - offset as i64;
+                            let in_cold = old_last.is_some_and(|last| anchor <= last as i64);
+                            if in_cold {
+                                let shifted = if delta > 0 {
+                                    offset.saturating_add(delta as usize)
+                                } else {
+                                    offset.saturating_sub(delta.unsigned_abs() as usize)
+                                };
+                                let span = new_first
+                                    .map(|first| base.saturating_sub(first as i64) as usize)
+                                    .unwrap_or(shifted);
+                                reader_shared
+                                    .view_offset
+                                    .store(shifted.min(span), Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    reader_shared.notify();
                 }
                 #[cfg(unix)]
                 {
@@ -2219,10 +2334,12 @@ pub fn spawn(options: SpawnOptions) -> anyhow::Result<Session> {
                         let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let mut term = reader_term.lock();
                             let mut spool = reader_spool.lock();
+                            let screen_lines = term.grid.screen_lines();
+                            let budget = spool.slack;
                             let mut pending = &buffer[..n];
                             while !pending.is_empty() {
-                                let take = pending.len().min(PARSE_SLICE);
-                                let (chunk, remaining) = pending.split_at(take);
+                                let split = next_parse_slice(pending, screen_lines, budget);
+                                let (chunk, remaining) = pending.split_at(split);
                                 let mut slice = chunk;
                                 loop {
                                     let ris = ris_scanner.scan(slice);

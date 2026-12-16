@@ -173,6 +173,8 @@ fn commits_fingerprint(commits: &[CommitInfo]) -> u64 {
     (commits.len() as u64).hash(&mut hasher);
     for commit in commits {
         commit.id.hash(&mut hasher);
+        commit.short.hash(&mut hasher);
+        commit.message.hash(&mut hasher);
         commit.time.hash(&mut hasher);
         commit.author.hash(&mut hasher);
         commit.email.hash(&mut hasher);
@@ -251,25 +253,27 @@ pub(crate) fn filtered_commits<'a>(
             key: key.clone(),
             indices,
         });
-    } else if cache
-        .as_ref()
-        .is_some_and(|slot| slot.key.matcher != matcher_key)
-    {
+    } else {
+        let mut matcher_changed = false;
+        if let Some(slot) = cache.as_mut() {
+            if slot.key.matcher != matcher_key {
+                slot.matcher = build_matcher(&view.query, view.regex, view.match_case);
+                slot.key.matcher = matcher_key;
+                matcher_changed = true;
+            }
+        }
         let slot = cache.as_mut().unwrap();
-        slot.matcher = build_matcher(&view.query, view.regex, view.match_case);
-        slot.key.matcher = matcher_key;
-    }
-    let slot = cache.as_mut().unwrap();
-    if slot.key != key {
-        let indices = filter_indices(
-            commits,
-            &view.author,
-            key.cutoff,
-            &view.selected_ref_filter,
-            slot.matcher.as_ref(),
-        );
-        slot.key = key;
-        slot.indices = indices;
+        if matcher_changed || slot.key != key {
+            let indices = filter_indices(
+                commits,
+                &view.author,
+                key.cutoff,
+                &view.selected_ref_filter,
+                slot.matcher.as_ref(),
+            );
+            slot.key = key;
+            slot.indices = indices;
+        }
     }
     &cache.as_ref().unwrap().indices
 }
@@ -764,6 +768,14 @@ mod tests {
         view.query = "f.x".to_string();
         view.regex = true;
         assert_eq!(filtered_commits(&commits, &view, 401, &mut cache), &[0, 2]);
+
+        view.query = "docs".to_string();
+        view.regex = false;
+        assert_eq!(
+            filtered_commits(&commits, &view, 401, &mut cache),
+            &[1],
+            "a query change must recompute indices, not only the cached matcher"
+        );
 
         view.query = "fix".to_string();
         view.regex = false;

@@ -139,6 +139,33 @@ fn log_marks_head_and_puts_the_checked_out_branch_first() {
 }
 
 #[test]
+fn log_marks_detached_head_commit() {
+    let dir = init();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    lazecode_git::stage(dir.path(), &["a.txt".into()]).unwrap();
+    lazecode_git::commit(dir.path(), "base", false).unwrap();
+    lazecode_git::create_branch(dir.path(), "other", false).unwrap();
+    git(dir.path(), &["checkout", "-q", "--detach"]);
+    git(
+        dir.path(),
+        &["commit", "-q", "--allow-empty", "-m", "detached work"],
+    );
+
+    let log = lazecode_git::log(dir.path(), Default::default()).unwrap();
+    assert_eq!(log[0].message, "detached work");
+    assert_eq!(log[0].refs[0].kind, lazecode_git::RefKind::Head);
+    assert_eq!(log[0].refs[0].label, "HEAD");
+    assert!(
+        !log[0]
+            .refs
+            .iter()
+            .any(|label| label.kind == lazecode_git::RefKind::LocalBranch),
+        "a detached commit must not invent a checked-out branch label: {:?}",
+        log[0].refs
+    );
+}
+
+#[test]
 fn stage_deletion_removes_index_entry() {
     let dir = init();
     std::fs::write(dir.path().join("gone.txt"), "bye\n").unwrap();
@@ -382,6 +409,46 @@ fn checkout_does_not_follow_symlinked_directories_out_of_worktree() {
     assert!(!outside.path().join("docs").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn checkout_replaces_leaf_symlink_without_writing_its_target() {
+    let dir = init();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&secret, "keep-me\n").unwrap();
+
+    std::fs::write(dir.path().join("base.txt"), "base\n").unwrap();
+    git(dir.path(), &["add", "base.txt"]);
+    git(dir.path(), &["commit", "-q", "-m", "base"]);
+
+    git(dir.path(), &["checkout", "-q", "-b", "regular"]);
+    std::fs::write(dir.path().join("item"), "regular-content\n").unwrap();
+    git(dir.path(), &["add", "item"]);
+    git(dir.path(), &["commit", "-q", "-m", "regular"]);
+
+    git(dir.path(), &["checkout", "-q", "main"]);
+    git(dir.path(), &["checkout", "-q", "-b", "link"]);
+    std::os::unix::fs::symlink(&secret, dir.path().join("item")).unwrap();
+    git(dir.path(), &["add", "item"]);
+    git(dir.path(), &["commit", "-q", "-m", "link"]);
+
+    lazecode_git::checkout_branch(dir.path(), "regular").unwrap();
+    let meta = std::fs::symlink_metadata(dir.path().join("item")).unwrap();
+    assert!(
+        !meta.file_type().is_symlink(),
+        "checkout must replace the symlink with a regular file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("item")).unwrap(),
+        "regular-content\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&secret).unwrap(),
+        "keep-me\n",
+        "checkout must never follow a leaf symlink and overwrite its target"
+    );
+}
+
 #[test]
 fn rejects_path_traversal_in_stage_and_diff() {
     let dir = init();
@@ -592,6 +659,102 @@ fn discard_restores_tracked_and_drops_untracked_without_git_cli() {
         .is_empty());
     lazecode_git::discard_file_changes(dir.path(), "tmp").unwrap();
     assert!(!dir.path().join("tmp").exists());
+
+    // A wholly untracked directory is removed with its content.
+    std::fs::create_dir_all(dir.path().join("untracked/nested")).unwrap();
+    std::fs::write(dir.path().join("untracked/nested/file.txt"), "x\n").unwrap();
+    lazecode_git::discard_file_changes(dir.path(), "untracked").unwrap();
+    assert!(!dir.path().join("untracked").exists());
+
+    // A mixed directory only removes indexed files; untracked siblings stay.
+    std::fs::create_dir(dir.path().join("mixed")).unwrap();
+    std::fs::write(dir.path().join("mixed/tracked.txt"), "x\n").unwrap();
+    std::fs::write(dir.path().join("mixed/keep.txt"), "keep\n").unwrap();
+    lazecode_git::stage(dir.path(), &["mixed/tracked.txt".into()]).unwrap();
+    lazecode_git::discard_file_changes(dir.path(), "mixed").unwrap();
+    assert!(!dir.path().join("mixed/tracked.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("mixed/keep.txt")).unwrap(),
+        "keep\n"
+    );
+}
+
+#[test]
+fn discard_trash_plan_covers_untracked_ignored_and_staged_new_paths() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
+    lazecode_git::stage(root, &["tracked.txt".into()]).unwrap();
+    lazecode_git::commit(root, "base", false).unwrap();
+
+    // A tracked file restores from HEAD, so it must not be trashed.
+    assert!(
+        lazecode_git::paths_to_trash_before_discard(root, "tracked.txt")
+            .unwrap()
+            .is_empty()
+    );
+
+    // An untracked file (including an ignored one) is moved to Trash first.
+    std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+    std::fs::write(root.join("untracked.txt"), "u\n").unwrap();
+    std::fs::write(root.join("ignored.txt"), "i\n").unwrap();
+    assert_eq!(
+        lazecode_git::paths_to_trash_before_discard(root, "untracked.txt").unwrap(),
+        vec!["untracked.txt".to_string()]
+    );
+    assert_eq!(
+        lazecode_git::paths_to_trash_before_discard(root, "ignored.txt").unwrap(),
+        vec!["ignored.txt".to_string()]
+    );
+
+    // A staged-new path is also trash-only, while a mixed directory reports
+    // only its staged-new child (untracked siblings are already preserved).
+    std::fs::create_dir_all(root.join("mixed")).unwrap();
+    std::fs::write(root.join("mixed/tracked.txt"), "m\n").unwrap();
+    lazecode_git::stage(root, &["mixed/tracked.txt".into()]).unwrap();
+    lazecode_git::commit(root, "mixed", false).unwrap();
+    std::fs::write(root.join("mixed/added.txt"), "a\n").unwrap();
+    lazecode_git::stage(root, &["mixed/added.txt".into()]).unwrap();
+    std::fs::write(root.join("mixed/keep.txt"), "k\n").unwrap();
+    assert_eq!(
+        lazecode_git::paths_to_trash_before_discard(root, "mixed").unwrap(),
+        vec!["mixed/added.txt".to_string()]
+    );
+
+    // Same mixed-directory safety must hold when the directory is not in HEAD yet.
+    std::fs::create_dir_all(root.join("staged_mixed")).unwrap();
+    std::fs::write(root.join("staged_mixed/staged.txt"), "s\n").unwrap();
+    lazecode_git::stage(root, &["staged_mixed/staged.txt".into()]).unwrap();
+    std::fs::write(root.join("staged_mixed/keep.txt"), "u\n").unwrap();
+    assert_eq!(
+        lazecode_git::paths_to_trash_before_discard(root, "staged_mixed").unwrap(),
+        vec!["staged_mixed/staged.txt".to_string()]
+    );
+
+    // When DiscardFiles has already moved staged-new files to Trash, discarding
+    // the directory must still prune the now-empty directory tree.
+    std::fs::create_dir_all(root.join("staged_only")).unwrap();
+    std::fs::write(root.join("staged_only/new.txt"), "n\n").unwrap();
+    lazecode_git::stage(root, &["staged_only/new.txt".into()]).unwrap();
+    let plan = lazecode_git::paths_to_trash_before_discard(root, "staged_only").unwrap();
+    assert_eq!(plan, vec!["staged_only/new.txt".to_string()]);
+    for rel in plan {
+        std::fs::remove_file(root.join(rel)).unwrap();
+    }
+    lazecode_git::discard_file_changes(root, "staged_only").unwrap();
+    assert!(
+        !root.join("staged_only").exists(),
+        "empty staged-new directory must not be left behind"
+    );
+
+    // Refuses to traverse a symlink ancestor into an outside directory.
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("escape")).unwrap();
+        assert!(lazecode_git::paths_to_trash_before_discard(root, "escape/secret.txt").is_err());
+    }
 }
 
 #[test]

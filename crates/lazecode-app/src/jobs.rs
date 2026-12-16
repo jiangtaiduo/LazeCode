@@ -206,10 +206,18 @@ fn replace_key(root: &std::path::Path, query: &str, replacement: &str, options: 
     )
 }
 
+fn amend_message_key(root: &std::path::Path, message: &str) -> String {
+    format!("amend_msg:{}:{}", root.display(), payload_hash(&message))
+}
+
 pub enum JobResult {
     ProjectLoaded {
         path: PathBuf,
         result: Result<Box<ProjectState>, String>,
+    },
+    CloneFinished {
+        dest: PathBuf,
+        result: Result<(), String>,
     },
     TreeLoaded {
         root: PathBuf,
@@ -232,13 +240,14 @@ pub enum JobResult {
         query: lazecode_core::LogQuery,
         /// Page offset this job loaded (0 = fresh full query).
         offset: usize,
-        result: Result<(Vec<CommitInfo>, Vec<Option<String>>), String>,
+        result: Result<Vec<CommitInfo>, String>,
     },
     BranchesLoaded {
         root: PathBuf,
-        result: Vec<BranchInfo>,
-        tags: Vec<String>,
-        worktrees: Vec<lazecode_git::WorktreeInfo>,
+        result: Option<Vec<BranchInfo>>,
+        tags: Option<Vec<String>>,
+        worktrees: Option<Vec<lazecode_git::WorktreeInfo>>,
+        remotes: Option<Vec<lazecode_git::RemoteInfo>>,
     },
     CommitDetails {
         root: PathBuf,
@@ -699,7 +708,7 @@ impl JobQueue {
             } else {
                 None
             };
-            let result = lazecode_fs::file::write_text_file(
+            let result = lazecode_fs::file::write_text_file_preserving_link(
                 &job_path,
                 &data.text,
                 data.encoding,
@@ -1220,6 +1229,119 @@ mod tests {
         );
         assert!(!worktree_path.exists());
         assert_eq!(model.projects[0].worktrees.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn worktree_removed_with_late_dirty_tab_detaches_worktree_and_keeps_tab() {
+        let (root, remote) = temp_repo("worktree-late-dirty");
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "a.txt", "one\n", "one");
+        git_ok(&root, &["branch", "side"]);
+        let worktree_path = root.with_extension("wt-late-dirty");
+        lazecode_git::add_worktree(&root, &worktree_path, "side").unwrap();
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        let worktree_name = lazecode_git::list_worktrees(&root)
+            .unwrap()
+            .into_iter()
+            .find(|wt| wt.name != "main")
+            .map(|wt| wt.name)
+            .unwrap();
+        let ignored = model.settings.ignored_patterns.clone();
+        model.projects[0]
+            .ensure_worktree(&worktree_name, &ignored)
+            .unwrap();
+        assert_eq!(model.projects[0].active_worktree, 1);
+        let linked_path = model.projects[0].active_root().to_path_buf();
+        let tab_id = model.projects[0]
+            .open_file(linked_path.join("a.txt"), &model.settings)
+            .unwrap();
+        let term_id = model.projects[0]
+            .open_terminal(
+                None,
+                None,
+                lazecode_terminal::SessionKind::Shell,
+                &model.settings,
+                None,
+            )
+            .unwrap();
+        // Make a tab dirty as if edited while background removal was already running.
+        if let Some(TabKind::File(file)) =
+            model.projects[0].tab_mut_by_id(tab_id).map(|t| &mut t.kind)
+        {
+            file.doc.insert_char('!');
+            assert!(file.doc.dirty);
+        }
+
+        let project_root = model.projects[0].root.clone();
+        queue.apply(
+            &mut model,
+            &mut runtime,
+            JobCompletion {
+                key: String::new(),
+                result: JobResult::WorktreeRemoved {
+                    project_root,
+                    name: worktree_name,
+                    result: Ok(()),
+                },
+            },
+        );
+
+        assert_eq!(model.projects[0].worktrees.len(), 1);
+        assert_eq!(model.projects[0].active_worktree, 0);
+        assert!(model.projects[0].term_by_id(term_id).is_none());
+        let kept = model.projects[0]
+            .tab_by_id(tab_id)
+            .expect("dirty tab must be preserved");
+        let main_root = model.projects[0].worktrees[0].path.clone();
+        assert_eq!(kept.worktree, main_root);
+        assert!(kept.is_dirty());
+        let (kept_path, expected_text) = match &kept.kind {
+            TabKind::File(file) => {
+                assert!(
+                    file.doc.path.starts_with(&main_root),
+                    "re-homed dirty tab must point inside the main worktree: {}",
+                    file.doc.path.display()
+                );
+                assert_ne!(
+                    file.doc.path,
+                    main_root.join("a.txt"),
+                    "recovery must not overwrite an existing main-worktree file"
+                );
+                assert_eq!(file.disk_state, lazecode_core::DiskState::Missing);
+                (file.doc.path.clone(), file.doc.text())
+            }
+            _ => panic!("expected file tab"),
+        };
+
+        queue.execute(&mut model, &mut runtime, Command::SaveTab(tab_id));
+        while !queue.in_flight.is_empty() {
+            let completion = queue
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("save completion");
+            queue.apply(&mut model, &mut runtime, completion);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&kept_path).unwrap(),
+            expected_text,
+            "saving the recovered tab must write its re-homed path"
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree_path.join("a.txt")).unwrap(),
+            "one\n",
+            "saving the recovered tab must not write the removed worktree path"
+        );
+        if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(tab_id).map(|tab| &tab.kind)
+        {
+            assert!(!file.doc.dirty, "successful save must clear the dirty flag");
+        }
+
+        let _ = lazecode_git::remove_worktree(&root, &worktree_path, true);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&remote);
     }
@@ -1960,6 +2082,67 @@ mod tests {
             replace_key(&root, "a", "b", "opts-1"),
             replace_key(&root, "a", "b", "opts-2")
         );
+        assert_ne!(
+            amend_message_key(&root, "first msg"),
+            amend_message_key(&root, "second msg")
+        );
+    }
+
+    #[test]
+    fn log_loaded_tail_page_marks_reached_end_before_empty_retry() {
+        let (root, remote) = temp_repo("log-tail-end");
+        git_ok(&root, &["init", "-q", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "T"]);
+        git_ok(&root, &["config", "user.email", "t@e"]);
+        commit(&root, "a.txt", "one\n", "one");
+
+        let (mut model, mut runtime, mut queue) = open_command_model(&root);
+        let project_root = model.projects[0].root.clone();
+        let make_commit = |idx: usize| lazecode_git::CommitInfo {
+            id: format!("{:040x}", idx + 1),
+            short: format!("{:07x}", idx + 1),
+            message: format!("m-{idx}"),
+            body: String::new(),
+            author: "T".into(),
+            email: "t@e".into(),
+            time: 1_000 - idx as i64,
+            parents: Vec::new(),
+            in_head: Some(true),
+            refs: Vec::new(),
+            lane: 0,
+            lane_count: 1,
+            edges: Vec::new(),
+        };
+
+        // Page 0 returned a full LOG_PAGE_SIZE batch, so more history may exist.
+        model.projects[0].log = (0..LOG_PAGE_SIZE).map(make_commit).collect();
+        model.projects[0].log_reached_end = false;
+
+        // Next page walks `offset + LOG_PAGE_SIZE` and yields 15 new commits
+        // (total 315 < 600): history is already exhausted without a 3rd walk.
+        let tail_batch: Vec<_> = (0..(LOG_PAGE_SIZE + 15)).map(make_commit).collect();
+        let query = model.projects[0].log_query.clone();
+        queue.apply(
+            &mut model,
+            &mut runtime,
+            JobCompletion {
+                key: String::new(),
+                result: JobResult::LogLoaded {
+                    root: project_root,
+                    branch: None,
+                    query,
+                    offset: LOG_PAGE_SIZE,
+                    result: Ok(tail_batch),
+                },
+            },
+        );
+        assert_eq!(model.projects[0].log.len(), LOG_PAGE_SIZE + 15);
+        assert!(
+            model.projects[0].log_reached_end,
+            "partial tail page (< offset + LOG_PAGE_SIZE) must mark log_reached_end"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&remote);
     }
 
     #[test]
@@ -3322,6 +3505,7 @@ mod tests {
         );
         if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(a_tab).map(|t| &t.kind) {
             assert_eq!(file.doc.text(), "fn old_name() -> i32 { 1 }\n");
+            assert!(!file.doc.dirty, "undone disk-backed tab must stay clean");
         }
 
         // Workspace Redo reapplies both disk files & open tab.
@@ -3330,6 +3514,10 @@ mod tests {
             std::fs::read_to_string(root.join("b.rs")).unwrap(),
             "fn call() -> i32 { mid_name() }\n"
         );
+        if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(a_tab).map(|t| &t.kind) {
+            assert_eq!(file.doc.text(), "fn mid_name() -> i32 { 1 }\n");
+            assert!(!file.doc.dirty, "redone disk-backed tab must stay clean");
+        }
 
         // 2. ApplyWorkspaceEdit (LSP Rename style) records composite undo & LspRename Local History.
         let edit = lazecode_core::WorkspaceEdit {
@@ -3350,9 +3538,14 @@ mod tests {
             &mut runtime,
             Command::ApplyWorkspaceEdit(edit),
         );
+        if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(a_tab).map(|t| &t.kind) {
+            assert_eq!(file.doc.text(), "fn final_fn() -> i32 { 1 }\n");
+            assert!(file.doc.dirty, "open buffer rename stays unsaved");
+        }
         assert_eq!(
             std::fs::read_to_string(root.join("a.rs")).unwrap(),
-            "fn final_fn() -> i32 { 1 }\n"
+            "fn mid_name() -> i32 { 1 }\n",
+            "an open buffer must not be written behind the editor's back"
         );
         assert_eq!(
             std::fs::read_to_string(root.join("b.rs")).unwrap(),
@@ -3365,6 +3558,13 @@ mod tests {
             .any(|(e, _)| e.kind == lazecode_core::HistoryActionKind::LspRename));
 
         run_command(&mut queue, &mut model, &mut runtime, Command::WorkspaceUndo);
+        if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(a_tab).map(|t| &t.kind) {
+            assert_eq!(file.doc.text(), "fn mid_name() -> i32 { 1 }\n");
+            assert!(
+                !file.doc.dirty,
+                "undoing a buffer-only rename must mark the buffer clean once it matches disk"
+            );
+        }
         assert_eq!(
             std::fs::read_to_string(root.join("a.rs")).unwrap(),
             "fn mid_name() -> i32 { 1 }\n"
@@ -3373,6 +3573,173 @@ mod tests {
             std::fs::read_to_string(root.join("b.rs")).unwrap(),
             "fn call() -> i32 { mid_name() }\n"
         );
+
+        // An out-of-range edit on an open buffer must never fall back to writing disk behind its back.
+        let invalid_open = lazecode_core::WorkspaceEdit {
+            files: vec![(
+                root.join("a.rs"),
+                vec![lazecode_text::LspTextEdit::new(99, 0, 99, 5, "broken")],
+            )],
+        };
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::ApplyWorkspaceEdit(invalid_open),
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.rs")).unwrap(),
+            "fn mid_name() -> i32 { 1 }\n",
+            "failed open-buffer edit must not touch disk"
+        );
+        if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(a_tab).map(|t| &t.kind) {
+            assert_eq!(file.doc.text(), "fn mid_name() -> i32 { 1 }\n");
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("secret.rs");
+            std::fs::write(&secret, "fn final_fn() {}\n").unwrap();
+            let link = root.join("link.rs");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            let sym_edit = lazecode_core::WorkspaceEdit {
+                files: vec![(
+                    link,
+                    vec![lazecode_text::LspTextEdit::new(0, 3, 0, 11, "pwned")],
+                )],
+            };
+            run_command(
+                &mut queue,
+                &mut model,
+                &mut runtime,
+                Command::ApplyWorkspaceEdit(sym_edit),
+            );
+            assert_eq!(
+                std::fs::read_to_string(&secret).unwrap(),
+                "fn final_fn() {}\n",
+                "ApplyWorkspaceEdit must not follow a closed leaf symlink"
+            );
+
+            let nested_target = outside.path().join("nested.rs");
+            std::fs::write(&nested_target, "fn final_fn() {}\n").unwrap();
+            let dir_link = root.join("dir_link");
+            std::os::unix::fs::symlink(outside.path(), &dir_link).unwrap();
+            let ancestor_sym_edit = lazecode_core::WorkspaceEdit {
+                files: vec![(
+                    dir_link.join("nested.rs"),
+                    vec![lazecode_text::LspTextEdit::new(0, 3, 0, 11, "pwned")],
+                )],
+            };
+            run_command(
+                &mut queue,
+                &mut model,
+                &mut runtime,
+                Command::ApplyWorkspaceEdit(ancestor_sym_edit),
+            );
+            assert_eq!(
+                std::fs::read_to_string(&nested_target).unwrap(),
+                "fn final_fn() {}\n",
+                "ApplyWorkspaceEdit must not write through a symlinked ancestor directory"
+            );
+        }
+
+        // Open buffers wait for the background disk worker to finish and are not
+        // clobbered if the user edits them while the disk job is in flight.
+        if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(a_tab).map(|t| &t.kind) {
+            assert_eq!(file.doc.text(), "fn mid_name() -> i32 { 1 }\n");
+        }
+        let concurrent_edit = lazecode_core::WorkspaceEdit {
+            files: vec![
+                (
+                    root.join("a.rs"),
+                    vec![lazecode_text::LspTextEdit::new(0, 3, 0, 11, "next_fn")],
+                ),
+                (
+                    root.join("b.rs"),
+                    vec![lazecode_text::LspTextEdit::new(0, 19, 0, 27, "next_fn")],
+                ),
+            ],
+        };
+        queue.execute(
+            &mut model,
+            &mut runtime,
+            Command::ApplyWorkspaceEdit(concurrent_edit),
+        );
+        if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(a_tab).map(|t| &t.kind) {
+            assert_eq!(
+                file.doc.text(),
+                "fn mid_name() -> i32 { 1 }\n",
+                "open buffer must not mutate before MultiFileEditDone completes"
+            );
+        }
+        if let Some(TabKind::File(file)) =
+            model.projects[0].tab_mut_by_id(a_tab).map(|t| &mut t.kind)
+        {
+            file.doc.insert_char('/');
+        }
+        while !queue.in_flight.is_empty() {
+            let completion = queue
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("job completion");
+            queue.apply(&mut model, &mut runtime, completion);
+        }
+        if let Some(TabKind::File(file)) = model.projects[0].tab_by_id(a_tab).map(|t| &t.kind) {
+            assert!(
+                file.doc.text().starts_with('/'),
+                "user's concurrent edit must not be overwritten: {:?}",
+                file.doc.text()
+            );
+        }
+
+        // A lossy-decoded file must never be rewritten by a workspace symbol edit.
+        let lossy = root.join("lossy.bin");
+        let original = vec![0xEF, 0xBB, 0xBF, b'f', 0xFF, b'o', b'o'];
+        std::fs::write(&lossy, &original).unwrap();
+        let lossy_edit = lazecode_core::WorkspaceEdit {
+            files: vec![(
+                lossy.clone(),
+                vec![lazecode_text::LspTextEdit::new(0, 0, 0, 1, "X")],
+            )],
+        };
+        run_command(
+            &mut queue,
+            &mut model,
+            &mut runtime,
+            Command::ApplyWorkspaceEdit(lossy_edit),
+        );
+        assert_eq!(
+            std::fs::read(&lossy).unwrap(),
+            original,
+            "ApplyWorkspaceEdit must skip lossily decoded files"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let readonly = root.join("readonly.rs");
+            std::fs::write(&readonly, "fn old_name() {}\n").unwrap();
+            std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let readonly_edit = lazecode_core::WorkspaceEdit {
+                files: vec![(
+                    readonly.clone(),
+                    vec![lazecode_text::LspTextEdit::new(0, 3, 0, 11, "next_fn")],
+                )],
+            };
+            run_command(
+                &mut queue,
+                &mut model,
+                &mut runtime,
+                Command::ApplyWorkspaceEdit(readonly_edit),
+            );
+            assert_eq!(
+                std::fs::read_to_string(&readonly).unwrap(),
+                "fn old_name() {}\n",
+                "ApplyWorkspaceEdit must skip closed read-only files"
+            );
+            std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&remote);
@@ -3454,7 +3821,13 @@ mod tests {
             .iter()
             .any(|(e, _)| e.kind == lazecode_core::HistoryActionKind::BeforeRollback));
 
-        // Close tab & reopen via Command::ReopenClosedTab.
+        // Close an open tab & reopen via Command::ReopenClosedTab. A tab
+        // removed by DiscardFiles is intentionally not put on that stack.
+        let tab_id = if model.projects[0].tab_by_id(tab_id).is_some() {
+            tab_id
+        } else {
+            model.open_file_in(0, root.join("tracked.txt")).unwrap()
+        };
         model.close_tab(0, tab_id);
         assert!(model.projects[0].tabs.is_empty());
         run_command(

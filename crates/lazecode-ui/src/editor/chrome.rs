@@ -32,18 +32,27 @@ pub(super) fn draw_tabbar(
         Stroke::new(1.0, p.border_soft),
     );
     let project = &model.projects[index];
-    /// (tab id, title, path, dirty, badge label)
-    type TabBadge = (u64, String, Option<String>, bool, Option<&'static str>);
+    let zh = model.settings.language.is_zh();
+    /// (tab id, title, path, dirty, badge label, badge is a warning)
+    type TabBadge = (u64, String, Option<String>, bool, Option<String>, bool);
     let tabs: Vec<TabBadge> = project
         .active_worktree_tabs()
         .map(|tab| {
             let path = tab.path().map(|path| path.to_string());
-            let badge = match &tab.kind {
-                TabKind::File(file) if file.external => Some("diff"),
-                TabKind::Diff(_) => Some("diff"),
-                TabKind::Compare(_) => Some("cmp"),
-                TabKind::Image(_) => None,
-                TabKind::File(_) => None,
+            let deleted = matches!(
+                &tab.kind,
+                TabKind::File(file) if file.deleted_on_disk()
+            );
+            let badge = if deleted {
+                Some(if zh { "已删除" } else { "deleted" }.to_string())
+            } else {
+                match &tab.kind {
+                    TabKind::File(file) if file.external => Some("diff".to_string()),
+                    TabKind::Diff(_) => Some("diff".to_string()),
+                    TabKind::Compare(_) => Some("cmp".to_string()),
+                    TabKind::Image(_) => None,
+                    TabKind::File(_) => None,
+                }
             };
             (
                 tab.id,
@@ -51,6 +60,7 @@ pub(super) fn draw_tabbar(
                 path,
                 tab.is_dirty(),
                 badge,
+                deleted,
             )
         })
         .collect();
@@ -71,10 +81,16 @@ pub(super) fn draw_tabbar(
                     (unicode_width::UnicodeWidthStr::width(title) as f32 * 7.0 + 62.0 + extra)
                         .clamp(96.0, 280.0)
                 };
+                let badge_width = |badge: &str| {
+                    (unicode_width::UnicodeWidthStr::width(badge) as f32 * 6.0 + 14.0).max(30.0)
+                };
                 let total_width: f32 = tabs
                     .iter()
-                    .map(|(_, title, _, _, badge)| {
-                        let extra = if badge.is_some() { 36.0 } else { 0.0 };
+                    .map(|(_, title, _, _, badge, _)| {
+                        let extra = badge
+                            .as_deref()
+                            .map(|badge| badge_width(badge) + 6.0)
+                            .unwrap_or(0.0);
                         tab_width(title, extra) + 1.0
                     })
                     .sum();
@@ -82,8 +98,9 @@ pub(super) fn draw_tabbar(
                 let (canvas_rect, _) =
                     ui.allocate_exact_size(Vec2::new(bar_width, rect.height()), Sense::hover());
                 let mut x = canvas_rect.left();
-                for (id, title, path, dirty, badge) in &tabs {
-                    let extra = if badge.is_some() { 36.0 } else { 0.0 };
+                for (id, title, path, dirty, badge, deleted) in &tabs {
+                    let badge_w = badge.as_deref().map(badge_width).unwrap_or(0.0);
+                    let extra = if badge.is_some() { badge_w + 6.0 } else { 0.0 };
                     let width = tab_width(title, extra);
                     let tab_rect = Rect::from_min_size(
                         Pos2::new(x, canvas_rect.top()),
@@ -192,8 +209,9 @@ pub(super) fn draw_tabbar(
                             if is_active { p.accent } else { p.text3 },
                         );
                     }
+                    let badge_left = close_rect.left() - 5.0 - badge_w;
                     let text_right = if badge.is_some() {
-                        close_rect.left() - 38.0
+                        badge_left - 3.0
                     } else if *dirty {
                         close_rect.left() - 18.0
                     } else {
@@ -213,20 +231,26 @@ pub(super) fn draw_tabbar(
                     );
                     if let Some(badge) = badge {
                         let badge_rect = Rect::from_center_size(
-                            Pos2::new(close_rect.left() - 20.0, tab_rect.center().y),
-                            Vec2::new(30.0, 14.0),
+                            Pos2::new(badge_left + badge_w * 0.5, tab_rect.center().y),
+                            Vec2::new(badge_w, 14.0),
                         );
-                        ui.painter().rect_filled(
-                            badge_rect,
-                            egui::CornerRadius::same(3),
-                            p.accent_soft,
-                        );
+                        let (badge_bg, badge_fg) = if *deleted {
+                            (p.amber.gamma_multiply(0.20), p.amber)
+                        } else {
+                            (p.accent_soft, p.accent)
+                        };
+                        ui.painter()
+                            .rect_filled(badge_rect, egui::CornerRadius::same(3), badge_bg);
                         ui.painter().text(
                             badge_rect.center(),
                             Align2::CENTER_CENTER,
                             badge,
-                            FontId::monospace(10.0),
-                            p.accent,
+                            if *deleted {
+                                FontId::proportional(10.5)
+                            } else {
+                                FontId::monospace(10.0)
+                            },
+                            badge_fg,
                         );
                     } else if *dirty {
                         ui.painter().circle_filled(

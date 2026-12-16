@@ -21,13 +21,13 @@ pub use lsp::{
     LspRange, ServerKey, WorkspaceEdit,
 };
 pub use model::{
-    aggregate_commit_files, is_json_path, is_revision_snapshot_path, is_snapshot_ignored,
-    revision_snapshot_dir, selected_commit_range, AppModel, CommitRangeDetails,
-    CompareBranchesSideView, CompareBranchesState, CompareDateFilter, CompareDetail,
-    CompareSession, DatePreset, DiffSource, DiffTab, DiffViewMode, FileTab, GitSubtab, ImageTab,
-    LogQuery, MarkdownViewMode, PaneSplit, PanelTab, ProjectState, SidebarView, Tab, TabKind,
-    TerminalPane, TerminalPlacement, TerminalTab, Toast, ToastKind, UiState, WorktreeState,
-    MAX_PANES_PER_TAB,
+    aggregate_commit_files, capture_deleted_entries, is_json_path, is_revision_snapshot_path,
+    is_snapshot_ignored, revision_snapshot_dir, selected_commit_range, AppModel,
+    CommitRangeDetails, CompareBranchesSideView, CompareBranchesState, CompareDateFilter,
+    CompareDetail, CompareSession, DatePreset, DiffSource, DiffTab, DiffViewMode, DiskState,
+    FileTab, GitSubtab, ImageTab, LogQuery, MarkdownViewMode, PaneSplit, PanelTab, ProjectState,
+    SidebarView, Tab, TabKind, TerminalPane, TerminalPlacement, TerminalTab, Toast, ToastKind,
+    UiState, WorktreeState, MAX_PANES_PER_TAB,
 };
 pub use op_history::{
     ClosedTabRecord, CopiedSnapshot, DeletedEntrySnapshot, DeletedSnapshot, MultiFileEditSnapshot,

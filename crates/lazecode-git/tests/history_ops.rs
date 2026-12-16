@@ -1050,3 +1050,28 @@ fn rebase_abort_restores_files_deleted_by_the_replayed_commit() {
     );
     assert_eq!(sequencer_state(root).unwrap(), SequencerState::None);
 }
+
+#[test]
+fn cherry_pick_clean_failure_restores_orig_head() {
+    let dir = repo();
+    let root = dir.path();
+    commit(root, "base.txt", "base\n", "base");
+
+    git(root, true, &["checkout", "-qb", "feature"]);
+    commit(root, "incoming.txt", "from feature\n", "feature add");
+    let picked = git(root, true, &["rev-parse", "HEAD"]);
+
+    git(root, true, &["checkout", "-q", "main"]);
+    let orig_marker = root.join(".git/ORIG_HEAD");
+    let previous = "0123456789abcdef0123456789abcdef01234567\n";
+    std::fs::write(&orig_marker, previous).unwrap();
+    // Create an untracked blocker so hard reset rejects overwriting it.
+    std::fs::write(root.join("incoming.txt"), "untracked blocker\n").unwrap();
+
+    assert!(cherry_pick(root, &picked).is_err());
+    assert_eq!(std::fs::read_to_string(&orig_marker).unwrap(), previous);
+    assert_eq!(
+        std::fs::read_to_string(root.join("incoming.txt")).unwrap(),
+        "untracked blocker\n"
+    );
+}

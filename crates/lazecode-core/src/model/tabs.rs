@@ -116,6 +116,7 @@ impl ProjectState {
                 annotate: false,
                 blame: None,
                 disk_stamp: DiskStamp::read(&path),
+                disk_state: crate::model::DiskState::Synced,
             }),
         });
         if visible {
@@ -201,6 +202,7 @@ impl ProjectState {
                 annotate: false,
                 blame: None,
                 disk_stamp: DiskStamp::read(&file),
+                disk_state: crate::model::DiskState::Synced,
             }),
         });
         self.set_active_tab(id);

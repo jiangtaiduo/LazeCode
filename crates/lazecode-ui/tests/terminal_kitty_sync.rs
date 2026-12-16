@@ -396,6 +396,14 @@ fn partial_missing_placed_images_recover_while_other_images_remain_cached() {
         Duration::from_secs(4)
     ));
 
+    // Frame 1 (`has_frame = false`) applies the panel's initial resize. Wait
+    // past the 100ms `RESIZE_SETTLE_MS` hold window before testing single-frame
+    // recovery of image #2 so a fast machine never catches the frame held.
+    assert!(wait_until(
+        || session.last_resize_ms().is_none_or(|age| age >= 110),
+        Duration::from_secs(1)
+    ));
+
     // Transmit image #2 and drain/discard `take_graphics_updates()` directly
     // (simulating a queue budget drop or previously lost upload while #1 stayed
     // cached in `GraphicsCache`).
@@ -413,7 +421,7 @@ fn partial_missing_placed_images_recover_while_other_images_remain_cached() {
 
     // Even with `graphics` non-empty (image #1 cached) and `shared.graphics`
     // empty, drawing must recover image #2 automatically without clearing cache.
-    let (textures, _) = draw_frame(
+    let (textures, refresh_pending) = draw_frame(
         &ctx,
         &session,
         &mut snapshot,
@@ -421,6 +429,10 @@ fn partial_missing_placed_images_recover_while_other_images_remain_cached() {
         &theme,
         rect,
         true,
+    );
+    assert!(
+        !refresh_pending,
+        "recovered frame must not remain stuck in refresh_pending"
     );
     assert_eq!(snapshot.virtual_graphics.len(), 2);
     assert_eq!(

@@ -97,7 +97,7 @@ pub fn apply_text_edits(text: &str, edits: &[LspTextEdit]) -> Result<String, Str
         return Ok(text.to_string());
     }
     let starts = line_starts(text);
-    let mut ranges: Vec<(usize, usize, &str)> = Vec::with_capacity(edits.len());
+    let mut ranges: Vec<(usize, usize, String)> = Vec::with_capacity(edits.len());
     for edit in edits {
         if (edit.start_line, edit.start_character) > (edit.end_line, edit.end_character) {
             return Err("text edit has an inverted range".to_string());
@@ -107,7 +107,11 @@ pub fn apply_text_edits(text: &str, edits: &[LspTextEdit]) -> Result<String, Str
         if end < start {
             return Err("text edit range is inverted after conversion".to_string());
         }
-        ranges.push((start, end, edit.new_text.as_str()));
+        ranges.push((
+            start,
+            end,
+            edit.new_text.replace("\r\n", "\n").replace('\r', "\n"),
+        ));
     }
     ranges.sort_by_key(|(start, end, _)| (*start, *end));
     for pair in ranges.windows(2) {
@@ -120,7 +124,7 @@ pub fn apply_text_edits(text: &str, edits: &[LspTextEdit]) -> Result<String, Str
     let mut cursor = 0usize;
     for (start, end, new_text) in ranges {
         output.push_str(&text[cursor..start]);
-        output.push_str(new_text);
+        output.push_str(&new_text);
         cursor = end;
     }
     output.push_str(&text[cursor..]);

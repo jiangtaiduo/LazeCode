@@ -7,7 +7,7 @@ pub(super) fn resolve(color: ColorSpec, p: &crate::theme::Palette) -> Color32 {
         ColorSpec::DefaultFg => p.text,
         ColorSpec::DefaultBg => p.terminal_bg,
         ColorSpec::Cursor => p.accent,
-        ColorSpec::Indexed(index) => indexed_color(index, p),
+        ColorSpec::Indexed(index) | ColorSpec::Named(index) => indexed_color(index, p),
         ColorSpec::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
     }
 }
@@ -77,7 +77,7 @@ pub(super) fn readable_on_terminal(color: Color32, p: &crate::theme::Palette) ->
 }
 
 pub(super) fn brighten(fg: Color32, spec: ColorSpec, p: &crate::theme::Palette) -> Color32 {
-    if let ColorSpec::Indexed(index) = spec {
+    if let ColorSpec::Indexed(index) | ColorSpec::Named(index) = spec {
         if index < 8 {
             return p.ansi[index as usize + 8];
         }

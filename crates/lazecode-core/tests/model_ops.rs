@@ -453,6 +453,139 @@ fn locate_active_file_expands_ancestors_and_sets_reveal() {
 }
 
 #[test]
+fn locate_active_file_resolves_relative_diff_tab_paths_against_the_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/commands.rs"), "// test\n").unwrap();
+
+    let mut model = model();
+    let project = ProjectState::open(dir.path().to_path_buf(), &model.settings, None).unwrap();
+    let idx = model.add_loaded_project(project);
+    model.active_project = Some(idx);
+    let tab_id = model.projects[idx].open_diff_source(lazecode_core::DiffSource::Worktree {
+        path: "src/commands.rs".to_string(),
+    });
+    model.projects[idx].active_tab = Some(tab_id);
+    model.locate_active_file(true);
+
+    assert_eq!(
+        model.ui.tree_selected,
+        Some(PathBuf::from("src/commands.rs"))
+    );
+}
+
+#[test]
+fn locate_active_file_refreshes_the_tree_when_a_file_was_created_after_the_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = model();
+    let project = ProjectState::open(dir.path().to_path_buf(), &model.settings, None).unwrap();
+    let idx = model.add_loaded_project(project);
+    model.active_project = Some(idx);
+
+    // The initial tree scan saw an empty directory. Opening the new file does
+    // not rescan already-loaded root children; locate must recover it.
+    let path = dir.path().join("created-later.rs");
+    std::fs::write(&path, "// late\n").unwrap();
+    model.open_file_in(idx, path).unwrap();
+    assert!(!model.projects[idx]
+        .active_tree()
+        .nodes
+        .iter()
+        .any(|node| node.name == "created-later.rs"));
+
+    model.locate_active_file(false);
+    assert!(
+        model.projects[idx]
+            .active_tree()
+            .nodes
+            .iter()
+            .any(|node| node.name == "created-later.rs"),
+        "locate must refresh a tree that was scanned before the file appeared"
+    );
+}
+
+#[test]
+fn locate_active_file_ignores_external_and_ignored_files_and_refreshes_nested_incrementally() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/existing.rs"), "// existing\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    let ignored_file = dir.path().join(".git/COMMIT_EDITMSG");
+    std::fs::write(&ignored_file, "msg\n").unwrap();
+    let external_file = outside.path().join("external.rs");
+    std::fs::write(&external_file, "// outside\n").unwrap();
+
+    let mut model = model();
+    let project = ProjectState::open(dir.path().to_path_buf(), &model.settings, None).unwrap();
+    let idx = model.add_loaded_project(project);
+    model.active_project = Some(idx);
+
+    // Plant a synthetic marker inside `src` to prove `locate_active_file` does not
+    // throw away unrelated already-loaded folders with a full reload.
+    {
+        let src = lazecode_fs::tree::find_mut(
+            &mut model.projects[idx].active_worktree_mut().tree,
+            std::path::Path::new("src"),
+        )
+        .unwrap();
+        src.children.push(lazecode_fs::TreeNode {
+            name: "sentinel".into(),
+            path: PathBuf::from("src/sentinel"),
+            kind: lazecode_fs::NodeKind::File,
+            children: Vec::new(),
+            children_loaded: false,
+        });
+    }
+
+    // External and ignored tabs must not wipe the existing tree or set reveal state.
+    model.open_file_in(idx, external_file).unwrap();
+    model.locate_active_file(true);
+    assert!(model.ui.tree_reveal.is_none());
+    assert!(lazecode_fs::tree::find_mut(
+        &mut model.projects[idx].active_worktree_mut().tree,
+        PathBuf::from("src/sentinel").as_path()
+    )
+    .is_some());
+
+    model.open_file_in(idx, ignored_file).unwrap();
+    model.locate_active_file(true);
+    assert!(model.ui.tree_reveal.is_none());
+    assert!(lazecode_fs::tree::find_mut(
+        &mut model.projects[idx].active_worktree_mut().tree,
+        PathBuf::from("src/sentinel").as_path()
+    )
+    .is_some());
+
+    // A nested file added after scan in another directory is recovered incrementally
+    // without disturbing unrelated loaded sibling folders.
+    std::fs::create_dir_all(dir.path().join("other/nested")).unwrap();
+    let late_nested = dir.path().join("other/nested/new.rs");
+    std::fs::write(&late_nested, "// new\n").unwrap();
+    model.open_file_in(idx, late_nested).unwrap();
+    model.locate_active_file(false);
+    assert!(lazecode_fs::tree::find_mut(
+        &mut model.projects[idx].active_worktree_mut().tree,
+        PathBuf::from("other/nested/new.rs").as_path()
+    )
+    .is_some());
+    assert!(model.projects[idx]
+        .expanded
+        .contains(std::path::Path::new("other")));
+    assert!(model.projects[idx]
+        .expanded
+        .contains(std::path::Path::new("other/nested")));
+    assert!(
+        lazecode_fs::tree::find_mut(
+            &mut model.projects[idx].active_worktree_mut().tree,
+            PathBuf::from("src/sentinel").as_path()
+        )
+        .is_some(),
+        "incremental locate must not wipe unrelated loaded folders"
+    );
+}
+
+#[test]
 fn compare_session_cross_file_syncs_selected_and_uncollapses_parents() {
     let mut session = lazecode_core::CompareSession {
         from: "897cd53c".into(),
@@ -1530,4 +1663,44 @@ fn legacy_favorites_survive_startup_without_a_project() {
         "the first project must inherit the legacy favourite"
     );
     assert!(!model.favorite_branches.contains("main"));
+}
+
+#[test]
+fn closing_single_files_on_delete_does_not_push_history_into_real_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let _guard = EnvGuard::set("LAZECODE_CONFIG_DIR", &config);
+
+    let real_root = dir.path().join("project");
+    std::fs::create_dir_all(&real_root).unwrap();
+    let real_root = real_root.canonicalize().unwrap();
+    let single_file = dir.path().join("scratch.txt");
+    std::fs::write(&single_file, "tmp\n").unwrap();
+    let single_file = single_file.canonicalize().unwrap();
+
+    let settings = Settings {
+        lsp_enabled: false,
+        ..Settings::default()
+    };
+    let mut model = model();
+    model.settings = settings.clone();
+    let mut single = ProjectState::single_files();
+    single.open_file(single_file.clone(), &settings).unwrap();
+    let real = ProjectState::open(real_root, &settings, None).unwrap();
+    model.projects.push(single);
+    model.projects.push(real);
+    model.active_project = Some(0);
+
+    let (deleted, failed) = model.delete_paths_with_mover(&[single_file], |path| {
+        std::fs::remove_file(path).map_err(|e| e.to_string())
+    });
+    assert_eq!(deleted.len(), 1);
+    assert!(failed.is_empty());
+    assert_eq!(model.projects.len(), 1);
+    assert!(!model.projects[0].is_single_file);
+    assert!(
+        model.projects[0].op_history.undo.is_empty(),
+        "closing Single files must not leak its delete entry into the next real project"
+    );
 }

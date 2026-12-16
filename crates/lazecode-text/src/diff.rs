@@ -54,6 +54,30 @@ pub fn diff_text_with_context(old: &str, new: &str, context: usize) -> TextDiff 
         let mut new_start: Option<u32> = None;
         let mut old_count = 0u32;
         let mut new_count = 0u32;
+        // For an empty side the header line is the line *before* the change
+        // (0 at start of file), not 1.
+        let (first_old_index, first_new_index) = match group[0] {
+            DiffOp::Equal {
+                old_index,
+                new_index,
+                ..
+            }
+            | DiffOp::Replace {
+                old_index,
+                new_index,
+                ..
+            }
+            | DiffOp::Insert {
+                old_index,
+                new_index,
+                ..
+            }
+            | DiffOp::Delete {
+                old_index,
+                new_index,
+                ..
+            } => (old_index as u32, new_index as u32),
+        };
 
         let mut push =
             |kind: DiffLineKind, old_no: Option<u32>, new_no: Option<u32>, text: String| {
@@ -177,8 +201,8 @@ pub fn diff_text_with_context(old: &str, new: &str, context: usize) -> TextDiff 
         if lines.is_empty() {
             continue;
         }
-        let old_start = old_start.unwrap_or(1);
-        let new_start = new_start.unwrap_or(1);
+        let old_start = old_start.unwrap_or(first_old_index);
+        let new_start = new_start.unwrap_or(first_new_index);
         let old_last = lines.iter().filter_map(|line| line.old_lineno).max();
         let new_last = lines.iter().filter_map(|line| line.new_lineno).max();
         result.hunks.push(DiffHunk {
@@ -337,6 +361,14 @@ mod tests {
             removed.contains("-123123\n\\ No newline at end of file\n"),
             "{removed}"
         );
+    }
+
+    #[test]
+    fn empty_side_hunks_use_zero_start() {
+        let added = diff_text("", "a\nb\n");
+        assert_eq!(added.hunks[0].header, "@@ -0,0 +1,2 @@");
+        let removed = diff_text("a\nb\n", "");
+        assert_eq!(removed.hunks[0].header, "@@ -1,2 +0,0 @@");
     }
 }
 

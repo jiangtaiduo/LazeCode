@@ -52,6 +52,29 @@ fn remote_list_add_rename_seturl_remove_round_trip() {
 }
 
 #[test]
+fn remote_list_picks_first_fetch_url_and_applies_instead_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.name", "T"]);
+    git(root, &["config", "user.email", "t@e"]);
+    remote_add(root, "origin", "gh:org/first.git").unwrap();
+    git(
+        root,
+        &["config", "--add", "remote.origin.url", "gh:org/second.git"],
+    );
+    git(
+        root,
+        &["config", "url.https://github.com/.insteadOf", "gh:"],
+    );
+
+    let remotes = remote_list(root).unwrap();
+    assert_eq!(remotes.len(), 1);
+    assert_eq!(remotes[0].name, "origin");
+    assert_eq!(remotes[0].url, "https://github.com/org/first.git");
+}
+
+#[test]
 fn push_fetch_pull_against_local_bare_remote() {
     // up-stream bare repo
     let upstream = tempfile::tempdir().unwrap();
@@ -108,6 +131,71 @@ fn push_fetch_pull_against_local_bare_remote() {
 
     // fetch --prune is a no-op against a healthy remote.
     fetch_all(&second_path).unwrap();
+}
+
+#[test]
+fn failed_clone_removes_the_partial_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("clone");
+    let err = clone("file:///definitely-missing-lazecode-repo", &dest).unwrap_err();
+    assert!(!err.to_string().is_empty());
+    assert!(
+        !dest.exists(),
+        "a failed clone must not leave a partial destination directory"
+    );
+}
+
+#[test]
+fn failed_clone_preserves_preexisting_empty_directory_and_idle_cancel_does_not_poison() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing_empty = dir.path().join("preexisting");
+    std::fs::create_dir(&existing_empty).unwrap();
+    let _ = clone("file:///definitely-missing-lazecode-repo", &existing_empty).unwrap_err();
+    assert!(
+        existing_empty.is_dir(),
+        "a failed clone must keep a pre-existing empty directory intact"
+    );
+    assert!(
+        std::fs::read_dir(&existing_empty).unwrap().next().is_none(),
+        "pre-existing directory must be restored to empty after failed clone"
+    );
+
+    #[cfg(unix)]
+    {
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("missing-target"), &dangling).unwrap();
+        let err = clone("file:///definitely-missing-lazecode-repo", &dangling).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(
+            std::fs::symlink_metadata(&dangling).is_ok_and(|meta| meta.file_type().is_symlink()),
+            "existing symlink destination must be rejected, not deleted"
+        );
+    }
+
+    // Cancelling an idle per-request token must not poison a subsequent real
+    // clone; avoid the process-global cancel_clone here so parallel tests that
+    // are cloning cannot be cancelled by this test.
+    let idle = lazecode_git::CloneCancellation::new();
+    idle.cancel();
+    assert!(idle.is_cancelled());
+    drop(idle);
+    let upstream = tempfile::tempdir().unwrap();
+    let upstream_path = upstream.path().join("origin.git");
+    git(
+        upstream.path(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            upstream_path.to_str().unwrap(),
+        ],
+    );
+    let url = format!("file://{}", upstream_path.display());
+    let cloned = dir.path().join("fresh");
+    clone(&url, &cloned).expect("subsequent clone must not be poisoned by earlier cancel");
+    assert!(cloned.join(".git").is_dir());
 }
 
 #[test]

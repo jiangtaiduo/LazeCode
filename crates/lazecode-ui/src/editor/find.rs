@@ -199,7 +199,17 @@ pub(super) fn draw_find(
             && count > 0
         {
             if let Some((start, end)) = rt.find.matches.get(rt.find.index).copied() {
-                doc.replace_match(start, end, &rt.find.replacement);
+                doc.replace_match_with_options(
+                    start,
+                    end,
+                    &rt.find.query,
+                    &rt.find.replacement,
+                    MatchOptions {
+                        case_sensitive: rt.find.case_sensitive,
+                        regex: rt.find.regex,
+                        whole_word: rt.find.whole_word,
+                    },
+                );
                 rt.find.last_signature.clear();
             }
         }

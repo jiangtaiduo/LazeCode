@@ -1829,3 +1829,306 @@ fn status_version_chip_opens_the_updates_section() {
         "version chip must open the Updates section"
     );
 }
+
+#[test]
+fn deleted_file_tab_shows_persistent_banner_badge_and_buffer() {
+    let (settings, dir, mut model) = temp_repo("deleted-banner", &[("note.txt", "hello\n")]);
+    let tab_id = model.projects[0]
+        .open_file(dir.join("note.txt"), &settings)
+        .expect("open file");
+    if let Some(lazecode_core::TabKind::File(file)) = model.projects[0]
+        .tab_mut_by_id(tab_id)
+        .map(|tab| &mut tab.kind)
+    {
+        file.note_disk_missing();
+    } else {
+        panic!("expected a file tab");
+    }
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    rt.set_editor_focus(tab_id);
+    let (_, out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), 0.5, true);
+    assert!(
+        find_text_containing(&out, "was deleted or moved on disk").is_some(),
+        "deleted file shows a persistent in-editor explanation"
+    );
+    assert!(
+        find_text_containing(&out, "deleted").is_some(),
+        "tab carries a deleted badge"
+    );
+    assert!(
+        find_text_containing(&out, "hello").is_some(),
+        "buffer content stays visible and editable"
+    );
+}
+
+#[test]
+fn dirty_editor_stops_polling_once_highlighted_when_unfocused() {
+    let (settings, dir, mut model) = temp_repo("dirty-idle", &[("main.rs", "fn main() {}\n")]);
+    let tab_id = model.projects[0]
+        .open_file(dir.join("main.rs"), &settings)
+        .expect("open file");
+    if let Some(lazecode_core::TabKind::File(file)) = model.projects[0]
+        .tab_mut_by_id(tab_id)
+        .map(|tab| &mut tab.kind)
+    {
+        file.doc.insert_text("// dirty edit\n");
+        assert!(file.doc.dirty);
+    }
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    rt.set_editor_focus(tab_id);
+
+    // Paint several settled frames focused then unfocused so animations settle.
+    let mut t = 1.0;
+    for _ in 0..5 {
+        let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
+        t += 0.05;
+    }
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![Event::WindowFocused(false)],
+        t,
+        false,
+    );
+    for _ in 0..5 {
+        t += 0.05;
+        let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, false);
+    }
+    t += 0.05;
+    let (_, out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, false);
+    let delay = out
+        .viewport_output
+        .get(&ViewportId::ROOT)
+        .expect("root viewport output")
+        .repaint_delay;
+    assert!(
+        delay >= Duration::from_secs(4),
+        "idle unfocused dirty editor must not spin repaints every frame, got {delay:?}"
+    );
+}
+
+#[test]
+fn git_log_consecutive_shift_steps_and_clicks_preserve_anchor() {
+    let (settings, _dir, mut model) = temp_repo("log-shift-anchor", &[]);
+    let commits: Vec<CommitInfo> = (0..5)
+        .map(|i| {
+            let id = format!("{:040x}", i + 1);
+            CommitInfo {
+                id: id.clone(),
+                short: id[..7].to_string(),
+                message: format!("commit-{i}"),
+                body: String::new(),
+                author: "Tester".into(),
+                email: "tester@example.com".into(),
+                time: 100 - i as i64,
+                parents: Vec::new(),
+                in_head: Some(true),
+                refs: Vec::new(),
+                lane: 0,
+                lane_count: 1,
+                edges: Vec::new(),
+            }
+        })
+        .collect();
+    let ids: Vec<String> = commits.iter().map(|c| c.id.clone()).collect();
+    model.projects[0].log = commits;
+    model.projects[0].log_generation = 1;
+    model.projects[0].selected_commit = Some(ids[0].clone());
+    model.projects[0].selected_commits = vec![ids[0].clone()];
+    model.ui.panel_visible = true;
+    model.ui.panel_tab = PanelTab::Git;
+    model.ui.git_subtab = GitSubtab::Log;
+
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let mut rt = UiRuntime::default();
+    let mut t = 0.2;
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
+    t += 0.05;
+    let (_, out) = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
+
+    // Click row 0 (`commit-0`) to establish anchor & focus.
+    let c0_pos = find_text_center(&out, "commit-0").expect("commit-0 row");
+    let _ = press_and_release(&ctx, &mut model, &mut rt, c0_pos, &mut t);
+    assert_eq!(model.projects[0].selected_commits, vec![ids[0].clone()]);
+
+    let shift_mods = Modifiers {
+        shift: true,
+        ..Modifiers::NONE
+    };
+    // Two consecutive Shift+Down steps must keep anchor at c0 -> [c0, c1] then [c0, c1, c2].
+    for expected_len in [2usize, 3] {
+        t += 0.05;
+        let _ = draw_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            vec![
+                Event::ModifiersChanged(shift_mods),
+                Event::Key {
+                    key: Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: shift_mods,
+                },
+            ],
+            t,
+            true,
+        );
+        assert_eq!(
+            model.projects[0].selected_commits,
+            ids[..expected_len].to_vec(),
+            "Shift+Down step should extend from initial anchor c0"
+        );
+    }
+
+    // Shift+Up reverses cleanly back to [c0, c1] while still anchored at c0.
+    t += 0.05;
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![
+            Event::ModifiersChanged(shift_mods),
+            Event::Key {
+                key: Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: shift_mods,
+            },
+        ],
+        t,
+        true,
+    );
+    assert_eq!(model.projects[0].selected_commits, ids[..2].to_vec());
+
+    // Consecutive Shift+Clicks on commit-3 then commit-4 keep anchor at c0 -> [c0..=c3] then [c0..=c4].
+    for (idx, label) in [(3usize, "commit-3"), (4usize, "commit-4")] {
+        let pos = find_text_center(&out, label).expect(label);
+        t += 0.05;
+        let _ = draw_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            vec![
+                Event::ModifiersChanged(shift_mods),
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: shift_mods,
+                },
+            ],
+            t,
+            true,
+        );
+        t += 0.05;
+        let _ = draw_frame(
+            &ctx,
+            &mut model,
+            &mut rt,
+            vec![
+                Event::ModifiersChanged(shift_mods),
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: shift_mods,
+                },
+            ],
+            t,
+            true,
+        );
+        assert_eq!(
+            model.projects[0].selected_commits,
+            ids[..=idx].to_vec(),
+            "consecutive Shift+Click on {label} must stay anchored at c0"
+        );
+    }
+}
+
+#[test]
+fn tab_at_line_end_inserts_at_caret_while_selection_indents_lines() {
+    use lazecode_core::TabKind;
+
+    let (settings, dir, mut model) = temp_repo("tab-insert", &[("note.txt", "hello world\n")]);
+    let tab_id = model.projects[0]
+        .open_file(dir.join("note.txt"), &settings)
+        .expect("open file");
+    let mut rt = UiRuntime::default();
+    rt.set_editor_focus(tab_id);
+    let ctx = egui::Context::default();
+    install_fonts(&ctx, &settings);
+    let key = |key: egui::Key, modifiers: Modifiers| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let mut t = 1.0;
+    let _ = draw_frame(&ctx, &mut model, &mut rt, Vec::new(), t, true);
+
+    // Collapsed caret at the end of the line: Tab inserts a tab stop there,
+    // it must not move the already-written text right by indenting line start.
+    t += 0.05;
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![key(egui::Key::End, Modifiers::NONE)],
+        t,
+        true,
+    );
+    t += 0.05;
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![key(egui::Key::Tab, Modifiers::NONE)],
+        t,
+        true,
+    );
+    let TabKind::File(file) = &model.projects[0].tab_by_id(tab_id).unwrap().kind else {
+        panic!("expected a file tab");
+    };
+    assert_eq!(file.doc.line_content(0), "hello world ");
+    assert_eq!(file.doc.cursor.col, 12);
+    assert_eq!(file.doc.text(), "hello world \n");
+
+    // With an active selection Tab still indents the selected line(s).
+    t += 0.05;
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![key(egui::Key::A, Modifiers::COMMAND)],
+        t,
+        true,
+    );
+    t += 0.05;
+    let _ = draw_frame(
+        &ctx,
+        &mut model,
+        &mut rt,
+        vec![key(egui::Key::Tab, Modifiers::NONE)],
+        t,
+        true,
+    );
+    let TabKind::File(file) = &model.projects[0].tab_by_id(tab_id).unwrap().kind else {
+        panic!("expected a file tab");
+    };
+    assert_eq!(file.doc.line_content(0), "    hello world ");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

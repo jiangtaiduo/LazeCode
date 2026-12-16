@@ -52,6 +52,8 @@ pub enum FsError {
         path: std::path::PathBuf,
         encoding: &'static str,
     },
+    #[error("{path} contains undecodable bytes; replacing it would corrupt the file")]
+    Lossy { path: std::path::PathBuf },
 }
 
 pub type Result<T, E = FsError> = std::result::Result<T, E>;

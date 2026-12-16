@@ -457,20 +457,17 @@ impl AppModel {
     /// Keep every path-keyed piece of UI state in sync after a rename. This is
     /// deliberately broader than tabs: the tree selection, reveal request and
     /// recent-files list must not keep pointing at the old name.
-    pub fn retarget_path(&mut self, old: &Path, new: &Path) {
+    /// Update path-keyed state after a rename/move without rescanning the tree
+    /// or retiring the workspace file. Batch callers use this once per move and
+    /// refresh/persist once at the end.
+    pub fn retarget_path_memory(&mut self, old: &Path, new: &Path) {
         let old = canonical_after_rename(old);
-        let new = new.canonicalize().unwrap_or_else(|_| new.to_path_buf());
+        let new = canonical_after_rename(new);
         if old == new {
             return;
         }
-        let settings = &self.settings;
         for project in &mut self.projects {
             project.retarget_path(&old, &new);
-        }
-        if let Some(index) = self.active_project {
-            if let Some(project) = self.projects.get_mut(index) {
-                project.reload_tree(settings);
-            }
         }
         // Tree rows and one-shot navigation requests are checkout-relative;
         // recent files below stay absolute.
@@ -503,6 +500,18 @@ impl AppModel {
             recent.push(retarget_absolute(&path, &old, &new).unwrap_or(path));
         }
         self.recent_files = recent;
+    }
+
+    /// Single-path convenience wrapper: retarget, rescan the active tree once,
+    /// and persist the workspace once.
+    pub fn retarget_path(&mut self, old: &Path, new: &Path) {
+        self.retarget_path_memory(old, new);
+        if let Some(index) = self.active_project {
+            let settings = self.settings.clone();
+            if let Some(project) = self.projects.get_mut(index) {
+                project.reload_tree(&settings);
+            }
+        }
         self.save_workspace();
     }
 
@@ -794,10 +803,22 @@ impl AppModel {
 
     pub fn toast(&mut self, message: impl Into<String>, kind: ToastKind) {
         let message = message.into();
+        let expires = Instant::now() + Duration::from_secs(4);
+        // Refresh an identical live toast instead of stacking copies; a
+        // repeating background condition must not bury the editor in
+        // duplicate notifications.
+        if let Some(existing) = self
+            .toasts
+            .iter_mut()
+            .find(|toast| toast.kind == kind && toast.message == message)
+        {
+            existing.expires = expires;
+            return;
+        }
         self.toasts.push(Toast {
             message,
             kind,
-            expires: Instant::now() + Duration::from_secs(4),
+            expires,
         });
         if self.toasts.len() > 5 {
             self.toasts.remove(0);
@@ -919,14 +940,68 @@ impl AppModel {
             return;
         };
         let file_path = std::path::PathBuf::from(file_path_str);
-        project.root_expanded = true;
-        project.expand_parents(&file_path, &self.settings.ignored_patterns);
-        project.reload_tree(&self.settings);
+        if project.is_single_file {
+            return;
+        }
+        let root = project.active_root().to_path_buf();
+        let rel = if file_path.is_relative() {
+            // Diff tabs store repo-relative paths such as `src/main.rs`.
+            // Resolve them against the active checkout, not the process cwd.
+            if file_path.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            }) {
+                return;
+            }
+            file_path
+        } else if let Ok(rel) = file_path.strip_prefix(&root) {
+            rel.to_path_buf()
+        } else {
+            let canon_root = crate::settings::canonical(&root);
+            let canon_file = crate::settings::canonical(&file_path);
+            let Ok(rel) = canon_file.strip_prefix(&canon_root) else {
+                // External files are not in the project tree; never rescan or
+                // set tree selection to an out-of-tree path.
+                return;
+            };
+            rel.to_path_buf()
+        };
+        if rel.as_os_str().is_empty() {
+            return;
+        }
 
-        let rel = file_path
-            .strip_prefix(project.active_root())
-            .unwrap_or(&file_path)
-            .to_path_buf();
+        project.root_expanded = true;
+        let root_file = root.join(&rel);
+        project.expand_parents(&root_file, &self.settings.ignored_patterns);
+
+        // `expand_parents` cannot refresh a folder whose children were already
+        // loaded. Refresh only the missing ancestor chain when an in-repo,
+        // non-ignored file appeared after the last scan; external, deleted, or
+        // ignored paths are never scanned repeatedly on tab switches.
+        if lazecode_fs::tree::find_mut(&mut project.active_worktree_mut().tree, &rel).is_none() {
+            let target_is_dir =
+                std::fs::symlink_metadata(&root_file).is_ok_and(|meta| meta.is_dir());
+            let count = rel.components().count();
+            let ignored = rel.components().enumerate().any(|(idx, comp)| {
+                let is_dir = idx + 1 < count || target_is_dir;
+                lazecode_fs::is_ignored_pattern(
+                    &comp.as_os_str().to_string_lossy(),
+                    is_dir,
+                    Some(&self.settings.ignored_patterns),
+                )
+            });
+            if !ignored && std::fs::symlink_metadata(&root_file).is_ok() {
+                project.ensure_tree_path(&rel, &self.settings.ignored_patterns);
+                project.expand_parents(&root_file, &self.settings.ignored_patterns);
+            }
+        }
+        if lazecode_fs::tree::find_mut(&mut project.active_worktree_mut().tree, &rel).is_none() {
+            return;
+        }
         // Locating is navigation, not a selection change: batch actions
         // (delete/discard) depend on the multi-selection, so it must survive a
         // tab click. The tree paints the active file with its own accent bar

@@ -216,8 +216,34 @@ pub fn write_text_file(
     eol: Eol,
     had_bom: bool,
 ) -> Result<()> {
-    let bytes = encode_text_file(text, encoding, eol, had_bom)?;
+    let bytes = encode_text_file(text, encoding, eol, had_bom).map_err(|err| match err {
+        FsError::Unmappable { encoding, .. } => FsError::Unmappable {
+            path: path.to_path_buf(),
+            encoding,
+        },
+        other => other,
+    })?;
     write_atomic(path, &bytes)
+}
+
+/// Save text atomically like [`write_text_file`], but follow a leaf symlink so
+/// user-initiated editor saves preserve symlinks instead of replacing them.
+pub fn write_text_file_preserving_link(
+    path: &Path,
+    text: &str,
+    encoding: Option<&'static encoding_rs::Encoding>,
+    eol: Eol,
+    had_bom: bool,
+) -> Result<()> {
+    let target = resolve_write_target(path)?;
+    write_text_file(&target, text, encoding, eol, had_bom)
+}
+
+/// Atomically restore raw bytes while preserving a leaf symlink, used by
+/// workspace undo rollback paths that must reproduce the exact prior file.
+pub fn write_bytes_file_preserving_link(path: &Path, bytes: &[u8]) -> Result<()> {
+    let target = resolve_write_target(path)?;
+    write_atomic(&target, bytes)
 }
 
 /// Encode buffer text exactly as [`write_text_file`] would store it, without
@@ -230,7 +256,17 @@ pub fn encode_text_file(
 ) -> Result<Vec<u8>> {
     let mut text = text.to_string();
     if eol == Eol::CrLf {
-        text = text.replace('\n', "\r\n");
+        // Buffer text is LF-normalised; any '\r' left before '\n' is literal
+        // content (e.g. the CR of an original CRCRLF sequence), so every LF
+        // must emit its own CRLF pair.
+        let mut converted = String::with_capacity(text.len() + text.len() / 16);
+        for ch in text.chars() {
+            if ch == '\n' {
+                converted.push('\r');
+            }
+            converted.push(ch);
+        }
+        text = converted;
     }
     let encoding_name = encoding.map(|enc| enc.name());
     let mut bytes: Vec<u8> = Vec::with_capacity(text.len() + 3);
@@ -393,8 +429,37 @@ impl Drop for PreparedWrite {
     }
 }
 
+/// Resolve a final symlink chain so explicit editor saves preserve the link
+/// instead of replacing it with a regular file. Fails on symlink loops.
+fn resolve_write_target(path: &Path) -> Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current).map_err(|source| FsError::Write {
+                    path: current.clone(),
+                    source,
+                })?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(target)
+                };
+            }
+            _ => return Ok(current),
+        }
+    }
+    Err(FsError::Write {
+        path: path.to_path_buf(),
+        source: std::io::Error::other("too many levels of symbolic links"),
+    })
+}
+
 /// Write bytes to a sibling temporary file and make them durable without
-/// touching the target yet.
+/// touching the target yet. Does not follow a leaf symlink at `path`.
 pub(crate) fn prepare_write(path: &Path, bytes: &[u8]) -> Result<PreparedWrite> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
@@ -685,6 +750,19 @@ mod tests {
     }
 
     #[test]
+    fn preserves_crcrlf_literal_carriage_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crlf.txt");
+        let original = b"a\r\r\nb\r\n";
+        std::fs::write(&path, original).unwrap();
+        let file = read_text_file(&path).unwrap();
+        assert_eq!(file.eol, Eol::CrLf);
+        assert_eq!(file.text, "a\r\nb\n");
+        write_text_file(&path, &file.text, file.encoding, file.eol, file.had_bom).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
     fn rejects_binary() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.bin");
@@ -715,6 +793,47 @@ mod tests {
         rename_no_overwrite(&source, &renamed).unwrap();
         assert!(!source.exists());
         assert_eq!(std::fs::read(&renamed).unwrap(), b"a");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_replaces_leaf_symlink_without_touching_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secret.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&target, b"original").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        write_atomic(&link, b"replaced").unwrap();
+        assert!(!std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&link).unwrap(), b"replaced");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_text_file_preserving_link_follows_symlink_and_rejects_loops() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfile.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&target, "old\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        write_text_file_preserving_link(&link, "new\n", None, Eol::Lf, false).unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
+
+        let loop_a = dir.path().join("loop_a");
+        let loop_b = dir.path().join("loop_b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        assert!(write_text_file_preserving_link(&loop_a, "x", None, Eol::Lf, false).is_err());
     }
 }
 

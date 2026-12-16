@@ -213,6 +213,7 @@ fn drag_limit_gap(stage_size: f32, gap: f32) -> f32 {
 pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
     rt.frame_count = rt.frame_count.wrapping_add(1);
     rt.filter_ime_enter(ui);
+    rt.dismiss_diff_mode_if_clicked_outside(ui.ctx(), model);
     // A focused console/editor owns the keyboard, but egui still runs Tab
     // focus navigation over clickable widgets and treats Enter/Space on the
     // focused widget as a click (FAKE_PRIMARY_CLICKED). Tab completion or

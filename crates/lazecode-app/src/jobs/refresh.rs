@@ -93,13 +93,7 @@ impl JobQueue {
         let pending_key = (root.clone(), offset);
         let status = self.spawn("log", key, move || {
             let options = log_options_from_query(&query, &job_root, LOG_PAGE_SIZE, offset);
-            let result = match lazecode_git::log(&job_root, options) {
-                Ok(commits) => {
-                    let lanes = lazecode_git::log::lanes_after(&commits);
-                    Ok((commits, lanes))
-                }
-                Err(err) => Err(err.to_string()),
-            };
+            let result = lazecode_git::log(&job_root, options).map_err(|err| err.to_string());
             JobResult::LogLoaded {
                 root: job_root,
                 branch: (!query.branch.trim().is_empty()).then(|| query.branch.clone()),
@@ -117,14 +111,16 @@ impl JobQueue {
         let key = format!("branches:{}", root.display());
         let job_root = root.clone();
         let status = self.spawn("branches", key, move || {
-            let result = lazecode_git::branches(&job_root).unwrap_or_default();
-            let tags = lazecode_git::tags(&job_root).unwrap_or_default();
-            let worktrees = lazecode_git::list_worktrees(&job_root).unwrap_or_default();
+            let result = lazecode_git::branches(&job_root).ok();
+            let tags = lazecode_git::tags(&job_root).ok();
+            let worktrees = lazecode_git::list_worktrees(&job_root).ok();
+            let remotes = lazecode_git::remote_list(&job_root).ok();
             JobResult::BranchesLoaded {
                 root: job_root,
                 result,
                 tags,
                 worktrees,
+                remotes,
             }
         });
         if status == SpawnStatus::Duplicate {

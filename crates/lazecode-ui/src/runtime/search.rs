@@ -140,7 +140,8 @@ pub struct LspUiState {
     /// Set by Cmd+Shift+O.
     pub symbols_request: Option<u64>,
     pub goto_pending: Option<i64>,
-    pub format_pending: Option<(u64, i64)>,
+    /// `(tab id, request id, document revision the request was built from)`.
+    pub format_pending: Option<(u64, i64, u64)>,
     pub rename_pending: Option<i64>,
 }
 

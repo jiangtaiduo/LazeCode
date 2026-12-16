@@ -98,6 +98,41 @@ pub fn log_shift_range(
         .collect()
 }
 
+fn log_commit_matches(
+    commit: &CommitInfo,
+    query: &lazecode_core::LogQuery,
+    needle: &str,
+    regex: Option<&regex::Regex>,
+    author_filter: &str,
+    date_since: Option<i64>,
+) -> bool {
+    if date_since.is_some_and(|since| commit.time < since) {
+        return false;
+    }
+    if !author_filter.is_empty() && !commit.author.eq_ignore_ascii_case(author_filter) {
+        return false;
+    }
+    let matches_query = |haystack: &str| {
+        if needle.is_empty() {
+            return true;
+        }
+        if query.use_regex {
+            return regex.is_some_and(|regex| !haystack.is_empty() && regex.is_match(haystack));
+        }
+        if query.case_sensitive {
+            haystack.contains(needle)
+        } else {
+            haystack.to_lowercase().contains(needle)
+        }
+    };
+    matches_query(&commit.message)
+        || matches_query(&commit.author)
+        || matches_query(&commit.email)
+        || needle.is_empty()
+        || (!query.use_regex && (commit.id.starts_with(needle) || commit.short.starts_with(needle)))
+        || commit.refs.iter().any(|label| matches_query(&label.label))
+}
+
 fn paint_quad_bezier(painter: &egui::Painter, p0: Pos2, p1: Pos2, p2: Pos2, stroke: Stroke) {
     const SEGMENTS: usize = 12;
     let mut points = Vec::with_capacity(SEGMENTS + 1);
@@ -406,50 +441,30 @@ pub(super) fn draw_git_log(
     let (filtered, dag, authors) = match cache {
         Some(cached) if cached.key == cache_key => (cached.filtered, cached.dag, cached.authors),
         _ => {
-            // The query itself never changes while this closure runs, so the
-            // needle is lowered once and the regex is compiled once.
+            // Literal search lowers the needle once; regex search must keep
+            // the original pattern and let the regex builder apply case
+            // folding (lowercasing a pattern changes character classes and
+            // escapes).
             let needle = if query.case_sensitive {
                 query.text.clone()
             } else {
                 query.text.to_lowercase()
             };
-            let regex = (query.use_regex && !needle.is_empty())
-                .then(|| lazecode_fs::compile_regex(&needle, false).ok())
+            let regex = (query.use_regex && !query.text.is_empty())
+                .then(|| lazecode_fs::compile_regex(&query.text, query.case_sensitive).ok())
                 .flatten();
-            let matches_query = |haystack: &str| {
-                if needle.is_empty() {
-                    return true;
-                }
-                if query.use_regex {
-                    return regex
-                        .as_ref()
-                        .is_some_and(|regex| !haystack.is_empty() && regex.is_match(haystack));
-                }
-                if query.case_sensitive {
-                    haystack.contains(&needle)
-                } else {
-                    haystack.to_lowercase().contains(&needle)
-                }
-            };
             let filtered: Vec<CommitInfo> = {
                 let log = &model.projects[index].log;
                 log.iter()
                     .filter(|commit| {
-                        if let Some(since) = date_since {
-                            if commit.time < since {
-                                return false;
-                            }
-                        }
-                        if !author_filter.is_empty()
-                            && !commit.author.eq_ignore_ascii_case(&author_filter)
-                        {
-                            return false;
-                        }
-                        matches_query(&commit.message)
-                            || matches_query(&commit.author)
-                            || needle.is_empty()
-                            || commit.id.starts_with(&needle)
-                            || commit.refs.iter().any(|label| matches_query(&label.label))
+                        log_commit_matches(
+                            commit,
+                            &query,
+                            &needle,
+                            regex.as_ref(),
+                            &author_filter,
+                            date_since,
+                        )
                     })
                     .cloned()
                     .collect()
@@ -1315,7 +1330,6 @@ pub(super) fn draw_git_log(
                 (model.ui.git_branches_width + resp.drag_delta().x).clamp(140.0, 360.0);
         }
         let tags = model.projects[index].tags.clone();
-        let tag_targets = model.projects[index].tag_targets.clone();
         draw_branch_list(
             ui,
             model,
@@ -1326,7 +1340,6 @@ pub(super) fn draw_git_log(
             &branches,
             &current_branch,
             &tags,
-            &tag_targets,
         );
         ui.painter().vline(
             branch_rect.right() - 0.5,
@@ -1461,11 +1474,17 @@ pub(super) fn draw_git_log(
                     && !model.projects[index].selected_commits.is_empty()
                 {
                     let project = &mut model.projects[index];
+                    // Keep the initial range anchor across consecutive Shift
+                    // steps; only update `selected_commit` as the cursor moves.
                     let anchor = project
-                        .selected_commits
-                        .first()
-                        .cloned()
+                        .log_anchor
+                        .as_deref()
+                        .filter(|id| filtered.iter().any(|c| &c.id == id))
+                        .map(str::to_string)
                         .or_else(|| project.selected_commit.clone());
+                    if project.log_anchor.as_deref() != anchor.as_deref() {
+                        project.log_anchor = anchor.clone();
+                    }
                     project.selected_commits = log_shift_range(
                         &filtered,
                         anchor.as_deref(),
@@ -1477,6 +1496,7 @@ pub(super) fn draw_git_log(
                     let project = &mut model.projects[index];
                     project.selected_commits = vec![id.clone()];
                     project.selected_commit = Some(id.clone());
+                    project.log_anchor = Some(id.clone());
                 }
                 model.queue(Command::SelectCommit(id.clone()));
                 model.ui.git_jump_to_commit = Some(id);
@@ -1716,6 +1736,7 @@ pub(super) fn draw_git_log(
                             // The row list paints both selection fields; a
                             // stale multi-selection would highlight two rows.
                             model.projects[index].selected_commits = vec![arrow.peer_id.clone()];
+                            model.projects[index].log_anchor = Some(arrow.peer_id.clone());
                             select_commit = Some(arrow.peer_id.clone());
                             jump_to = Some(arrow.peer_id.clone());
                         }
@@ -1735,14 +1756,29 @@ pub(super) fn draw_git_log(
                             &commit.id,
                             true,
                         );
+                        if project.selected_commits.contains(&commit.id) {
+                            project.log_anchor = Some(commit.id.clone());
+                        } else {
+                            project.log_anchor = project.selected_commit.clone();
+                        }
                         if active.is_some() {
                             select_commit = active;
                         }
                     } else if shift && !model.projects[index].selected_commits.is_empty() {
-                        model.projects[index].selected_commits = log_shift_range(
+                        let project = &mut model.projects[index];
+                        let anchor = project
+                            .log_anchor
+                            .as_deref()
+                            .filter(|id| filtered.iter().any(|c| &c.id == id))
+                            .map(str::to_string)
+                            .or_else(|| project.selected_commit.clone());
+                        if project.log_anchor.as_deref() != anchor.as_deref() {
+                            project.log_anchor = anchor.clone();
+                        }
+                        project.selected_commits = log_shift_range(
                             &filtered,
-                            model.projects[index].selected_commit.as_deref(),
-                            &model.projects[index].selected_commits,
+                            anchor.as_deref(),
+                            &project.selected_commits,
                             &commit.id,
                         );
                         select_commit = Some(commit.id.clone());
@@ -1755,6 +1791,7 @@ pub(super) fn draw_git_log(
                             &commit.id,
                             false,
                         );
+                        project.log_anchor = select_commit.clone();
                     }
                     // Cmd-clicking a non-active row can change the range
                     // without changing the active commit; reload either way.
@@ -1779,6 +1816,7 @@ pub(super) fn draw_git_log(
                         .unwrap_or(row);
                     if !model.projects[index].selected_commits.contains(&commit.id) {
                         model.projects[index].selected_commits = vec![commit.id.clone()];
+                        model.projects[index].log_anchor = Some(commit.id.clone());
                         select_commit = Some(commit.id.clone());
                     }
                     rt.open_menu(
@@ -1895,6 +1933,31 @@ mod log_click_tests {
         assert_eq!(selected, ["c", "a"]);
         assert_eq!(active.as_deref(), Some("a"));
         assert_eq!(reload.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn regex_filter_keeps_original_case_folding_escapes() {
+        let mut query = lazecode_core::LogQuery {
+            text: r"\S+".to_string(),
+            use_regex: true,
+            ..Default::default()
+        };
+        let needle = query.text.to_lowercase();
+        let regex = lazecode_fs::compile_regex(&query.text, query.case_sensitive).ok();
+        assert!(
+            log_commit_matches(&commit("abc"), &query, &needle, regex.as_ref(), "", None),
+            "case-insensitive regex must not lowercase \\S into \\s"
+        );
+        query.case_sensitive = true;
+        let uppercase = commit("ABC");
+        assert!(log_commit_matches(
+            &uppercase,
+            &query,
+            &query.text,
+            lazecode_fs::compile_regex(&query.text, true).ok().as_ref(),
+            "",
+            None
+        ));
     }
 
     #[test]

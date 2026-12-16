@@ -513,6 +513,7 @@ pub(super) fn draw_commit_menu(
                     let parent = parent.clone();
                     model.projects[index].selected_commits = vec![parent.clone()];
                     model.projects[index].selected_commit = Some(parent.clone());
+                    model.projects[index].log_anchor = Some(parent.clone());
                     model.queue(Command::SelectCommit(parent));
                 }
             }
@@ -525,6 +526,7 @@ pub(super) fn draw_commit_menu(
                 {
                     model.projects[index].selected_commits = vec![child.clone()];
                     model.projects[index].selected_commit = Some(child.clone());
+                    model.projects[index].log_anchor = Some(child.clone());
                     model.queue(Command::SelectCommit(child));
                 }
             }

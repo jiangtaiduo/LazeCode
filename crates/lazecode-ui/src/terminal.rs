@@ -76,8 +76,14 @@ pub fn draw(
         Pos2::new(rect.left() + PAD_X, rect.top() + PAD_Y),
         Pos2::new(rect.right() - SCROLLBAR, rect.bottom() - PAD_Y),
     );
-    let cols = ((inner.width() / char_w).floor() as usize).max(2);
-    let rows = ((inner.height() / line_h).floor() as usize).max(2);
+    let cols = ((inner.width() / char_w).floor() as usize).clamp(
+        lazecode_terminal::MIN_COLS as usize,
+        lazecode_terminal::MAX_COLS as usize,
+    );
+    let rows = ((inner.height() / line_h).floor() as usize).clamp(
+        lazecode_terminal::MIN_ROWS as usize,
+        lazecode_terminal::MAX_ROWS as usize,
+    );
     let (session_cols, session_rows) = session.size();
     let resize_needed = cols as u16 != session_cols || rows as u16 != session_rows;
     let mut sync_hold = session.sync_update_hold();
@@ -1078,5 +1084,105 @@ mod tests {
         );
         assert_eq!(output_repaint_delay(true, true), Duration::from_millis(16));
         assert_eq!(output_repaint_delay(true, false), Duration::from_millis(33));
+    }
+
+    #[test]
+    fn narrow_terminal_pane_keeps_selection_after_clamp_alignment() {
+        let session = lazecode_terminal::spawn(lazecode_terminal::SpawnOptions {
+            cwd: std::env::temp_dir(),
+            cols: 4,
+            rows: 4,
+            command: Some("stty raw -echo; cat".to_string()),
+            ..Default::default()
+        })
+        .expect("spawn");
+        assert_eq!(
+            session.size(),
+            (
+                lazecode_terminal::MIN_COLS,
+                lazecode_terminal::MIN_ROWS.max(4)
+            )
+        );
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, &lazecode_core::Settings::default());
+        let theme = crate::theme::Theme::for_mode(lazecode_core::ThemeMode::Dark);
+        let mut snap = Snapshot::default();
+        let mut sel: Option<TermSelection> = None;
+        let mut search = TermSearchState::default();
+        let mut resize = TermResizeGate::default();
+        let mut preedit = String::new();
+        let mut wheel = 0.0;
+        let mut graphics = GraphicsCache::default();
+        let pane_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(40.0, 200.0));
+
+        // Frame 1: settles any row count mismatch on initial draw.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(pane_rect),
+                ..Default::default()
+            },
+            |ui| {
+                draw(
+                    ui,
+                    &session,
+                    &mut snap,
+                    &mut sel,
+                    &mut search,
+                    &mut resize,
+                    true,
+                    &mut preedit,
+                    &mut wheel,
+                    &mut graphics,
+                    true,
+                    &theme,
+                    pane_rect,
+                    1,
+                    13.0,
+                    false,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(session.size().0, lazecode_terminal::MIN_COLS);
+
+        // User sets a selection; redraws at the same narrow pane width must
+        // keep `resize_needed == false` and preserve the selection.
+        sel = Some(TermSelection {
+            start: (0, 0),
+            end: (0, 2),
+        });
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(pane_rect),
+                ..Default::default()
+            },
+            |ui| {
+                draw(
+                    ui,
+                    &session,
+                    &mut snap,
+                    &mut sel,
+                    &mut search,
+                    &mut resize,
+                    true,
+                    &mut preedit,
+                    &mut wheel,
+                    &mut graphics,
+                    true,
+                    &theme,
+                    pane_rect,
+                    1,
+                    13.0,
+                    false,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            sel.is_some(),
+            "narrow pane clamped consistently to MIN_COLS must not re-trigger resize and clear selection"
+        );
+        session.kill();
     }
 }

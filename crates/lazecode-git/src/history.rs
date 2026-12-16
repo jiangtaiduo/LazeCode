@@ -273,6 +273,7 @@ pub fn merge(root: &Path, ref_name: &str) -> Result<String> {
 
     if unresolved {
         let git_dir = repo.git_dir();
+        let saved = snapshot_git_files(&repo, &["MERGE_HEAD", "ORIG_HEAD", "MERGE_MSG"]);
         if let Err(err) = (|| -> Result<()> {
             lazecode_fs::file::write_atomic(
                 &git_dir.join("MERGE_HEAD"),
@@ -289,6 +290,7 @@ pub fn merge(root: &Path, ref_name: &str) -> Result<String> {
             Ok(())
         })() {
             rollback_merge(&repo, &backup, &old_index, head);
+            restore_git_files(&repo, &saved);
             return Err(err);
         }
         backup.discard();
@@ -467,9 +469,7 @@ pub fn rebase(root: &Path, onto: &str) -> Result<String> {
     require_clean(root)?;
     let onto_name = validated_ref(onto)?;
     let repo = discover(root)?;
-    let onto_id = repo
-        .rev_parse_single(gix::bstr::BStr::new(onto_name))?
-        .detach();
+    let onto_id = crate::resolve_commit(&repo, onto_name)?;
     let head = repo.head_id()?.detach();
     let Some(base) = repo.merge_base(head, onto_id)?.map(|id| id.detach()) else {
         anyhow::bail!("cannot rebase: no common ancestor with {onto_name}");
@@ -724,6 +724,34 @@ fn git_file(repo: &gix::Repository, name: &str) -> std::path::PathBuf {
 fn write_git_file(repo: &gix::Repository, name: &str, content: &str) -> Result<()> {
     lazecode_fs::file::write_atomic(&git_file(repo, name), content.as_bytes())
         .map_err(|error| anyhow!("cannot write {}: {error}", git_file(repo, name).display()))
+}
+
+fn snapshot_git_files(repo: &gix::Repository, names: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
+    names
+        .iter()
+        .map(|name| {
+            (
+                (*name).to_string(),
+                std::fs::read(git_file(repo, name)).ok(),
+            )
+        })
+        .collect()
+}
+
+fn restore_git_files(repo: &gix::Repository, saved: &[(String, Option<Vec<u8>>)]) {
+    for (name, bytes) in saved {
+        let path = git_file(repo, name);
+        match bytes {
+            Some(data) => {
+                if let Err(error) = lazecode_fs::file::write_atomic(&path, data) {
+                    log::warn!("cannot restore {}: {error}", path.display());
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 fn read_git_file(repo: &gix::Repository, name: &str) -> Option<String> {
@@ -998,17 +1026,25 @@ fn replay_commit(root: &Path, hash: &str, kind: ReplayKind) -> Result<String> {
     let tree_id = outcome.tree.write()?.detach();
 
     // Git records the pre-operation tip for both `--abort` and reflog clarity.
+    let saved_markers = snapshot_git_files(&repo, &["ORIG_HEAD", kind.marker(), "MERGE_MSG"]);
     write_git_file(&repo, "ORIG_HEAD", &format!("{head}\n"))?;
 
     if unresolved {
         let base_map = tree_map(&repo, head_tree)?;
         let tracked = tracked_paths(&repo, head_tree)?;
         let rollback =
-            write_conflict_state(&repo, &base_map, tree_id, &outcome.conflicts, &tracked)?;
+            match write_conflict_state(&repo, &base_map, tree_id, &outcome.conflicts, &tracked) {
+                Ok(rollback) => rollback,
+                Err(error) => {
+                    restore_git_files(&repo, &saved_markers);
+                    return Err(error);
+                }
+            };
         if let Err(error) = write_git_file(&repo, kind.marker(), &format!("{picked}\n"))
             .and_then(|()| write_git_file(&repo, "MERGE_MSG", &message))
         {
             rollback.rollback(&repo);
+            restore_git_files(&repo, &saved_markers);
             return Err(error);
         }
         rollback.discard();
@@ -1018,17 +1054,23 @@ fn replay_commit(root: &Path, hash: &str, kind: ReplayKind) -> Result<String> {
         ));
     }
 
-    let new_commit = match kind {
-        ReplayKind::Pick => {
-            let committer = repo
-                .committer()
-                .ok_or_else(|| anyhow!("Committer identity is not configured"))??;
-            repo.new_commit_as(committer, commit.author()?, message, tree_id, [head])?
-        }
-        ReplayKind::Revert => repo.new_commit(message, tree_id, [head])?,
-    };
-    let new_id = new_commit.id().detach();
-    reset(root, &new_id.to_string(), ResetMode::Hard)?;
+    if let Err(error) = (|| -> Result<()> {
+        let new_commit = match kind {
+            ReplayKind::Pick => {
+                let committer = repo
+                    .committer()
+                    .ok_or_else(|| anyhow!("Committer identity is not configured"))??;
+                repo.new_commit_as(committer, commit.author()?, message, tree_id, [head])?
+            }
+            ReplayKind::Revert => repo.new_commit(message, tree_id, [head])?,
+        };
+        let new_id = new_commit.id().detach();
+        reset(root, &new_id.to_string(), ResetMode::Hard)?;
+        Ok(())
+    })() {
+        restore_git_files(&repo, &saved_markers);
+        return Err(error);
+    }
     Ok(match kind {
         ReplayKind::Pick => "picked".to_string(),
         ReplayKind::Revert => "reverted".to_string(),
@@ -1061,10 +1103,8 @@ fn reset_with_tracked(
         validated_ref(target)?
     };
     let repo = discover(root)?;
-    let target_id = repo
-        .rev_parse_single(gix::bstr::BStr::new(target_name))
-        .map_err(|err| anyhow!("cannot resolve '{target_name}': {err}"))?
-        .detach();
+    let target_id = crate::resolve_commit(&repo, target_name)
+        .map_err(|err| anyhow!("cannot resolve '{target_name}': {err}"))?;
     let message = format!("reset: moving to {target_name}");
     if mode == ResetMode::Soft {
         // Soft reset never touches the index, so unsupported index

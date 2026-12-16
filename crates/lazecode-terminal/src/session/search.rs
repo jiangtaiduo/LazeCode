@@ -85,11 +85,27 @@ pub(super) fn search_all(
         let snapshot = if in_alt {
             None
         } else {
-            spool
-                .lock()
-                .store
-                .as_ref()
-                .and_then(|store| store.search_snapshot().ok())
+            // A search must not sample the pre-reflow id space while a width
+            // change is still pending; otherwise its hits can be obsolete
+            // before the worker installs the new layout.
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                let mut spool = spool.lock();
+                let Some(store) = spool.store.as_mut() else {
+                    break None;
+                };
+                if store.reflow_pending() {
+                    let _ = store.poll_reflow();
+                    if store.reflow_pending() {
+                        drop(spool);
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue;
+                    }
+                }
+                break store.search_snapshot().ok();
+            }
         };
         let mut matches: Vec<TerminalMatch> = Vec::new();
         let mut scratch = compiled
@@ -195,8 +211,17 @@ pub(super) fn search_all(
             }
         }
         let stable = {
-            let term = term.lock();
-            term.grid.lines_evicted() as i64 == evicted
+            let grid_stable = {
+                let term = term.lock();
+                term.grid.lines_evicted() as i64 == evicted && term.grid.columns() == cols
+            };
+            let cold_stable = snapshot.as_ref().is_none_or(|snapshot| {
+                let spool = spool.lock();
+                spool.store.as_ref().is_some_and(|store| {
+                    !store.reflow_pending() && store.generation() == snapshot.generation
+                })
+            });
+            grid_stable && cold_stable
         };
         if stable && !cancel.load(Ordering::Relaxed) {
             matches.sort_by_key(|hit| (hit.line, hit.col));

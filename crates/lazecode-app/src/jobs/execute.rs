@@ -4,6 +4,61 @@
 use std::path::Path;
 
 use super::*;
+fn move_discard_trash_paths(
+    root: &Path,
+    rel_path: &str,
+    trashed: &mut std::collections::HashSet<PathBuf>,
+) -> Result<(), String> {
+    let paths = lazecode_git::paths_to_trash_before_discard(root, rel_path)
+        .map_err(|err| err.to_string())?;
+    for rel in paths {
+        let abs = root.join(&rel);
+        if !trashed.insert(abs.clone()) {
+            continue;
+        }
+        if std::fs::symlink_metadata(&abs).is_ok() {
+            lazecode_fs::move_to_trash(&abs).map_err(|err| format!("{rel}: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// True when `path` itself is a symlink or traverses a symlink under any open
+/// workspace root (or has a symlinked immediate parent when outside those roots).
+fn has_symlink_target_or_ancestor(roots: &[PathBuf], path: &Path) -> bool {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return true;
+    }
+    for root in roots {
+        if root.as_os_str().is_empty() {
+            continue;
+        }
+        let canon_root = lazecode_core::settings::canonical(root);
+        let matched = path
+            .strip_prefix(root)
+            .ok()
+            .map(|rel| (root.as_path(), rel))
+            .or_else(|| {
+                path.strip_prefix(&canon_root)
+                    .ok()
+                    .map(|rel| (canon_root.as_path(), rel))
+            });
+        if let Some((base, rel)) = matched {
+            let mut cur = base.to_path_buf();
+            for comp in rel.components() {
+                cur.push(comp);
+                if std::fs::symlink_metadata(&cur).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    path.parent().is_some_and(|parent| {
+        std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_symlink())
+    })
+}
+
 /// Validate that a repo-relative path has only normal segments (no `..` or root).
 fn safe_rel_path(root: &Path, rel: &str) -> Option<PathBuf> {
     if rel.is_empty() {
@@ -193,6 +248,32 @@ fn localize_git_error(err: &str, zh: bool) -> String {
     err.to_string()
 }
 
+fn workspace_edit_payload_hash(
+    open_snapshots: &[lazecode_core::MultiFileEditSnapshot],
+    disk_edits: &[(PathBuf, Vec<lazecode_text::LspTextEdit>)],
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for snapshot in open_snapshots {
+        snapshot.path.hash(&mut hasher);
+        snapshot.before_text.hash(&mut hasher);
+        snapshot.after_text.hash(&mut hasher);
+        snapshot.wrote_disk.hash(&mut hasher);
+        snapshot.had_bom.hash(&mut hasher);
+    }
+    for (path, edits) in disk_edits {
+        path.hash(&mut hasher);
+        for edit in edits {
+            edit.start_line.hash(&mut hasher);
+            edit.start_character.hash(&mut hasher);
+            edit.end_line.hash(&mut hasher);
+            edit.end_character.hash(&mut hasher);
+            edit.new_text.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 /// Run a multi-commit git mutation sequentially in one worker so queued operations
 /// never race on `HEAD` or `.git/index.lock`; stops cleanly at the first failure.
 fn run_sequential_git_batch<T, E: std::fmt::Display>(
@@ -346,6 +427,36 @@ impl JobQueue {
                     }
                 } else {
                     self.load_project(path, model.settings.clone(), model.notifier.clone());
+                }
+            }
+            Command::CloneRepository { url, dest } => {
+                if model.should_quit {
+                    return;
+                }
+                let zh = model.settings.language.is_zh();
+                let dest_display = dest.display().to_string();
+                let canon_dest = dest
+                    .parent()
+                    .zip(dest.file_name())
+                    .map(|(p, name)| lazecode_core::settings::canonical(p).join(name))
+                    .unwrap_or_else(|| lazecode_core::settings::canonical(&dest));
+                let key = format!("clone:{}", canon_dest.display());
+                let cancellation = lazecode_git::CloneCancellation::new();
+                let status = self.spawn("clone", key, move || {
+                    let result = lazecode_git::clone_with_cancellation(&url, &dest, &cancellation)
+                        .map(drop)
+                        .map_err(|err| err.to_string());
+                    JobResult::CloneFinished { dest, result }
+                });
+                if status == SpawnStatus::Disconnected {
+                    model.toast(
+                        if zh {
+                            format!("无法启动克隆任务：{dest_display}")
+                        } else {
+                            format!("Could not start cloning into {dest_display}")
+                        },
+                        ToastKind::Error,
+                    );
                 }
             }
             Command::CloseProject(index) => {
@@ -637,6 +748,8 @@ impl JobQueue {
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
                     .unwrap_or_default();
+                let history_store = model.local_history_for(&root);
+                let dirty_map = model.dirty_bytes_by_path();
                 let name = name.clone();
                 self.spawn(
                     "clist-delete",
@@ -659,8 +772,33 @@ impl JobQueue {
                             }
                         };
                         let result: anyhow::Result<Vec<String>> = if rollback {
-                            let mut first_error: Option<anyhow::Error> = None;
+                            let mut pre_discard = Vec::new();
                             for path in &orphans {
+                                let abs = root.join(path);
+                                if std::fs::symlink_metadata(&abs).is_ok() {
+                                    pre_discard.extend(
+                                        history_store.collect_tree_changes(&abs, true, &dirty_map),
+                                    );
+                                }
+                            }
+                            if !pre_discard.is_empty() {
+                                let _ = history_store.record(
+                                    lazecode_core::HistoryActionKind::BeforeDiscard,
+                                    format!("{} item(s)", orphans.len()),
+                                    pre_discard,
+                                );
+                            }
+                            let mut first_error: Option<anyhow::Error> = None;
+                            let mut trashed_paths = std::collections::HashSet::new();
+                            for path in &orphans {
+                                if let Err(err) =
+                                    move_discard_trash_paths(&root, path, &mut trashed_paths)
+                                {
+                                    if first_error.is_none() {
+                                        first_error = Some(anyhow::anyhow!(err));
+                                    }
+                                    continue;
+                                }
                                 if let Err(err) = lazecode_git::discard_file_changes(&root, path) {
                                     if first_error.is_none() {
                                         first_error = Some(err);
@@ -1144,7 +1282,7 @@ impl JobQueue {
                 };
                 let root = project.active_root().to_path_buf();
                 let zh = model.settings.language.is_zh();
-                let key = format!("rename-branch:{}:{from}", root.display());
+                let key = format!("rename-branch:{}:{from}:{to}", root.display());
                 let job_root = root.clone();
                 self.spawn("rename-branch", key, move || {
                     let result = lazecode_git::rename_branch(&job_root, &from, &to);
@@ -1182,7 +1320,11 @@ impl JobQueue {
                 };
                 let root = project.active_root().to_path_buf();
                 let zh = model.settings.language.is_zh();
-                let key = format!("create-tag:{}:{name}:{commit}", root.display());
+                let key = format!(
+                    "create-tag:{}:{name}:{commit}:{}",
+                    root.display(),
+                    payload_hash(&message)
+                );
                 let job_root = root.clone();
                 self.spawn("create-tag", key, move || {
                     let result =
@@ -1691,7 +1833,7 @@ impl JobQueue {
                     .unwrap_or_default();
                 self.spawn(
                     "remote-edit",
-                    format!("remote-edit:{root:?}:{from}:{name}"),
+                    format!("remote-edit:{root:?}:{from}:{name}:{}", payload_hash(&url)),
                     move || {
                         let result = (|| -> anyhow::Result<()> {
                             if from != name {
@@ -2154,7 +2296,7 @@ impl JobQueue {
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
                     .unwrap_or_default();
-                self.spawn("drop", format!("drop:{root:?}:{hash}"), move || {
+                self.spawn("drop", format!("drop:{root:?}:{hash}:{force}"), move || {
                     let result = lazecode_git::drop_commit(&root, &hash, force);
                     JobResult::OpDone {
                         root,
@@ -2181,7 +2323,7 @@ impl JobQueue {
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
                     .unwrap_or_default();
-                let key = format!("drop-many:{root:?}:{}", payload_hash(&hashes));
+                let key = format!("drop-many:{root:?}:{force}:{}", payload_hash(&hashes));
                 self.spawn("drop-many", key, move || {
                     let (ok, message) =
                         run_sequential_git_batch(&hashes, zh, "删除提交", "Dropped", |hash| {
@@ -2238,7 +2380,11 @@ impl JobQueue {
                 let message = message.clone();
                 self.spawn(
                     "squash",
-                    format!("sq:{root:?}:{}", payload_hash(&hashes)),
+                    format!(
+                        "sq:{root:?}:{}:{}",
+                        payload_hash(&hashes),
+                        payload_hash(&message)
+                    ),
                     move || {
                         let result = lazecode_git::squash_commits(&root, &hashes, Some(&message));
                         JobResult::OpDone {
@@ -2334,92 +2480,30 @@ impl JobQueue {
                     let targets = resolve_untracked_trash_targets(&root, &paths);
                     // Snapshot everything before deleting: undo needs the
                     // bytes/cursors of files that no longer exist afterwards.
-                    // Only the paths that actually reach the trash are kept.
                     let mut snapshots = Vec::new();
                     for target in &targets {
-                        let pending_hist =
-                            history_store.collect_tree_changes(target, true, &dirty_map);
-                        let mut entries = Vec::new();
-                        if target.is_dir() {
-                            entries.push(lazecode_core::DeletedEntrySnapshot {
-                                abs_path: target.clone(),
-                                rel_path: history_store.rel_path(target),
-                                is_dir: true,
-                                link_target: std::fs::read_link(target).ok(),
-                                bytes: None,
-                                was_open_tab: false,
-                                cursor_line: 0,
-                                cursor_col: 0,
-                            });
-                            let mut stack = vec![target.clone()];
-                            while let Some(dir) = stack.pop() {
-                                if let Ok(rd) = std::fs::read_dir(&dir) {
-                                    for entry in rd.flatten() {
-                                        let child = entry.path();
-                                        if child.file_name().is_some_and(|n| n == ".git") {
-                                            continue;
-                                        }
-                                        if child.is_dir() {
-                                            entries.push(lazecode_core::DeletedEntrySnapshot {
-                                                abs_path: child.clone(),
-                                                rel_path: history_store.rel_path(&child),
-                                                is_dir: true,
-                                                link_target: std::fs::read_link(&child).ok(),
-                                                bytes: None,
-                                                was_open_tab: false,
-                                                cursor_line: 0,
-                                                cursor_col: 0,
-                                            });
-                                            stack.push(child);
-                                        } else {
-                                            let canon = lazecode_core::settings::canonical(&child);
-                                            let bytes = dirty_map
-                                                .get(&canon)
-                                                .cloned()
-                                                .or_else(|| {
-                                                    lazecode_core::LocalHistoryStore::capture_disk_path(
-                                                        &child,
-                                                    )
-                                                    .1
-                                                });
-                                            let cursor = open_tabs.get(&canon).copied();
-                                            entries.push(lazecode_core::DeletedEntrySnapshot {
-                                                abs_path: child.clone(),
-                                                rel_path: history_store.rel_path(&child),
-                                                is_dir: false,
-                                                link_target: std::fs::read_link(&child).ok(),
-                                                bytes,
-                                                was_open_tab: cursor.is_some(),
-                                                cursor_line: cursor.map_or(0, |(l, _)| l),
-                                                cursor_col: cursor.map_or(0, |(_, c)| c),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
+                        let Ok(meta) = std::fs::symlink_metadata(target) else {
+                            continue;
+                        };
+                        let is_symlink = meta.file_type().is_symlink();
+                        let is_dir = meta.is_dir() && !is_symlink;
+                        let pending_hist = if is_symlink {
+                            Vec::new()
                         } else {
-                            let canon = lazecode_core::settings::canonical(target);
-                            let bytes = dirty_map.get(&canon).cloned().or_else(|| {
-                                lazecode_core::LocalHistoryStore::capture_disk_path(target).1
-                            });
-                            let cursor = open_tabs.get(&canon).copied();
-                            entries.push(lazecode_core::DeletedEntrySnapshot {
-                                abs_path: target.clone(),
-                                rel_path: history_store.rel_path(target),
-                                is_dir: false,
-                                link_target: std::fs::read_link(target).ok(),
-                                bytes,
-                                was_open_tab: cursor.is_some(),
-                                cursor_line: cursor.map_or(0, |(l, _)| l),
-                                cursor_col: cursor.map_or(0, |(_, c)| c),
-                            });
-                        }
+                            history_store.collect_tree_changes(target, true, &dirty_map)
+                        };
+                        let entries = lazecode_core::capture_deleted_entries(
+                            &history_store,
+                            target,
+                            &dirty_map,
+                            &open_tabs,
+                        );
                         snapshots.push((
                             target.clone(),
                             pending_hist,
                             lazecode_core::DeletedSnapshot {
                                 abs_path: target.clone(),
-                                is_dir: target.is_dir(),
+                                is_dir,
                                 entries,
                             },
                         ));
@@ -2429,9 +2513,7 @@ impl JobQueue {
                     // hide the files that were already trashed.
                     let mut abs_paths: Vec<PathBuf> = Vec::new();
                     let mut failed: Vec<String> = Vec::new();
-                    for (path, outcome) in
-                        lazecode_fs::file::move_all_to_trash_detailed(&targets)
-                    {
+                    for (path, outcome) in lazecode_fs::file::move_all_to_trash_detailed(&targets) {
                         match outcome {
                             Ok(()) => abs_paths.push(path),
                             Err(err) => failed.push(format!("{}: {err}", path.display())),
@@ -2507,26 +2589,13 @@ impl JobQueue {
                     .unwrap_or_default();
                 let history_store = model.local_history_for(&root);
                 let dirty_map = model.dirty_bytes_by_path();
-                let added_or_untracked: std::collections::HashSet<String> = model
-                    .active_project()
-                    .and_then(|p| p.active_git())
-                    .map(|git| {
-                        git.changes
-                            .iter()
-                            .filter(|c| {
-                                c.untracked || c.staged == Some(lazecode_git::ChangeKind::Added)
-                            })
-                            .map(|c| c.path.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 let paths = paths.clone();
                 self.spawn("discard", format!("disc:{root:?}:{paths:?}"), move || {
                     // Snapshot pre-discard changes into Local History BEFORE touching disk.
                     let mut pre_discard_hist = Vec::new();
                     for path in &paths {
                         let abs = root.join(path);
-                        if abs.exists() {
+                        if std::fs::symlink_metadata(&abs).is_ok() {
                             pre_discard_hist
                                 .extend(history_store.collect_tree_changes(&abs, true, &dirty_map));
                         }
@@ -2543,14 +2612,16 @@ impl JobQueue {
                     // suppress the successful subset or hide the failed paths.
                     let mut discarded = Vec::new();
                     let mut failed = Vec::new();
+                    let mut trashed_paths = std::collections::HashSet::new();
                     for path in &paths {
-                        // Move staged-added / untracked files to Trash instead of permanently
-                        // unlinking them (when Trash succeeds); discard_file_changes cleans index.
-                        if added_or_untracked.contains(path) {
-                            let abs = root.join(path);
-                            if abs.exists() {
-                                let _ = lazecode_fs::move_to_trash(&abs);
-                            }
+                        // Determine untracked/staged-new paths in the worker
+                        // rather than trusting the UI's cached change list, and
+                        // move them to Trash before discard_file_changes can
+                        // unlink them. If Trash fails, skip the path.
+                        if let Err(err) = move_discard_trash_paths(&root, path, &mut trashed_paths)
+                        {
+                            failed.push(format!("{path}: {err}"));
+                            continue;
                         }
                         match lazecode_git::discard_file_changes(&root, path) {
                             Ok(()) => discarded.push(path.clone()),
@@ -2676,7 +2747,8 @@ impl JobQueue {
                     .map(|project| project.active_root().to_path_buf())
                     .unwrap_or_default();
                 let message = message.clone();
-                self.spawn("amend_msg", format!("amend_msg:{root:?}"), move || {
+                let key = amend_message_key(&root, &message);
+                self.spawn("amend_msg", key, move || {
                     let result = lazecode_git::amend_commit_message(&root, &message);
                     JobResult::OpDone {
                         root,
@@ -2759,46 +2831,99 @@ impl JobQueue {
                     .active_project()
                     .map(|project| project.active_root().to_path_buf())
                     .unwrap_or_default();
+                struct OpenEdit {
+                    path: PathBuf,
+                    edits: Vec<lazecode_text::LspTextEdit>,
+                }
                 let mut open_snapshots: Vec<lazecode_core::MultiFileEditSnapshot> = Vec::new();
+                let mut open_edits: Vec<OpenEdit> = Vec::new();
+                let mut disk_edits: Vec<(PathBuf, Vec<lazecode_text::LspTextEdit>)> = Vec::new();
                 let mut changed = 0usize;
-                let mut disk_edits = Vec::new();
                 for (path, edits) in edit.files {
                     if edits.is_empty() {
                         continue;
                     }
-                    let mut applied = false;
-                    for project in &mut model.projects {
-                        for tab in &mut project.tabs {
-                            if let lazecode_core::TabKind::File(file) = &mut tab.kind {
-                                if file.doc.path == path {
-                                    let before_text = file.doc.text();
-                                    let encoding = file.doc.encoding;
-                                    let eol = file.doc.eol;
-                                    let had_bom = file.doc.had_bom;
-                                    if file.doc.apply_text_edits(&edits) {
-                                        let after_text = file.doc.text();
-                                        open_snapshots.push(lazecode_core::MultiFileEditSnapshot {
-                                            path: file.doc.path.clone(),
-                                            before_text,
-                                            after_text,
-                                            wrote_disk: false,
-                                            encoding,
-                                            eol,
-                                            had_bom,
-                                        });
-                                        applied = true;
-                                        changed += 1;
-                                    }
+                    let target_canon = lazecode_core::settings::canonical(&path);
+                    let mut found = None;
+                    for project in &model.projects {
+                        for tab in &project.tabs {
+                            if let lazecode_core::TabKind::File(file) = &tab.kind {
+                                if lazecode_core::settings::canonical(&file.doc.path)
+                                    == target_canon
+                                {
+                                    found = Some((
+                                        file.doc.path.clone(),
+                                        file.doc.text(),
+                                        file.doc.encoding,
+                                        file.doc.eol,
+                                        file.doc.had_bom,
+                                        file.doc.read_only,
+                                        file.doc.lossy,
+                                    ));
                                     break;
                                 }
                             }
                         }
-                        if applied {
+                        if found.is_some() {
                             break;
                         }
                     }
-                    if !applied {
+                    let Some((doc_path, before_text, encoding, eol, had_bom, read_only, lossy)) =
+                        found
+                    else {
                         disk_edits.push((path, edits));
+                        continue;
+                    };
+                    if read_only || lossy {
+                        model.toast(
+                            if zh {
+                                format!(
+                                    "{} 为只读或含无法解码字节，未执行符号重命名",
+                                    doc_path.display()
+                                )
+                            } else {
+                                format!(
+                                    "{} is read-only or contains undecodable bytes; symbol rename skipped it",
+                                    doc_path.display()
+                                )
+                            },
+                            ToastKind::Warning,
+                        );
+                        continue;
+                    }
+                    // Simulate first so duplicate requests can be rejected
+                    // without mutating the live buffer.
+                    match lazecode_text::lsp::apply_text_edits(&before_text, &edits) {
+                        Ok(after_text) if after_text != before_text => {
+                            open_snapshots.push(lazecode_core::MultiFileEditSnapshot {
+                                path: doc_path.clone(),
+                                before_text,
+                                after_text,
+                                wrote_disk: false,
+                                encoding,
+                                eol,
+                                had_bom,
+                            });
+                            open_edits.push(OpenEdit {
+                                path: doc_path,
+                                edits,
+                            });
+                            changed += 1;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            model.toast(
+                                if zh {
+                                    format!("{} 与已打开缓冲区不匹配，已跳过符号重命名：{err}", doc_path.display())
+                                } else {
+                                    format!(
+                                        "{} does not match the open buffer; symbol rename skipped it: {err}",
+                                        doc_path.display()
+                                    )
+                                },
+                                ToastKind::Warning,
+                            );
+                        }
                     }
                 }
                 let label = if zh {
@@ -2806,8 +2931,28 @@ impl JobQueue {
                 } else {
                     "Symbol Rename".to_string()
                 };
+                let apply_open_buffers = |model: &mut AppModel, open_edits: &[OpenEdit]| -> usize {
+                    let mut applied = 0usize;
+                    for open in open_edits {
+                        let canon = lazecode_core::settings::canonical(&open.path);
+                        'outer: for project in &mut model.projects {
+                            for tab in &mut project.tabs {
+                                if let lazecode_core::TabKind::File(file) = &mut tab.kind {
+                                    if lazecode_core::settings::canonical(&file.doc.path) == canon {
+                                        if file.doc.apply_text_edits(&open.edits) {
+                                            applied += 1;
+                                        }
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    applied
+                };
                 if disk_edits.is_empty() {
                     if changed > 0 {
+                        let applied = apply_open_buffers(model, &open_edits);
                         model.record_multi_file_edit(
                             &active_root,
                             lazecode_core::HistoryActionKind::LspRename,
@@ -2815,26 +2960,51 @@ impl JobQueue {
                             open_snapshots,
                         );
                         let message = if zh {
-                            format!("已更新 {changed} 个文件")
+                            format!("已更新 {applied} 个文件")
                         } else {
-                            format!("Updated {changed} file(s)")
+                            format!("Updated {applied} file(s)")
                         };
                         model.toast(message, ToastKind::Success);
                     }
                 } else {
+                    let workspace_roots: Vec<PathBuf> = model
+                        .projects
+                        .iter()
+                        .filter(|project| !project.is_single_file)
+                        .flat_map(|project| {
+                            std::iter::once(project.root.clone())
+                                .chain(project.worktrees.iter().map(|wt| wt.path.clone()))
+                        })
+                        .collect();
                     let key = format!(
-                        "workspace-edit:{}:{changed}:{}",
+                        "workspace-edit:{}:{}",
                         active_root.display(),
-                        disk_edits.len()
+                        workspace_edit_payload_hash(&open_snapshots, &disk_edits)
                     );
-                    self.spawn("workspace-edit", key, move || {
+                    let job_snapshots = open_snapshots.clone();
+                    let status = self.spawn("workspace-edit", key, move || {
                         let mut disk_changed = 0usize;
                         let mut failed: Vec<String> = Vec::new();
-                        let mut all_snapshots = open_snapshots;
+                        let mut all_snapshots = job_snapshots;
                         for (path, edits) in disk_edits {
-                            // Not open: apply to the file on disk, preserving its
-                            // encoding, EOL style and BOM.
+                            if has_symlink_target_or_ancestor(&workspace_roots, &path) {
+                                failed.push(format!("{}: skipped symlink", path.display()));
+                                continue;
+                            }
+                            if std::fs::metadata(&path)
+                                .map(|meta| meta.permissions().readonly())
+                                .unwrap_or(false)
+                            {
+                                failed.push(format!("{}: read-only; skipped", path.display()));
+                                continue;
+                            }
                             match lazecode_fs::file::read_text_file(&path) {
+                                Ok(file) if file.lossy => {
+                                    failed.push(format!(
+                                        "{}: decoded lossily; skipped",
+                                        path.display()
+                                    ));
+                                }
                                 Ok(file) => {
                                     match lazecode_text::lsp::apply_text_edits(&file.text, &edits) {
                                         Ok(text) if text != file.text => {
@@ -2900,9 +3070,23 @@ impl JobQueue {
                             message,
                             ok,
                             refresh: disk_changed > 0,
-                            sync_open_buffers: false,
+                            sync_open_buffers: true,
                         }
                     });
+                    match status {
+                        SpawnStatus::Queued | SpawnStatus::Deferred => {}
+                        SpawnStatus::Duplicate => {}
+                        SpawnStatus::Disconnected => {
+                            model.toast(
+                                if zh {
+                                    "符号重命名任务无法启动，未修改任何文件"
+                                } else {
+                                    "Symbol rename could not be queued; nothing was changed"
+                                },
+                                ToastKind::Error,
+                            );
+                        }
+                    }
                 }
             }
             Command::StashPush {
@@ -2915,7 +3099,11 @@ impl JobQueue {
                     .map(|project| project.active_root().to_path_buf())
                     .unwrap_or_default();
                 let message = message.clone();
-                self.spawn("stash-push", format!("stash:{root:?}"), move || {
+                let key = format!(
+                    "stash:{root:?}:{}:{include_untracked}",
+                    payload_hash(&message)
+                );
+                self.spawn("stash-push", key, move || {
                     let result = lazecode_git::stash_push(
                         &root,
                         message.as_deref(),
@@ -4040,12 +4228,13 @@ impl JobQueue {
                 }
             }
             Command::SaveTab(id) => {
-                let Some(root) = model
-                    .active_project()
-                    .map(|p| p.active_root().to_path_buf())
-                else {
+                let Some(project) = model.active_project() else {
                     return;
                 };
+                let Some(tab) = project.tab_by_id(id) else {
+                    return;
+                };
+                let root = tab.worktree.clone();
                 let history_store = model.local_history_for(&root);
                 let Some(project) = model.active_project_mut() else {
                     return;
@@ -4200,7 +4389,11 @@ impl JobQueue {
                     );
                     return;
                 }
-                let key = format!("worktree-add:{}:{name}", project_root.display());
+                let key = format!(
+                    "worktree-add:{}:{name}:{}:{branch:?}",
+                    project_root.display(),
+                    destination.display()
+                );
                 let job_name = name.clone();
                 let branch_clone = branch.clone();
                 let ignored_patterns = model.settings.ignored_patterns.clone();
@@ -4248,12 +4441,13 @@ impl JobQueue {
                 let mut switched = None;
                 let settings = model.settings.clone();
                 if let Some(project) = model.active_project_mut() {
-                    match project.switch_worktree(&name, &settings) {
+                    match project.switch_worktree_lazy(&name, &settings) {
                         Ok(_) => {
                             switched = Some((
                                 project.active_root().to_path_buf(),
                                 project.log_query.clone(),
                                 project.root.clone(),
+                                true,
                             ));
                         }
                         Err(err) => {
@@ -4261,7 +4455,13 @@ impl JobQueue {
                         }
                     }
                 }
-                if let Some((active_root, query, project_root)) = switched {
+                if let Some((active_root, query, project_root, needs_tree_refresh)) = switched {
+                    if needs_tree_refresh {
+                        self.refresh_tree(
+                            active_root.clone(),
+                            Arc::new(settings.ignored_patterns.clone()),
+                        );
+                    }
                     self.refresh_git(active_root.clone(), None);
                     self.refresh_log(active_root, query, 0);
                     self.refresh_branches(project_root);
@@ -4287,6 +4487,21 @@ impl JobQueue {
                 let Some(worktree_path) = worktree_path else {
                     return;
                 };
+                if project
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.worktree == worktree_path && tab.is_dirty())
+                {
+                    model.toast(
+                        if model.settings.language.is_zh() {
+                            "该工作树有未保存的编辑器修改，请先保存或关闭标签页"
+                        } else {
+                            "This worktree has unsaved editor changes; save or close its tabs first"
+                        },
+                        ToastKind::Warning,
+                    );
+                    return;
+                }
                 if is_main {
                     model.toast(
                         if model.settings.language.is_zh() {
@@ -4313,7 +4528,7 @@ impl JobQueue {
                 // thread stalls input. `apply` decides between the force
                 // prompt and the removal once the result arrives.
                 let zh = model.settings.language.is_zh();
-                let key = format!("worktree-check:{}:{name}", project_root.display());
+                let key = format!("worktree-check:{}:{name}:{force}", project_root.display());
                 let job_name = name.clone();
                 let job_path = worktree_path.clone();
                 let status = self.spawn("worktree-check", key, move || {
@@ -4378,7 +4593,7 @@ impl JobQueue {
                         // A rename/move revert lands on the other path; move open
                         // tabs along so the editor does not keep a dead name.
                         if let Some(from) = moved_from {
-                            model.retarget_path(&from, &abs_path);
+                            model.retarget_path_memory(&from, &abs_path);
                         }
                         if abs_path.is_file() {
                             for project in &mut model.projects {
@@ -4403,10 +4618,8 @@ impl JobQueue {
                             model.close_tabs_under_paths(std::slice::from_ref(&abs_path));
                             model.settle_single_files_workspace();
                         }
-                        let settings = model.settings.clone();
-                        if let Some(project) = model.project_mut_for_git_root(&root) {
-                            project.reload_tree(&settings);
-                        }
+                        model.save_workspace();
+                        model.queue(Command::ReloadTree);
                         model.queue(Command::ReloadGit);
                         model.toast(
                             if zh {
@@ -4430,35 +4643,37 @@ impl JobQueue {
     pub(super) fn finish_worktree_removal(
         &mut self,
         model: &mut AppModel,
-        runtime: &mut UiRuntime,
+        _runtime: &mut UiRuntime,
         project_root: PathBuf,
         name: String,
         worktree_path: PathBuf,
         force: bool,
     ) {
-        let terminal_ids: Vec<u64> = model
-            .active_project()
-            .and_then(|project| project.worktrees.iter().find(|wt| wt.name == name))
-            .map(|worktree| {
-                worktree
-                    .terminals
-                    .iter()
-                    .flat_map(|tab| tab.panes.iter())
-                    .map(|pane| pane.id)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(project) = model.active_project_mut() {
-            for id in terminal_ids {
-                project.close_terminal(id);
-                // `forget_terminal` covers every per-pane map and the focus;
-                // hand-maintained subsets drift (kitty texture caches leak).
-                runtime.forget_terminal(id);
-            }
+        let Some(project_index) = model
+            .projects
+            .iter()
+            .position(|project| project.root == project_root)
+        else {
+            return;
+        };
+        if model.projects[project_index]
+            .tabs
+            .iter()
+            .any(|tab| tab.worktree == worktree_path && tab.is_dirty())
+        {
+            model.toast(
+                if model.settings.language.is_zh() {
+                    "该工作树有未保存的编辑器修改，请先保存或关闭标签页"
+                } else {
+                    "This worktree has unsaved editor changes; save or close its tabs first"
+                },
+                ToastKind::Warning,
+            );
+            return;
         }
-        let key = format!("worktree-remove:{}:{name}", project_root.display());
+        let key = format!("worktree-remove:{}:{name}:{force}", project_root.display());
         let job_name = name.clone();
-        self.spawn("worktree-remove", key, move || {
+        let status = self.spawn("worktree-remove", key, move || {
             let result = lazecode_git::remove_worktree(&project_root, &worktree_path, force)
                 .map_err(|err| err.to_string());
             JobResult::WorktreeRemoved {
@@ -4467,6 +4682,16 @@ impl JobQueue {
                 result,
             }
         });
+        if status == SpawnStatus::Disconnected {
+            model.toast(
+                if model.settings.language.is_zh() {
+                    "无法启动工作树删除任务，请重试"
+                } else {
+                    "Could not queue worktree removal; please retry"
+                },
+                ToastKind::Error,
+            );
+        }
     }
 }
 

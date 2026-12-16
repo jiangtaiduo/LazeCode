@@ -666,6 +666,7 @@ pub(super) fn draw_compare_branch_commit_menu(
                         || (!project.log_query.all_refs && !project.log_query.branch.is_empty());
                     project.selected_commits = vec![commit.id.clone()];
                     project.selected_commit = Some(commit.id.clone());
+                    project.log_anchor = Some(commit.id.clone());
                     if !already_loaded || filtered_out {
                         project.log_query = lazecode_core::LogQuery {
                             all_refs: true,

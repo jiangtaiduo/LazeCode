@@ -1605,12 +1605,10 @@ fn execute(action: PaletteAction, ctx: &egui::Context, model: &mut AppModel, rt:
             rt.switch_project(model, index);
         }
         PaletteAction::SwitchWorktree { project, name } => {
-            let settings = model.settings.clone();
-            if let Some(project_state) = model.projects.get_mut(project) {
-                if let Err(err) = project_state.switch_worktree(&name, &settings) {
-                    model.toast(err, ToastKind::Error);
-                }
+            if model.active_project != Some(project) {
+                rt.switch_project(model, project);
             }
+            model.queue(Command::SwitchWorktree(name));
             rt.clear_terminal_cache();
         }
         PaletteAction::LocalHistory => {

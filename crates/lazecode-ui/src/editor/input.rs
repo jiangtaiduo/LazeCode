@@ -97,9 +97,6 @@ pub(super) fn handle_editor_input(
             _ => {}
         }
     }
-    if doc.dirty && doc.highlighter.is_enabled() {
-        ui.ctx().request_repaint();
-    }
     let _ = (tab_id, pending);
 }
 
@@ -320,8 +317,13 @@ pub(super) fn handle_editor_key(
         Key::Tab => {
             if modifiers.shift {
                 doc.outdent_selection();
-            } else {
+            } else if doc.selection_char_range().is_some() {
+                // With a selection Tab indents the touched lines; with a
+                // collapsed caret it inserts one tab stop at the caret instead
+                // of moving existing line content right.
                 doc.indent_selection();
+            } else {
+                doc.insert_tab();
             }
         }
         Key::ArrowLeft => doc.move_cursor(

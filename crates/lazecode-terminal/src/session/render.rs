@@ -39,7 +39,7 @@ pub(super) fn color_spec(color: AnsiColor) -> ColorSpec {
                 | NamedColor::DimWhite
                 | NamedColor::DimForeground => return ColorSpec::DefaultFg,
             };
-            ColorSpec::Indexed(index)
+            ColorSpec::Named(index)
         }
     }
 }
@@ -281,22 +281,22 @@ fn cell_placeholder(cell: &CellData) -> Option<IncompletePlacement> {
     if cell.ch != PLACEHOLDER {
         return None;
     }
-    let ColorSpec::Rgb(r, g, b) = cell.fg else {
-        return None;
+    let image_id_low = match cell.fg {
+        ColorSpec::Rgb(r, g, b) => u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b),
+        ColorSpec::Indexed(index) => u32::from(index),
+        ColorSpec::Named(_) | ColorSpec::DefaultFg | ColorSpec::DefaultBg | ColorSpec::Cursor => 0,
     };
-    let mut diacritics = cell.text.as_deref().unwrap_or("").chars();
+    let mut diacritics = cell.text.as_deref().unwrap_or("").chars().peekable();
     // `CellData::text` repeats the base glyph before the combining marks.
-    let mut next_diacritic = || {
-        diacritics
-            .next()
-            .filter(|ch| *ch != PLACEHOLDER)
-            .and_then(diacritic_to_index)
-    };
+    if diacritics.peek() == Some(&PLACEHOLDER) {
+        diacritics.next();
+    }
+    let mut next_diacritic = || diacritics.next().and_then(diacritic_to_index);
     let row = next_diacritic();
     let col = next_diacritic();
     let image_id_high = next_diacritic().and_then(|index| u8::try_from(index).ok());
     Some(IncompletePlacement {
-        image_id_low: u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b),
+        image_id_low,
         image_id_high,
         placement_id: 0,
         row,
@@ -419,6 +419,11 @@ pub(super) fn fill_row(
             attrs: attrs | style_attrs,
         };
     }
+    if !out.is_empty() && row.len() > 0 && row[Column(row.len() - 1)].wrapline() {
+        if let Some(last) = out.last_mut() {
+            last.attrs |= ATTR_WRAPLINE;
+        }
+    }
 }
 
 /// Fill `cells` with the renderable characters of one grid line and `text`
@@ -539,4 +544,38 @@ pub(super) fn anchored_row(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod placeholder_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn cold_placeholder_named_color_is_not_an_image_id() {
+        let cell = CellData {
+            ch: PLACEHOLDER,
+            fg: ColorSpec::Named(7),
+            ..Default::default()
+        };
+        let placement = cell_placeholder(&cell).expect("placeholder");
+        assert_eq!(
+            placement.image_id_low, 0,
+            "named SGR colors map to image id 0 like the hot grid"
+        );
+    }
+
+    #[test]
+    fn cold_placeholder_keeps_indexed_image_id_and_skips_base_glyph() {
+        let mut cell = CellData {
+            ch: PLACEHOLDER,
+            fg: ColorSpec::Indexed(7),
+            ..Default::default()
+        };
+        cell.text = Some(Arc::<str>::from(format!("{PLACEHOLDER}\u{0305}")));
+        let placement = cell_placeholder(&cell).expect("placeholder");
+        assert_eq!(placement.image_id_low, 7);
+        assert_eq!(placement.row, Some(0));
+        assert_eq!(placement.col, None);
+    }
 }

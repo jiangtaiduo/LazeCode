@@ -28,6 +28,32 @@ impl JobQueue {
                     ToastKind::Error,
                 ),
             },
+            JobResult::CloneFinished { dest, result } => {
+                if model.should_quit {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        model.toast(
+                            if model.settings.language.is_zh() {
+                                "克隆完成，正在打开项目…"
+                            } else {
+                                "Repository cloned, opening project…"
+                            },
+                            ToastKind::Info,
+                        );
+                        self.load_project(dest, model.settings.clone(), model.notifier.clone());
+                    }
+                    Err(err) => model.toast(
+                        if model.settings.language.is_zh() {
+                            format!("克隆失败：{err}")
+                        } else {
+                            format!("Clone failed: {err}")
+                        },
+                        ToastKind::Error,
+                    ),
+                }
+            }
             JobResult::CmpSessionLoaded {
                 root,
                 from,
@@ -187,28 +213,30 @@ impl JobQueue {
                     return;
                 }
                 match result {
-                    Ok((mut commits, lanes)) => {
+                    Ok(mut commits) => {
                         project.log_error = None;
                         if offset == 0 {
                             project.log_reached_end = commits.len() < LOG_PAGE_SIZE;
                             project.log = commits;
                         } else {
-                            // Pages re-walk from the tips, so drop commits
-                            // already shown.
+                            // Pages re-walk from the tips requesting up to
+                            // `offset + LOG_PAGE_SIZE`; receiving fewer means
+                            // the entire filtered walk is already exhausted.
+                            let raw_count = commits.len();
                             let seen: std::collections::HashSet<&str> = project
                                 .log
                                 .iter()
                                 .map(|commit| commit.id.as_str())
                                 .collect();
                             commits.retain(|commit| !seen.contains(commit.id.as_str()));
-                            if commits.is_empty() {
+                            if raw_count < offset.saturating_add(LOG_PAGE_SIZE)
+                                || commits.is_empty()
+                            {
                                 project.log_reached_end = true;
                             }
                             project.log.extend(commits);
                         }
-                        project.log_seed = lanes;
                         project.log_generation = project.log_generation.wrapping_add(1);
-                        project.log_loaded = project.log.len();
                         project.log_paging = false;
                         if !project
                             .log
@@ -217,6 +245,7 @@ impl JobQueue {
                         {
                             project.selected_commit =
                                 project.log.first().map(|commit| commit.id.clone());
+                            project.log_anchor = project.selected_commit.clone();
                             project.selected_commits = project
                                 .log
                                 .first()
@@ -250,11 +279,14 @@ impl JobQueue {
                 result,
                 tags,
                 worktrees,
+                remotes,
             } => {
                 if let Some(project) = model.project_mut_for_git_root(&root) {
-                    project.branches = result;
-                    project.tags = tags;
-                    project.git_worktrees = worktrees;
+                    let branches = result.unwrap_or_else(|| project.branches.clone());
+                    let tags = tags.unwrap_or_else(|| project.tags.clone());
+                    let worktrees = worktrees.unwrap_or_else(|| project.git_worktrees.clone());
+                    let remotes = remotes.unwrap_or_else(|| project.remotes.clone());
+                    project.apply_branches_snapshot(branches, tags, worktrees, remotes);
                 }
                 if self.pending_branches.remove(&root) {
                     self.refresh_branches(root);
@@ -502,27 +534,21 @@ impl JobQueue {
                     },
                 );
                 if !root.as_os_str().is_empty() {
-                    if let Some(project) = model.project_mut_for_git_root(&root) {
-                        // Close tabs of rolled-back/deleted files (even dirty): the
-                        // file is gone, a tab would be a ghost buffer.
-                        if !paths.is_empty() {
-                            let deleted_set: std::collections::HashSet<&str> =
-                                paths.iter().map(String::as_str).collect();
-                            let closed: Vec<u64> = project
-                                .tabs
-                                .iter()
-                                .filter_map(|tab| match &tab.kind {
-                                    TabKind::File(file) => {
-                                        let rel = file.doc.path.strip_prefix(&root).ok()?;
-                                        let rel_str = rel.to_string_lossy();
-                                        deleted_set.contains(rel_str.as_ref()).then_some(tab.id)
-                                    }
-                                    _ => None,
-                                })
-                                .collect();
-                            for tab_id in closed {
-                                project.close_tab(tab_id);
-                            }
+                    if !paths.is_empty() {
+                        // Close tabs of rolled-back/deleted files, but keep tabs
+                        // that became dirty while the job ran.
+                        let abs_paths: Vec<PathBuf> =
+                            paths.iter().map(|path| root.join(path)).collect();
+                        let skipped = model.close_tabs_under_paths_if_clean(&abs_paths);
+                        if skipped > 0 {
+                            model.toast(
+                                if model.settings.language.is_zh() {
+                                    "部分文件在任务运行期间有未保存修改，已保留这些标签页"
+                                } else {
+                                    "Some files were edited while the task ran; their unsaved tabs were kept"
+                                },
+                                ToastKind::Warning,
+                            );
                         }
                     }
                     model.settle_single_files_workspace();
@@ -553,7 +579,17 @@ impl JobQueue {
                     },
                 );
                 if !abs_paths.is_empty() {
-                    model.close_tabs_under_paths(&abs_paths);
+                    let skipped = model.close_tabs_under_paths_if_clean(&abs_paths);
+                    if skipped > 0 {
+                        model.toast(
+                            if model.settings.language.is_zh() {
+                                "部分文件在删除期间有未保存修改，已保留这些标签页"
+                            } else {
+                                "Some files were edited while deleting; their unsaved tabs were kept"
+                            },
+                            ToastKind::Warning,
+                        );
+                    }
                     model.settle_single_files_workspace();
                 }
                 if !deleted_items.is_empty() && !root.as_os_str().is_empty() {
@@ -583,7 +619,7 @@ impl JobQueue {
                 root,
                 history_kind,
                 label,
-                files,
+                mut files,
                 message,
                 ok,
                 refresh,
@@ -598,29 +634,65 @@ impl JobQueue {
                     },
                 );
                 if sync_open_buffers && !files.is_empty() {
-                    for snap in &files {
+                    let mut skipped_open = 0usize;
+                    files.retain(|snap| {
                         let canon = lazecode_core::settings::canonical(&snap.path);
-                        for project in &mut model.projects {
+                        let mut applied_open = false;
+                        let mut found_open = false;
+                        'search: for project in &mut model.projects {
                             for tab in &mut project.tabs {
                                 if let TabKind::File(file) = &mut tab.kind {
                                     if lazecode_core::settings::canonical(&file.doc.path) == canon {
-                                        // Unsaved edits are not on disk and are absent
-                                        // from `after_text`; replacing the buffer would
-                                        // destroy them silently (a later save then
-                                        // writes them away too). Leave such buffers alone.
-                                        if file.doc.dirty {
-                                            break;
-                                        }
-                                        if file.doc.text() != snap.after_text {
-                                            file.doc.replace_all_text(&snap.after_text);
+                                        found_open = true;
+                                        if snap.wrote_disk {
+                                            // Unsaved edits are not on disk and are absent
+                                            // from `after_text`; replacing the buffer would
+                                            // destroy them silently. Leave such buffers alone.
+                                            if file.doc.dirty || file.doc.read_only {
+                                                break 'search;
+                                            }
+                                            if file.doc.text() != snap.after_text
+                                                && !file.doc.replace_all_text(&snap.after_text)
+                                            {
+                                                break 'search;
+                                            }
                                             file.doc.mark_saved_at(file.doc.revision);
+                                            file.stamp_disk();
+                                        } else if !file.doc.read_only
+                                            && !file.doc.lossy
+                                            && file.doc.text() == snap.before_text
+                                            && file.doc.replace_all_text(&snap.after_text)
+                                        {
+                                            applied_open = true;
                                         }
-                                        file.stamp_disk();
-                                        break;
+                                        break 'search;
                                     }
                                 }
                             }
                         }
+                        if snap.wrote_disk {
+                            true
+                        } else {
+                            if !applied_open {
+                                let _ = found_open;
+                                skipped_open += 1;
+                            }
+                            applied_open
+                        }
+                    });
+                    if skipped_open > 0 {
+                        model.toast(
+                            if model.settings.language.is_zh() {
+                                format!(
+                                    "有 {skipped_open} 个已打开文件在异步替换期间被修改或关闭，已跳过缓冲更新"
+                                )
+                            } else {
+                                format!(
+                                    "{skipped_open} open buffer(s) changed or closed during edit and were skipped"
+                                )
+                            },
+                            ToastKind::Warning,
+                        );
                     }
                 }
                 if !files.is_empty() && !root.as_os_str().is_empty() {
@@ -979,11 +1051,40 @@ impl JobQueue {
                 {
                     match result {
                         Ok(()) => {
-                            project.detach_worktree(&name);
+                            let terminal_ids: Vec<u64> = project
+                                .worktrees
+                                .iter()
+                                .find(|wt| wt.name == name)
+                                .map(|worktree| {
+                                    worktree
+                                        .terminals
+                                        .iter()
+                                        .flat_map(|tab| tab.panes.iter())
+                                        .map(|pane| pane.id)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for id in terminal_ids {
+                                project.close_terminal(id);
+                                // `forget_terminal` covers every per-pane map and
+                                // the focus; hand-maintained subsets drift.
+                                runtime.forget_terminal(id);
+                            }
+                            let kept_dirty = project.detach_worktree_preserving_dirty(&name);
                             fallback = Some((
                                 project.active_root().to_path_buf(),
                                 project.log_query.clone(),
                             ));
+                            if kept_dirty {
+                                model.toast(
+                                    if model.settings.language.is_zh() {
+                                        "工作树已删除，但其中仍有未保存的编辑器修改，已保留相关标签页"
+                                    } else {
+                                        "The worktree was removed, but it had unsaved editor changes; its tabs were kept"
+                                    },
+                                    ToastKind::Warning,
+                                );
+                            }
                         }
                         Err(err) => {
                             model.toast(err, ToastKind::Error);

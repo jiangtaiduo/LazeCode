@@ -207,7 +207,7 @@ impl AppModel {
     /// Create a new file or folder on disk and record it in both Local History
     /// and the workspace Undo stack.
     pub fn create_path_recorded(&mut self, target: &Path, is_dir: bool) -> Result<(), String> {
-        if target.exists() {
+        if std::fs::symlink_metadata(target).is_ok() {
             return Err(if self.settings.language.is_zh() {
                 if is_dir {
                     "目录已存在".to_string()
@@ -290,7 +290,7 @@ impl AppModel {
         // Canonicalise the parent only: `canonicalize` on a renamed symlink
         // resolves the link target and would retarget the wrong path.
         let new_canon = canonical_after_rename(new_path);
-        self.retarget_path(&old_canon, &new_canon);
+        self.retarget_path_memory(&old_canon, &new_canon);
         if new_canon.is_file() {
             self.note_recent_file(new_canon.clone());
         }
@@ -332,10 +332,12 @@ impl AppModel {
                 lh_id,
                 WorkspaceActionKind::RenamePath {
                     old_path: old_canon,
-                    new_path: new_canon,
+                    new_path: new_canon.clone(),
                 },
             );
+            self.reload_tree_after_mutation(idx, Some(&new_canon));
         }
+        self.save_workspace();
         self.queue(Command::ReloadGit);
         Ok(())
     }
@@ -426,10 +428,18 @@ impl AppModel {
             if let Err(err) = moved {
                 // Mid-batch I/O failure: rename completed moves back in reverse
                 // order so the operation is all-or-nothing.
+                let mut rolled_back = false;
                 for done in completed.iter().rev() {
                     if lazecode_fs::rename_no_overwrite(&done.to, &done.from).is_ok() {
-                        self.retarget_path(&done.to, &done.from);
+                        self.retarget_path_memory(&done.to, &done.from);
+                        rolled_back = true;
                     }
+                }
+                if rolled_back {
+                    if let Some(idx) = proj_idx {
+                        self.reload_tree_after_mutation(idx, None);
+                    }
+                    self.save_workspace();
                 }
                 return Err(match err {
                     lazecode_fs::RenameError::TargetExists { .. } => {
@@ -444,7 +454,7 @@ impl AppModel {
             }
 
             let dst_canon = canonical_after_rename(&mv.to);
-            self.retarget_path(&mv.from, &dst_canon);
+            self.retarget_path_memory(&mv.from, &dst_canon);
             if let Some(store) = &store {
                 let old_rel = store.rel_path(&mv.from);
                 let new_rel = store.rel_path(&dst_canon);
@@ -496,6 +506,7 @@ impl AppModel {
         if let Some(idx) = proj_idx {
             self.reload_tree_after_mutation(idx, expand_dest.as_deref());
         }
+        self.save_workspace();
         self.queue(Command::ReloadGit);
         Ok(count)
     }
@@ -691,12 +702,11 @@ impl AppModel {
                 None
             };
             // `settle_single_files_workspace` may close the project that owned
-            // these paths, shifting every later index; resolve by root now.
-            let idx = if root.as_os_str().is_empty() {
-                proj_idx
-            } else {
-                self.index_of_git_root(&root).or(proj_idx)
-            };
+            // these paths, shifting every later index; resolve by root now,
+            // and never hijack a shifted real project when Single files closes.
+            let idx = (!root.as_os_str().is_empty())
+                .then(|| self.index_of_git_root(&root))
+                .flatten();
             if let Some(idx) = idx {
                 if let Some(project) = self.projects.get_mut(idx) {
                     project.op_history.push(
@@ -772,15 +782,33 @@ impl AppModel {
             });
         };
 
+        let summary = entry.summary(zh);
         let result = self.execute_workspace_undo(&mut entry, &mut trash_fn);
+        let Some(after_index) = self.history_project_index(&entry, index) else {
+            return match result {
+                Ok(_) => Ok(if zh {
+                    format!("已撤销：{summary}")
+                } else {
+                    format!("Undid: {summary}")
+                }),
+                Err(err) => Err(err),
+            };
+        };
         if let Err(err) = result {
-            self.projects[index].op_history.push_undo_restored(entry);
+            self.projects[after_index]
+                .op_history
+                .push_undo_restored(entry);
+            // A multi-step move/copy can fail after renaming earlier paths;
+            // reconcile tree/workspace/git state even though undo returned Err.
+            self.reload_tree_after_mutation(after_index, None);
+            self.save_workspace();
+            self.queue(Command::ReloadGit);
             return Err(err);
         }
 
-        let summary = entry.summary(zh);
-        self.projects[index].op_history.push_redo(entry);
-        self.reload_tree_after_mutation(index, None);
+        self.projects[after_index].op_history.push_redo(entry);
+        self.reload_tree_after_mutation(after_index, None);
+        self.save_workspace();
         self.queue(Command::ReloadGit);
         Ok(if zh {
             format!("已撤销：{summary}")
@@ -813,21 +841,66 @@ impl AppModel {
             });
         };
 
+        let summary = entry.summary(zh);
         let result = self.execute_workspace_redo(&mut entry, &mut trash_fn);
+        let Some(after_index) = self.history_project_index(&entry, index) else {
+            return match result {
+                Ok(_) => Ok(if zh {
+                    format!("已重做：{summary}")
+                } else {
+                    format!("Redid: {summary}")
+                }),
+                Err(err) => Err(err),
+            };
+        };
         if let Err(err) = result {
-            self.projects[index].op_history.push_redo(entry);
+            self.projects[after_index].op_history.push_redo(entry);
+            // Redo can also partially apply a multi-step move before failing.
+            self.reload_tree_after_mutation(after_index, None);
+            self.save_workspace();
+            self.queue(Command::ReloadGit);
             return Err(err);
         }
 
-        let summary = entry.summary(zh);
-        self.projects[index].op_history.push_undo_restored(entry);
-        self.reload_tree_after_mutation(index, None);
+        self.projects[after_index]
+            .op_history
+            .push_undo_restored(entry);
+        self.reload_tree_after_mutation(after_index, None);
+        self.save_workspace();
         self.queue(Command::ReloadGit);
         Ok(if zh {
             format!("已重做：{summary}")
         } else {
             format!("Redid: {summary}")
         })
+    }
+
+    /// Resolve the project that owns a history entry after an operation may
+    /// have closed/moved the Single files workspace.
+    fn history_project_index(
+        &self,
+        entry: &WorkspaceOperationEntry,
+        fallback: usize,
+    ) -> Option<usize> {
+        if !entry.root.as_os_str().is_empty() {
+            return self.projects.iter().position(|project| {
+                project.root == entry.root
+                    || project
+                        .worktrees
+                        .iter()
+                        .any(|worktree| worktree.path == entry.root)
+            });
+        }
+        if self
+            .projects
+            .get(fallback)
+            .is_some_and(|project| project.is_single_file)
+        {
+            return Some(fallback);
+        }
+        self.projects
+            .iter()
+            .position(|project| project.is_single_file)
     }
 
     fn execute_workspace_undo(
@@ -847,7 +920,7 @@ impl AppModel {
                 is_dir,
                 captured_files,
             } => {
-                if path.exists() {
+                if std::fs::symlink_metadata(&*path).is_ok() {
                     let s = store
                         .as_ref()
                         .cloned()
@@ -882,7 +955,7 @@ impl AppModel {
                     }
                     lazecode_fs::RenameError::Io(io) => io.to_string(),
                 })?;
-                self.retarget_path(new_path, old_path);
+                self.retarget_path_memory(new_path, old_path);
                 if let Some(st) = &store {
                     history_changes.push(PendingHistoryChange {
                         rel_path: st.rel_path(old_path),
@@ -905,7 +978,7 @@ impl AppModel {
                         }
                         lazecode_fs::RenameError::Io(io) => io.to_string(),
                     })?;
-                    self.retarget_path(&mv.to, &mv.from);
+                    self.retarget_path_memory(&mv.to, &mv.from);
                     if let Some(st) = &store {
                         history_changes.push(PendingHistoryChange {
                             rel_path: st.rel_path(&mv.from),
@@ -921,7 +994,7 @@ impl AppModel {
             WorkspaceActionKind::CopyPaths { copies } => {
                 let mut trashed = Vec::new();
                 for cp in copies.iter().rev() {
-                    if cp.dest.exists() {
+                    if std::fs::symlink_metadata(&cp.dest).is_ok() {
                         if let Some(st) = &store {
                             history_changes
                                 .extend(st.collect_tree_changes(&cp.dest, true, &dirty_map));
@@ -934,8 +1007,10 @@ impl AppModel {
             }
             WorkspaceActionKind::DeletePaths { items } => {
                 // Pre-flight: do not overwrite files created later at the same path.
+                // `symlink_metadata` also catches a dangling symlink, which
+                // `Path::exists` would miss and rename-over would destroy.
                 for item in items.iter() {
-                    if item.abs_path.exists() {
+                    if std::fs::symlink_metadata(&item.abs_path).is_ok() {
                         return Err(if self.settings.language.is_zh() {
                             format!("无法恢复，目标已存在：{}", item.abs_path.display())
                         } else {
@@ -956,11 +1031,16 @@ impl AppModel {
                     .local_history_id
                     .zip(store.as_ref())
                     .and_then(|(lh_id, st)| st.entry_by_id(lh_id));
+                let mut truncated_dir: Option<&Path> = None;
                 let mut unrecoverable: Vec<&Path> = Vec::new();
                 for item in items.iter() {
                     for sub in &item.entries {
                         if sub.is_dir || sub.bytes.is_some() || sub.link_target.is_some() {
                             continue;
+                        }
+                        if sub.rel_path.is_empty() && sub.abs_path == item.abs_path {
+                            truncated_dir = Some(&item.abs_path);
+                            break;
                         }
                         let has_blob = record.as_ref().is_some_and(|record| {
                             record
@@ -977,6 +1057,21 @@ impl AppModel {
                             unrecoverable.push(&sub.abs_path);
                         }
                     }
+                }
+                if let Some(dir) = truncated_dir {
+                    return Err(if self.settings.language.is_zh() {
+                        format!(
+                            "无法撤销删除：{} 的快照不完整（超过 {} 项上限或存在不可读条目）",
+                            dir.display(),
+                            crate::local_history::MAX_DIR_CAPTURE_FILES
+                        )
+                    } else {
+                        format!(
+                            "Cannot undo the delete: snapshot for {} is incomplete (exceeded the {}-item limit or contained an unreadable entry)",
+                            dir.display(),
+                            crate::local_history::MAX_DIR_CAPTURE_FILES
+                        )
+                    });
                 }
                 if !unrecoverable.is_empty() {
                     let names: Vec<String> = unrecoverable
@@ -1011,36 +1106,60 @@ impl AppModel {
                     });
                 }
                 let mut tabs_to_reopen: Vec<(PathBuf, usize, usize)> = Vec::new();
-                for item in items.iter() {
-                    if item.is_dir && item.entries.is_empty() {
-                        std::fs::create_dir_all(&item.abs_path).map_err(|e| e.to_string())?;
-                    }
-                    for sub in &item.entries {
-                        if sub.is_dir {
-                            std::fs::create_dir_all(&sub.abs_path).map_err(|e| e.to_string())?;
-                            continue;
+                let mut history_added = Vec::new();
+                let mut created: Vec<(PathBuf, bool)> = Vec::new();
+                let restore_result: Result<(), String> = (|| {
+                    for item in items.iter() {
+                        if item.is_dir && item.entries.is_empty() {
+                            std::fs::create_dir_all(&item.abs_path).map_err(|e| e.to_string())?;
+                            created.push((item.abs_path.clone(), true));
                         }
-                        if let Some(target) = &sub.link_target {
-                            if let Some(parent) = sub.abs_path.parent() {
-                                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        for sub in &item.entries {
+                            if sub.is_dir {
+                                let existed = std::fs::symlink_metadata(&sub.abs_path).is_ok();
+                                std::fs::create_dir_all(&sub.abs_path)
+                                    .map_err(|e| e.to_string())?;
+                                if !existed {
+                                    created.push((sub.abs_path.clone(), true));
+                                }
+                                continue;
                             }
-                            create_symlink(target, &sub.abs_path).map_err(|e| e.to_string())?;
-                            continue;
-                        }
-                        let bytes = sub.bytes.clone().or_else(|| {
-                            let change = record
-                                .as_ref()?
-                                .changes
-                                .iter()
-                                .find(|c| c.rel_path == sub.rel_path)?;
-                            store.as_ref()?.read_blob_bytes(&change.before)
-                        });
-                        if let Some(bytes) = bytes {
+                            if let Some(target) = &sub.link_target {
+                                if let Some(parent) = sub.abs_path.parent() {
+                                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                                }
+                                create_symlink(target, &sub.abs_path).map_err(|e| e.to_string())?;
+                                created.push((sub.abs_path.clone(), false));
+                                continue;
+                            }
+                            let bytes = sub.bytes.clone().or_else(|| {
+                                let change = record
+                                    .as_ref()?
+                                    .changes
+                                    .iter()
+                                    .find(|c| c.rel_path == sub.rel_path)?;
+                                store.as_ref()?.read_blob_bytes(&change.before)
+                            });
+                            let Some(bytes) = bytes else {
+                                let zh = self.settings.language.is_zh();
+                                return Err(if zh {
+                                    format!(
+                                        "无法恢复 {}：快照内容缺失或已损坏",
+                                        sub.abs_path.display()
+                                    )
+                                } else {
+                                    format!(
+                                        "Cannot restore {}: snapshot content is missing or corrupted",
+                                        sub.abs_path.display()
+                                    )
+                                });
+                            };
                             if let Some(parent) = sub.abs_path.parent() {
                                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                             }
                             lazecode_fs::file::write_atomic(&sub.abs_path, &bytes)
                                 .map_err(|e| e.to_string())?;
+                            created.push((sub.abs_path.clone(), false));
                             if sub.was_open_tab {
                                 tabs_to_reopen.push((
                                     sub.abs_path.clone(),
@@ -1049,7 +1168,7 @@ impl AppModel {
                                 ));
                             }
                             if store.is_some() {
-                                history_changes.push(PendingHistoryChange::for_bytes(
+                                history_added.push(PendingHistoryChange::for_bytes(
                                     sub.rel_path.clone(),
                                     None,
                                     None,
@@ -1058,7 +1177,19 @@ impl AppModel {
                             }
                         }
                     }
+                    Ok(())
+                })();
+                if let Err(err) = restore_result {
+                    for (path, is_dir) in created.into_iter().rev() {
+                        if is_dir {
+                            let _ = std::fs::remove_dir(&path);
+                        } else {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                    return Err(err);
                 }
+                history_changes.extend(history_added);
                 if let Some(idx) = self.project_index_for_path(
                     items.first().map(|i| i.abs_path.as_path()).unwrap_or(&root),
                 ) {
@@ -1120,7 +1251,7 @@ impl AppModel {
                 is_dir,
                 captured_files,
             } => {
-                if path.exists() {
+                if std::fs::symlink_metadata(&*path).is_ok() {
                     return Err(format!("Path already exists: {}", path.display()));
                 }
                 if captured_files.is_empty() {
@@ -1178,7 +1309,7 @@ impl AppModel {
                     }
                     lazecode_fs::RenameError::Io(io) => io.to_string(),
                 })?;
-                self.retarget_path(old_path, new_path);
+                self.retarget_path_memory(old_path, new_path);
             }
             WorkspaceActionKind::MovePaths { moves } => {
                 for mv in moves.iter() {
@@ -1191,16 +1322,16 @@ impl AppModel {
                         }
                         lazecode_fs::RenameError::Io(io) => io.to_string(),
                     })?;
-                    self.retarget_path(&mv.from, &mv.to);
+                    self.retarget_path_memory(&mv.from, &mv.to);
                 }
             }
             WorkspaceActionKind::CopyPaths { copies } => {
                 let dirty_map = self.dirty_bytes_by_path();
                 for cp in copies.iter() {
-                    if cp.dest.exists() {
+                    if std::fs::symlink_metadata(&cp.dest).is_ok() {
                         return Err(format!("Target already exists: {}", cp.dest.display()));
                     }
-                    if cp.source.exists() {
+                    if std::fs::symlink_metadata(&cp.source).is_ok() {
                         copy_recursive(&cp.source, &cp.dest, &dirty_map)
                             .map_err(|e| e.to_string())?;
                     }
@@ -1209,7 +1340,7 @@ impl AppModel {
             WorkspaceActionKind::DeletePaths { items } => {
                 let mut trashed = Vec::new();
                 for item in items.iter() {
-                    if item.abs_path.exists() {
+                    if std::fs::symlink_metadata(&item.abs_path).is_ok() {
                         if let Some(st) = &store {
                             history_changes.extend(st.collect_tree_changes(
                                 &item.abs_path,
@@ -1248,6 +1379,29 @@ impl AppModel {
         store: Option<&LocalHistoryStore>,
         history_changes: &mut Vec<PendingHistoryChange>,
     ) -> Result<(), String> {
+        #[derive(Clone, Copy)]
+        enum SnapTarget {
+            Open { project: usize, tab: usize },
+            Closed,
+        }
+        enum DiskBefore {
+            NotNeeded,
+            Missing,
+            Bytes(Vec<u8>),
+        }
+        struct Plan<'a> {
+            snap: &'a MultiFileEditSnapshot,
+            target: SnapTarget,
+            target_text: &'a String,
+            prev_text: &'a String,
+            current_text: String,
+            was_dirty: bool,
+            disk_before: DiskBefore,
+        }
+        let zh = self.settings.language.is_zh();
+        let mut plans: Vec<Plan<'_>> = Vec::with_capacity(files.len());
+
+        // Phase 1: validate every file before touching any buffer or disk.
         for snap in files {
             let target_text = if forward {
                 &snap.after_text
@@ -1260,19 +1414,26 @@ impl AppModel {
                 &snap.after_text
             };
             let target_canon = canonical(&snap.path);
-
-            let mut updated_open = false;
-            for project in &mut self.projects {
-                for tab in &mut project.tabs {
-                    if let TabKind::File(file) = &mut tab.kind {
+            let mut open = None;
+            let mut open_text = None;
+            let mut open_dirty = false;
+            'find: for (project_idx, project) in self.projects.iter().enumerate() {
+                for (tab_idx, tab) in project.tabs.iter().enumerate() {
+                    if let TabKind::File(file) = &tab.kind {
                         if canonical(&file.doc.path) == target_canon {
-                            // `prev_text` is the state this operation produced. If
-                            // the buffer has moved on (unsaved edits) or the file
-                            // changed underneath us, undoing would clobber work the
-                            // operation never touched.
+                            if file.doc.read_only {
+                                return Err(if zh {
+                                    format!("文件为只读，无法撤销：{}", snap.path.display())
+                                } else {
+                                    format!(
+                                        "File is read-only; cannot undo: {}",
+                                        snap.path.display()
+                                    )
+                                });
+                            }
                             let current = file.doc.text();
                             if current != *prev_text && current != *target_text {
-                                return Err(if self.settings.language.is_zh() {
+                                return Err(if zh {
                                     format!(
                                         "文件已在撤销后修改，已取消撤销：{}",
                                         snap.path.display()
@@ -1284,36 +1445,55 @@ impl AppModel {
                                     )
                                 });
                             }
-                            file.doc.replace_all_text(target_text);
-                            if snap.wrote_disk {
-                                let rev = file.doc.revision;
-                                lazecode_fs::file::write_text_file(
-                                    &file.doc.path,
-                                    target_text,
-                                    snap.encoding,
-                                    snap.eol,
-                                    snap.had_bom,
-                                )
-                                .map_err(|e| e.to_string())?;
-                                file.doc.mark_saved_at(rev);
-                                file.stamp_disk();
-                            }
-                            updated_open = true;
-                            break;
+                            open = Some(SnapTarget::Open {
+                                project: project_idx,
+                                tab: tab_idx,
+                            });
+                            open_dirty = file.doc.dirty;
+                            open_text = Some(current);
+                            break 'find;
                         }
                     }
                 }
-                if updated_open {
-                    break;
-                }
             }
-
-            if !updated_open {
-                // A snapshot that never wrote the file exists only as buffer
-                // text. With no tab to restore it there is nothing safe to do:
-                // writing would resurrect a closed/deleted file.
+            let current_text = if let Some(text) = open_text {
+                let target = open.expect("open target matches text");
+                let disk_before = if snap.wrote_disk {
+                    match std::fs::read(&snap.path) {
+                        Ok(bytes) => DiskBefore::Bytes(bytes),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            DiskBefore::Missing
+                        }
+                        Err(err) => {
+                            return Err(if zh {
+                                format!(
+                                    "无法预读文件，已取消操作：{}（{err}）",
+                                    snap.path.display()
+                                )
+                            } else {
+                                format!(
+                                    "Cannot read {} before applying the operation, cancelled: {err}",
+                                    snap.path.display()
+                                )
+                            });
+                        }
+                    }
+                } else {
+                    DiskBefore::NotNeeded
+                };
+                plans.push(Plan {
+                    snap,
+                    target,
+                    target_text,
+                    prev_text,
+                    current_text: text,
+                    was_dirty: open_dirty,
+                    disk_before,
+                });
+                continue;
+            } else {
                 if !snap.wrote_disk {
-                    return Err(if self.settings.language.is_zh() {
+                    return Err(if zh {
                         format!("无法撤销仅缓冲区编辑：文件未打开：{}", snap.path.display())
                     } else {
                         format!(
@@ -1322,28 +1502,35 @@ impl AppModel {
                         )
                     });
                 }
-                // The file was deleted after the operation: rewriting the
-                // snapshot would silently resurrect it.
-                if std::fs::symlink_metadata(&snap.path).is_err() {
-                    return Err(if self.settings.language.is_zh() {
-                        format!("文件已不存在，已取消撤销：{}", snap.path.display())
-                    } else {
-                        format!(
-                            "File no longer exists, undo cancelled: {}",
-                            snap.path.display()
-                        )
-                    });
+                match std::fs::symlink_metadata(&snap.path) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(if zh {
+                            format!("目标是符号链接，已取消撤销：{}", snap.path.display())
+                        } else {
+                            format!(
+                                "Target is a symlink, undo cancelled: {}",
+                                snap.path.display()
+                            )
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        return Err(if zh {
+                            format!("文件已不存在，已取消撤销：{}", snap.path.display())
+                        } else {
+                            format!(
+                                "File no longer exists, undo cancelled: {}",
+                                snap.path.display()
+                            )
+                        });
+                    }
                 }
-                // Same guard for files with no open tab: refuse to overwrite
-                // disk content the recorded operation never produced. Read
-                // through the encoding detector so non-UTF-8 files compare
-                // correctly instead of being treated as safe.
                 let current = lazecode_fs::file::read_text_file_with_limit(
                     &snap.path,
                     lazecode_fs::MAX_FORCE_FILE_BYTES,
                 )
                 .map_err(|err| {
-                    if self.settings.language.is_zh() {
+                    if zh {
                         format!("无法校验文件，已取消撤销：{}（{err}）", snap.path.display())
                     } else {
                         format!(
@@ -1353,7 +1540,7 @@ impl AppModel {
                     }
                 })?;
                 if current.text != *prev_text && current.text != *target_text {
-                    return Err(if self.settings.language.is_zh() {
+                    return Err(if zh {
                         format!("文件已在撤销后修改，已取消撤销：{}", snap.path.display())
                     } else {
                         format!(
@@ -1362,21 +1549,168 @@ impl AppModel {
                         )
                     });
                 }
-                lazecode_fs::file::write_text_file(
-                    &snap.path,
-                    target_text,
-                    snap.encoding,
-                    snap.eol,
-                    snap.had_bom,
+                current.text
+            };
+            plans.push(Plan {
+                snap,
+                target: SnapTarget::Closed,
+                target_text,
+                prev_text,
+                current_text,
+                was_dirty: false,
+                disk_before: DiskBefore::NotNeeded,
+            });
+        }
+
+        // Phase 2: apply, rolling back already-applied files if a later write
+        // fails. History entries are appended only for applied files.
+        let mut applied: Vec<usize> = Vec::with_capacity(plans.len());
+        for index in 0..plans.len() {
+            let plan = &plans[index];
+            let apply_result: Result<(), String> = match plan.target {
+                SnapTarget::Open { project, tab } => {
+                    match self
+                        .projects
+                        .get_mut(project)
+                        .and_then(|project| project.tabs.get_mut(tab))
+                    {
+                        None => Err("open tab disappeared during undo".to_string()),
+                        Some(tab) => match &mut tab.kind {
+                            TabKind::File(file) => {
+                                if file.doc.read_only {
+                                    Err("file became read-only during undo".to_string())
+                                } else if plan.snap.wrote_disk {
+                                    // Write the disk first: if it fails, the live buffer is
+                                    // still untouched and the rollback below has nothing to
+                                    // restore for this plan.
+                                    match lazecode_fs::file::write_text_file_preserving_link(
+                                        &file.doc.path,
+                                        plan.target_text,
+                                        plan.snap.encoding,
+                                        plan.snap.eol,
+                                        plan.snap.had_bom,
+                                    ) {
+                                        Ok(()) => {
+                                            if plan.current_text != *plan.target_text {
+                                                file.doc.replace_all_text(plan.target_text);
+                                            }
+                                            // Read revision *after* replace_all_text so the
+                                            // buffer is actually marked clean at the new rev.
+                                            file.doc.mark_saved_at(file.doc.revision);
+                                            file.stamp_disk();
+                                            Ok(())
+                                        }
+                                        Err(err) => Err(err.to_string()),
+                                    }
+                                } else {
+                                    if plan.current_text != *plan.target_text {
+                                        file.doc.replace_all_text(plan.target_text);
+                                    }
+                                    // Undoing a buffer-only edit leaves the disk untouched; if
+                                    // the restored text is what is actually on disk, the tab is
+                                    // clean again. Redo deliberately stays dirty.
+                                    if !forward {
+                                        if let Ok(disk) =
+                                            lazecode_fs::file::read_text_file_with_limit(
+                                                &file.doc.path,
+                                                lazecode_fs::MAX_FORCE_FILE_BYTES,
+                                            )
+                                        {
+                                            if disk.text == *plan.target_text {
+                                                file.doc.mark_saved_at(file.doc.revision);
+                                                file.stamp_disk();
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                }
+                            }
+                            _ => Err("tab is no longer a file during undo".to_string()),
+                        },
+                    }
+                }
+                SnapTarget::Closed => lazecode_fs::file::write_text_file(
+                    &plan.snap.path,
+                    plan.target_text,
+                    plan.snap.encoding,
+                    plan.snap.eol,
+                    plan.snap.had_bom,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|err| err.to_string()),
+            };
+            if let Err(err) = apply_result {
+                for applied_index in applied.iter().rev() {
+                    let done = &plans[*applied_index];
+                    match done.target {
+                        SnapTarget::Open { project, tab } => {
+                            if let Some(tab) = self
+                                .projects
+                                .get_mut(project)
+                                .and_then(|project| project.tabs.get_mut(tab))
+                            {
+                                if let TabKind::File(file) = &mut tab.kind {
+                                    if file.doc.text() != done.current_text {
+                                        file.doc.replace_all_text(&done.current_text);
+                                    }
+                                    let mut disk_restored = true;
+                                    if done.snap.wrote_disk {
+                                        match &done.disk_before {
+                                            DiskBefore::Bytes(bytes) => {
+                                                if lazecode_fs::file::write_bytes_file_preserving_link(
+                                                    &file.doc.path,
+                                                    bytes,
+                                                )
+                                                .is_err()
+                                                {
+                                                    disk_restored = false;
+                                                }
+                                            }
+                                            DiskBefore::Missing => {
+                                                if let Err(err) = std::fs::remove_file(&file.doc.path)
+                                                {
+                                                    if err.kind()
+                                                        != std::io::ErrorKind::NotFound
+                                                    {
+                                                        disk_restored = false;
+                                                    }
+                                                }
+                                            }
+                                            DiskBefore::NotNeeded => {}
+                                        }
+                                    }
+                                    if done.was_dirty || !disk_restored {
+                                        file.doc.dirty = true;
+                                    } else {
+                                        file.doc.mark_saved_at(file.doc.revision);
+                                        file.stamp_disk();
+                                    }
+                                }
+                            }
+                        }
+                        SnapTarget::Closed => {
+                            if done.snap.wrote_disk {
+                                let _ = lazecode_fs::file::write_text_file(
+                                    &done.snap.path,
+                                    &done.current_text,
+                                    done.snap.encoding,
+                                    done.snap.eol,
+                                    done.snap.had_bom,
+                                );
+                            }
+                        }
+                    }
+                }
+                return Err(err);
             }
+            applied.push(index);
+        }
+        for plan in &plans {
             if let Some(st) = store {
                 history_changes.push(PendingHistoryChange::for_bytes(
-                    st.rel_path(&snap.path),
+                    st.rel_path(&plan.snap.path),
                     None,
-                    Some(prev_text.as_bytes().to_vec()),
-                    Some(target_text.as_bytes().to_vec()),
+                    Some(plan.prev_text.as_bytes().to_vec()),
+                    Some(plan.target_text.as_bytes().to_vec()),
                 ));
             }
         }
@@ -1401,9 +1735,21 @@ impl AppModel {
     /// Close tabs matching or living under deleted `paths` WITHOUT pushing
     /// them to the closed-tab reopen stack (deleted files are restored via Undo Delete).
     pub fn close_tabs_under_paths(&mut self, paths: &[PathBuf]) {
+        self.close_tabs_under_paths_inner(paths, false);
+    }
+
+    /// Close tabs under `paths`, but keep dirty buffers open so asynchronous
+    /// destructive jobs cannot discard edits made after their snapshot.
+    /// Returns the number of dirty tabs that were retained.
+    pub fn close_tabs_under_paths_if_clean(&mut self, paths: &[PathBuf]) -> usize {
+        self.close_tabs_under_paths_inner(paths, true)
+    }
+
+    fn close_tabs_under_paths_inner(&mut self, paths: &[PathBuf], skip_dirty: bool) -> usize {
         if paths.is_empty() {
-            return;
+            return 0;
         }
+        let mut skipped = 0usize;
         for project in self.projects.iter_mut() {
             let mut closed: Vec<u64> = Vec::new();
             for path in paths {
@@ -1417,15 +1763,25 @@ impl AppModel {
                         // already in the trash.
                         let under = tab_canon.starts_with(&target);
                         if tab_canon == target || file.doc.path == *path || under {
+                            if skip_dirty && file.doc.dirty {
+                                skipped += 1;
+                                continue;
+                            }
                             closed.push(tab.id);
                         }
                     }
                 }
             }
+            closed.sort_unstable();
+            closed.dedup();
             for tab_id in closed {
+                // Both synchronous delete and async discard/delete remove the
+                // tab as part of a destructive operation (recoverable via
+                // Undo Delete / Local History), never via Cmd+Shift+T reopen.
                 project.remove_tab_without_history(tab_id);
             }
         }
+        skipped
     }
 }
 
@@ -1518,7 +1874,10 @@ fn push_deleted_file(
     });
 }
 
-fn capture_deleted_entries(
+/// Snapshot a file, symlink, or bounded directory tree prior to deletion.
+/// Symlinks are captured by link target without following; directories exceeding
+/// `MAX_DIR_CAPTURE_FILES` append a sentinel entry so undo refuses partial restores.
+pub fn capture_deleted_entries(
     store: &LocalHistoryStore,
     root_target: &Path,
     dirty_map: &HashMap<PathBuf, Vec<u8>>,
@@ -1530,7 +1889,7 @@ fn capture_deleted_entries(
     };
     let mut inline_total = 0usize;
 
-    if !meta.is_dir() {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         push_deleted_file(
             &mut out,
             &mut inline_total,
@@ -1542,28 +1901,48 @@ fn capture_deleted_entries(
         return out;
     }
 
+    out.push(DeletedEntrySnapshot {
+        abs_path: root_target.to_path_buf(),
+        rel_path: store.rel_path(root_target),
+        is_dir: true,
+        link_target: None,
+        bytes: None,
+        was_open_tab: false,
+        cursor_line: 0,
+        cursor_col: 0,
+    });
+    let max_entries = crate::local_history::MAX_DIR_CAPTURE_FILES;
+    let mut entry_count = 0usize;
+    // Any unreadable child means the snapshot cannot be restored completely;
+    // treat it like exceeding the entry budget and leave the sentinel so
+    // undo refuses a partial restore.
+    let mut incomplete = false;
     let mut dirs = vec![root_target.to_path_buf()];
     while let Some(dir) = dirs.pop() {
-        out.push(DeletedEntrySnapshot {
-            abs_path: dir.clone(),
-            rel_path: store.rel_path(&dir),
-            is_dir: true,
-            link_target: None,
-            bytes: None,
-            was_open_tab: false,
-            cursor_line: 0,
-            cursor_col: 0,
-        });
+        if incomplete {
+            break;
+        }
         let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
+            incomplete = true;
+            break;
         };
-        for entry in read.flatten() {
+        for entry in read {
+            let Ok(entry) = entry else {
+                incomplete = true;
+                break;
+            };
             let child = entry.path();
             if child.file_name().is_some_and(|n| n == ".git") {
                 continue;
             }
+            entry_count += 1;
+            if entry_count > max_entries {
+                incomplete = true;
+                break;
+            }
             let Ok(m) = std::fs::symlink_metadata(&child) else {
-                continue;
+                incomplete = true;
+                break;
             };
             if m.file_type().is_symlink() {
                 // Links are restore-only entries; never descend into them.
@@ -1576,6 +1955,16 @@ fn capture_deleted_entries(
                     open_tabs,
                 );
             } else if m.is_dir() {
+                out.push(DeletedEntrySnapshot {
+                    abs_path: child.clone(),
+                    rel_path: store.rel_path(&child),
+                    is_dir: true,
+                    link_target: None,
+                    bytes: None,
+                    was_open_tab: false,
+                    cursor_line: 0,
+                    cursor_col: 0,
+                });
                 dirs.push(child);
             } else {
                 push_deleted_file(
@@ -1588,6 +1977,20 @@ fn capture_deleted_entries(
                 );
             }
         }
+    }
+    if incomplete {
+        // Pre-flight undo looks for a snapshot for this sentinel path and
+        // refuses a partial restore.
+        out.push(DeletedEntrySnapshot {
+            abs_path: root_target.to_path_buf(),
+            rel_path: String::new(),
+            is_dir: false,
+            link_target: None,
+            bytes: None,
+            was_open_tab: false,
+            cursor_line: 0,
+            cursor_col: 0,
+        });
     }
     out
 }
@@ -1606,7 +2009,7 @@ fn unique_copy_target_reserved(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "copy".to_string());
     let is_dir = std::fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir());
-    let taken = |path: &Path| path.exists() || reserved.contains(path);
+    let taken = |path: &Path| std::fs::symlink_metadata(path).is_ok() || reserved.contains(path);
     let first = dest_dir.join(&raw_name);
     if !taken(&first) {
         return first;
@@ -1999,15 +2402,23 @@ mod tests {
             ],
         );
 
-        // Undo reverts both files atomically.
+        // Undo reverts both files atomically and leaves open disk-synced tabs clean.
         model.undo_workspace_operation().unwrap();
         assert_eq!(std::fs::read_to_string(&alpha).unwrap(), "fn main() {}\n");
         assert_eq!(std::fs::read_to_string(&closed).unwrap(), "let foo = 1;\n");
+        if let TabKind::File(file) = &model.projects[0].tabs[0].kind {
+            assert_eq!(file.doc.text(), "fn main() {}\n");
+            assert!(!file.doc.dirty, "undone disk-backed tab must be clean");
+        }
 
-        // Redo reapplies both files.
+        // Redo reapplies both files and keeps the open tab clean.
         model.redo_workspace_operation().unwrap();
         assert_eq!(std::fs::read_to_string(&alpha).unwrap(), "fn bar() {}\n");
         assert_eq!(std::fs::read_to_string(&closed).unwrap(), "let bar = 1;\n");
+        if let TabKind::File(file) = &model.projects[0].tabs[0].kind {
+            assert_eq!(file.doc.text(), "fn bar() {}\n");
+            assert!(!file.doc.dirty, "redone disk-backed tab must be clean");
+        }
 
         // Closing and reopening restores the closed tab at original cursor.
         let tab_id = model.projects[0].tabs[0].id;
@@ -2473,5 +2884,217 @@ mod tests {
         assert!(err.contains("closed.rs"), "unexpected error: {err}");
         assert!(!closed.exists(), "undo must not resurrect a deleted file");
         assert_eq!(model.projects[0].op_history.undo.len(), 1);
+    }
+
+    #[test]
+    fn undo_rollback_restores_dirty_buffer_and_prior_disk_bytes() {
+        let (_cfg, proj, mut model) = test_model("undo-rollback-dirty");
+        let root = canonical(proj.path());
+        let first = root.join("first.rs");
+        let missing_dir = root.join("sub");
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        let second = missing_dir.join("second.rs");
+        std::fs::write(&first, "after\n").unwrap();
+        std::fs::write(&second, "after2\n").unwrap();
+        let first_tab = model.open_file_in(0, first.clone()).unwrap();
+        model.open_file_in(0, second.clone()).unwrap();
+
+        // The open first buffer is dirty and already holds the undo target while
+        // disk still holds the operation's output. Rollback must restore both.
+        if let TabKind::File(file) = &mut model.projects[0].tab_mut_by_id(first_tab).unwrap().kind {
+            file.doc.replace_all_text("before\n");
+            file.doc.dirty = true;
+        }
+        std::fs::remove_dir_all(&missing_dir).unwrap();
+
+        model.record_multi_file_edit(
+            &root,
+            HistoryActionKind::LspRename,
+            "rename".into(),
+            vec![
+                MultiFileEditSnapshot {
+                    path: first.clone(),
+                    before_text: "before\n".into(),
+                    after_text: "after\n".into(),
+                    wrote_disk: true,
+                    encoding: None,
+                    eol: lazecode_fs::Eol::Lf,
+                    had_bom: false,
+                },
+                MultiFileEditSnapshot {
+                    path: second.clone(),
+                    before_text: "before2\n".into(),
+                    after_text: "after2\n".into(),
+                    wrote_disk: true,
+                    encoding: None,
+                    eol: lazecode_fs::Eol::Lf,
+                    had_bom: false,
+                },
+            ],
+        );
+
+        assert!(model.undo_workspace_operation().is_err());
+        if let TabKind::File(file) = &model.projects[0].tab_by_id(first_tab).unwrap().kind {
+            assert_eq!(file.doc.text(), "before\n");
+            assert!(
+                file.doc.dirty,
+                "dirty buffer must stay dirty after rollback"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&first).unwrap(),
+            "after\n",
+            "rollback must restore the file's prior disk bytes, not the buffer"
+        );
+    }
+
+    #[test]
+    fn undo_rollback_keeps_clean_state_for_saved_buffer_only_edit() {
+        let (_cfg, proj, mut model) = test_model("undo-rollback-clean");
+        let root = canonical(proj.path());
+        let first = root.join("first.rs");
+        let missing_dir = root.join("sub");
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        let second = missing_dir.join("second.rs");
+        std::fs::write(&first, "after\n").unwrap();
+        std::fs::write(&second, "after2\n").unwrap();
+
+        let first_tab = model.open_file_in(0, first.clone()).unwrap();
+        model.open_file_in(0, second.clone()).unwrap();
+        // Remove the second file's parent directory so Phase 1 open check succeeds
+        // while Phase 2 disk write for `second.rs` fails and triggers rollback.
+        std::fs::remove_dir_all(&missing_dir).unwrap();
+
+        model.record_multi_file_edit(
+            &root,
+            HistoryActionKind::LspRename,
+            "rename".into(),
+            vec![
+                MultiFileEditSnapshot {
+                    path: first.clone(),
+                    before_text: "before\n".into(),
+                    after_text: "after\n".into(),
+                    wrote_disk: false,
+                    encoding: None,
+                    eol: lazecode_fs::Eol::Lf,
+                    had_bom: false,
+                },
+                MultiFileEditSnapshot {
+                    path: second.clone(),
+                    before_text: "before2\n".into(),
+                    after_text: "after2\n".into(),
+                    wrote_disk: true,
+                    encoding: None,
+                    eol: lazecode_fs::Eol::Lf,
+                    had_bom: false,
+                },
+            ],
+        );
+
+        assert!(model.undo_workspace_operation().is_err());
+        if let TabKind::File(file) = &model.projects[0].tab_by_id(first_tab).unwrap().kind {
+            assert_eq!(file.doc.text(), "after\n");
+            assert!(
+                !file.doc.dirty,
+                "rolled-back clean buffer-only tab must stay clean"
+            );
+        }
+    }
+
+    #[test]
+    fn undo_delete_reports_item_limit_for_oversized_directory() {
+        let (_cfg, proj, mut model) = test_model("delete-limit-msg");
+        let root = canonical(proj.path());
+        let big_dir = root.join("many");
+        std::fs::create_dir_all(&big_dir).unwrap();
+        for idx in 0..260 {
+            std::fs::write(big_dir.join(format!("f{idx}.txt")), "x\n").unwrap();
+        }
+        let (_, failed) = model.delete_paths_with_mover(std::slice::from_ref(&big_dir), |path| {
+            std::fs::remove_dir_all(path).map_err(|e| e.to_string())
+        });
+        assert!(failed.is_empty());
+
+        let err = model.undo_workspace_operation().unwrap_err();
+        assert!(err.contains("250"), "expected 250-item limit error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_refuses_to_follow_closed_symlink() {
+        let (_cfg, proj, mut model) = test_model("undo-closed-symlink");
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "after\n").unwrap();
+
+        let root = canonical(proj.path());
+        let link = root.join("closed.rs");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        model.record_multi_file_edit(
+            &root,
+            HistoryActionKind::ReplaceInFiles,
+            "replace".into(),
+            vec![MultiFileEditSnapshot {
+                path: link.clone(),
+                before_text: "before\n".into(),
+                after_text: "after\n".into(),
+                wrote_disk: true,
+                encoding: None,
+                eol: lazecode_fs::Eol::Lf,
+                had_bom: false,
+            }],
+        );
+
+        let err = model.undo_workspace_operation().unwrap_err();
+        assert!(
+            err.contains("closed.rs"),
+            "closed symlink must be rejected cleanly: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "after\n");
+    }
+
+    #[test]
+    fn async_close_skips_dirty_tabs_and_records_no_reopen_entry() {
+        let (_cfg, proj, mut model) = test_model("async-close-history");
+        let root = canonical(proj.path());
+        let alpha = root.join("alpha.rs");
+        let tab_id = model.projects[0].tabs[0].id;
+        if let TabKind::File(file) = &mut model.projects[0].tabs[0].kind {
+            file.doc.insert_char('!');
+        }
+        assert_eq!(
+            model.close_tabs_under_paths_if_clean(std::slice::from_ref(&alpha)),
+            1
+        );
+        assert!(model.projects[0].tab_by_id(tab_id).is_some());
+        if let TabKind::File(file) = &mut model.projects[0].tab_mut_by_id(tab_id).unwrap().kind {
+            file.doc.dirty = false;
+        }
+        assert_eq!(
+            model.close_tabs_under_paths_if_clean(std::slice::from_ref(&alpha)),
+            0
+        );
+        assert!(model.projects[0].tab_by_id(tab_id).is_none());
+        assert!(
+            model.projects[0].closed_tabs.is_empty(),
+            "discarded/deleted tabs must not enter Cmd+Shift+T reopen history"
+        );
+    }
+
+    #[test]
+    fn ensure_tree_path_refreshes_file_to_directory_kind_change() {
+        let (_cfg, proj, mut model) = test_model("locate-kind-change");
+        let root = canonical(proj.path());
+        let path = root.join("alpha.rs");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("nested.rs"), "fn nested() {}\n").unwrap();
+        let rel = Path::new("alpha.rs").join("nested.rs");
+        assert!(model.projects[0].ensure_tree_path(&rel, &model.settings.ignored_patterns));
+        let tree = &mut model.projects[0].active_worktree_mut().tree;
+        assert!(lazecode_fs::tree::find_mut(tree, Path::new("alpha.rs"))
+            .is_some_and(|node| node.kind == lazecode_fs::tree::NodeKind::Folder));
+        assert!(lazecode_fs::tree::find_mut(tree, &rel)
+            .is_some_and(|node| node.kind == lazecode_fs::tree::NodeKind::File));
     }
 }

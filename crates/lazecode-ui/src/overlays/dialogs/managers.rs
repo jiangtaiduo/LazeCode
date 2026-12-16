@@ -894,22 +894,21 @@ pub(super) fn draw_clone_repo_dialog(
                 "URL and target path cannot be empty".into()
             });
         } else {
-            let dest_path = std::path::PathBuf::from(&d);
-            match lazecode_git::clone(&u, &dest_path) {
-                Ok(_) => {
-                    model.toast(
-                        if zh {
-                            "克隆完成，正在打开项目…".to_string()
-                        } else {
-                            "Repository cloned, opening project…".to_string()
-                        },
-                        ToastKind::Info,
-                    );
-                    model.queue(Command::OpenProject(dest_path));
-                    *close = true;
-                }
-                Err(e) => *error = Some(e.to_string()),
-            }
+            // Cloning performs network I/O; run it on the job queue so the UI
+            // stays responsive. The completion handler opens the new project.
+            model.queue(Command::CloneRepository {
+                url: u,
+                dest: std::path::PathBuf::from(&d),
+            });
+            model.toast(
+                if zh {
+                    "正在克隆仓库…".to_string()
+                } else {
+                    "Cloning repository…".to_string()
+                },
+                ToastKind::Info,
+            );
+            *close = true;
         }
     }
 }

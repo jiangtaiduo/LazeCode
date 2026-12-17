@@ -1686,7 +1686,7 @@ pub(super) fn draw_git_log(
                 );
 
                 // 4. Date column
-                let date_str = format_commit_datetime(commit.time);
+                let date_str = format_commit_datetime(commit.time, model.settings.language.is_zh());
                 ui.painter().text(
                     Pos2::new(row.right() - 10.0, row.center().y),
                     Align2::RIGHT_CENTER,

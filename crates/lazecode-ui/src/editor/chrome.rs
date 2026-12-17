@@ -12,12 +12,21 @@ pub(super) fn draw_tabbar(
 ) {
     let p = theme.palette;
     let r = theme.style.island_radius;
+    let inner_bounds = if r > 0 {
+        Rect::from_min_max(
+            Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
+            Pos2::new(rect.right() - 1.0, rect.bottom()),
+        )
+    } else {
+        rect
+    };
+    let r_in = r.saturating_sub(1);
     if r > 0 {
         ui.painter().rect_filled(
-            rect,
+            inner_bounds,
             egui::CornerRadius {
-                nw: r,
-                ne: r,
+                nw: r_in,
+                ne: r_in,
                 sw: 0,
                 se: 0,
             },
@@ -27,7 +36,7 @@ pub(super) fn draw_tabbar(
         ui.painter().rect_filled(rect, 0.0, p.tabstrip);
     }
     ui.painter().hline(
-        rect.x_range(),
+        inner_bounds.x_range(),
         rect.bottom() - 0.5,
         Stroke::new(1.0, p.border_soft),
     );
@@ -70,7 +79,15 @@ pub(super) fn draw_tabbar(
     let mut close: Option<u64> = None;
     let mut tab_rects: Vec<(u64, Rect)> = Vec::with_capacity(tabs.len());
     let mut drag_reorder: Option<(u64, usize)> = None;
-    crate::app_ui::region(ui, rect, "editor-tabbar-scroll-region", |ui| {
+    let scroll_bounds = if r > 0 {
+        Rect::from_min_max(
+            Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
+            Pos2::new(rect.right() - 1.0, rect.bottom() - 1.0),
+        )
+    } else {
+        rect
+    };
+    crate::app_ui::region(ui, scroll_bounds, "editor-tabbar-scroll-region", |ui| {
         ui.style_mut().always_scroll_the_only_direction = true;
         egui::ScrollArea::horizontal()
             .id_salt(("editor-tabs-scroll", index))
@@ -94,17 +111,19 @@ pub(super) fn draw_tabbar(
                         tab_width(title, extra) + 1.0
                     })
                     .sum();
-                let bar_width = total_width.max(rect.width());
-                let (canvas_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(bar_width, rect.height()), Sense::hover());
+                let bar_width = total_width.max(scroll_bounds.width());
+                let (canvas_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(bar_width, scroll_bounds.height()),
+                    Sense::hover(),
+                );
                 let mut x = canvas_rect.left();
                 for (id, title, path, dirty, badge, deleted) in &tabs {
                     let badge_w = badge.as_deref().map(badge_width).unwrap_or(0.0);
                     let extra = if badge.is_some() { badge_w + 6.0 } else { 0.0 };
                     let width = tab_width(title, extra);
                     let tab_rect = Rect::from_min_size(
-                        Pos2::new(x, canvas_rect.top()),
-                        Vec2::new(width, canvas_rect.height()),
+                        Pos2::new(x, rect.top()),
+                        Vec2::new(width, rect.height()),
                     );
                     tab_rects.push((*id, tab_rect));
                     // Only reveal the newly switched/opened active tab once so
@@ -162,12 +181,25 @@ pub(super) fn draw_tabbar(
                                 pill.top() + 0.8,
                                 Stroke::new(1.0, p.rim_highlight),
                             );
-                        } else if response.hovered() || close_response.hovered() {
-                            ui.painter().rect_filled(pill, cr, p.hover);
+                        } else {
+                            let ht = crate::widgets::hover_t(
+                                ui,
+                                ui.scope_id().with(("tab-hov", *id)),
+                                response.hovered() || close_response.hovered(),
+                            );
+                            if ht > 0.01 {
+                                ui.painter()
+                                    .rect_filled(pill, cr, p.hover.gamma_multiply(ht));
+                            }
                         }
                     } else if is_active {
-                        ui.painter()
-                            .rect_filled(tab_rect, egui::CornerRadius::ZERO, p.editor);
+                        crate::widgets::paint_island_top_clipped_rect(
+                            ui.painter(),
+                            tab_rect,
+                            scroll_bounds,
+                            r_in,
+                            p.editor,
+                        );
                         // Active tab accent underline
                         let bar_inset = if theme.scheme == lazecode_core::UiScheme::InkSanctuary {
                             10.0
@@ -176,16 +208,26 @@ pub(super) fn draw_tabbar(
                         };
                         ui.painter().rect_filled(
                             Rect::from_min_max(
-                                Pos2::new(tab_rect.left() + bar_inset, tab_rect.bottom() - 2.0),
-                                Pos2::new(tab_rect.right() - bar_inset, tab_rect.bottom()),
+                                Pos2::new(tab_rect.left() + bar_inset, rect.bottom() - 2.0),
+                                Pos2::new(tab_rect.right() - bar_inset, rect.bottom()),
                             ),
                             egui::CornerRadius::ZERO,
                             p.accent,
                         );
                     } else {
-                        if response.hovered() || close_response.hovered() {
-                            ui.painter()
-                                .rect_filled(tab_rect, egui::CornerRadius::ZERO, p.hover);
+                        let ht = crate::widgets::hover_t(
+                            ui,
+                            ui.scope_id().with(("tab-hov", *id)),
+                            response.hovered() || close_response.hovered(),
+                        );
+                        if ht > 0.01 {
+                            crate::widgets::paint_island_top_clipped_rect(
+                                ui.painter(),
+                                tab_rect,
+                                scroll_bounds,
+                                r_in,
+                                p.hover.gamma_multiply(ht),
+                            );
                         }
                         if !theme.dark {
                             ui.painter().vline(
@@ -363,8 +405,13 @@ pub(super) fn draw_crumbs(
     if theme.style.island_radius == 0 {
         ui.painter().rect_filled(rect, 0.0, p.editor);
     }
+    let line_x = if theme.style.island_radius > 0 {
+        (rect.left() + 1.0)..=(rect.right() - 1.0)
+    } else {
+        rect.left()..=rect.right()
+    };
     ui.painter().hline(
-        rect.x_range(),
+        line_x,
         rect.bottom() - 0.5,
         Stroke::new(1.0, p.border_soft),
     );
@@ -409,22 +456,25 @@ pub(super) fn draw_crumbs(
             ui.scope_id().with(("crumb", tab_id, part_index)),
             Sense::click(),
         );
-        if seg_resp.hovered() {
-            ui.painter()
-                .rect_filled(seg_rect, egui::CornerRadius::same(4), p.hover);
+        let seg_ht = crate::widgets::hover_t(
+            ui,
+            ui.scope_id().with(("crumb-hov", tab_id, part_index)),
+            seg_resp.hovered(),
+        );
+        if seg_ht > 0.01 {
+            ui.painter().rect_filled(
+                seg_rect,
+                egui::CornerRadius::same(4),
+                p.hover.gamma_multiply(seg_ht),
+            );
         }
+        let base_fg = if last { p.text2 } else { p.text3 };
         ui.painter().text(
             seg_rect.center(),
             Align2::CENTER_CENTER,
             *part,
             FontId::proportional(12.0),
-            if seg_resp.hovered() {
-                p.text
-            } else if last {
-                p.text2
-            } else {
-                p.text3
-            },
+            crate::widgets::mix_color(base_fg, p.text, seg_ht),
         );
         if seg_resp.clicked() {
             if last {
@@ -542,10 +592,19 @@ pub(super) fn draw_markdown_toolbar(
     tab_id: u64,
 ) {
     let p = theme.palette;
-    ui.painter().rect_filled(rect, 0.0, p.panel);
+    let r = theme.style.island_radius;
+    let bar_rect = if r > 0 {
+        Rect::from_min_max(
+            Pos2::new(rect.left() + 1.0, rect.top()),
+            Pos2::new(rect.right() - 1.0, rect.bottom()),
+        )
+    } else {
+        rect
+    };
+    ui.painter().rect_filled(bar_rect, 0.0, p.panel);
     ui.painter().hline(
-        rect.x_range(),
-        rect.bottom() - 0.5,
+        bar_rect.x_range(),
+        bar_rect.bottom() - 0.5,
         Stroke::new(1.0, p.border_soft),
     );
 
@@ -587,16 +646,40 @@ pub(super) fn draw_markdown_toolbar(
         Pos2::new(rect.right() - pill_w - 12.0, rect.center().y - pill_h * 0.5),
         Vec2::new(pill_w, pill_h),
     );
+    let r = theme.style.control_radius.min(6);
     ui.painter()
-        .rect_filled(pill_rect, egui::CornerRadius::same(4), p.panel);
+        .rect_filled(pill_rect, egui::CornerRadius::same(r), p.panel);
     ui.painter().rect_stroke(
         pill_rect,
-        egui::CornerRadius::same(4),
+        egui::CornerRadius::same(r),
         Stroke::new(1.0, p.border_soft),
         StrokeKind::Inside,
     );
 
     let btn_w = (pill_w - 4.0) / 3.0;
+    let active_idx = modes
+        .iter()
+        .position(|(m, _)| *m == cur_mode)
+        .unwrap_or(0) as f32;
+    let slide_idx = crate::motion::anim_value(
+        ui.ctx(),
+        ui.scope_id().with(("md-mode-slide", tab_id)),
+        active_idx,
+        crate::motion::INDICATOR_SECS,
+    );
+    let active_pill = Rect::from_min_size(
+        Pos2::new(
+            pill_rect.left() + 2.0 + slide_idx * btn_w,
+            pill_rect.top() + 2.0,
+        ),
+        Vec2::new(btn_w, pill_h - 4.0),
+    );
+    ui.painter().rect_filled(
+        active_pill,
+        egui::CornerRadius::same(r.saturating_sub(1).max(3)),
+        p.active,
+    );
+
     let mut change_mode = None;
     for (i, (m, label)) in modes.into_iter().enumerate() {
         let btn_rect = Rect::from_min_size(
@@ -607,20 +690,23 @@ pub(super) fn draw_markdown_toolbar(
             Vec2::new(btn_w, pill_h - 4.0),
         );
         let is_active = cur_mode == m;
-        let resp = ui.interact(btn_rect, ui.scope_id().with(("md-mode", i)), Sense::click());
-        if is_active {
-            ui.painter()
-                .rect_filled(btn_rect, egui::CornerRadius::same(3), p.active);
-        } else if resp.hovered() {
-            ui.painter()
-                .rect_filled(btn_rect, egui::CornerRadius::same(3), p.hover);
+        let id = ui.scope_id().with(("md-mode", i));
+        let resp = ui.interact(btn_rect, id, Sense::click());
+        let ht = crate::widgets::hover_t(ui, id.with("hov"), !is_active && resp.hovered());
+        if ht > 0.01 {
+            ui.painter().rect_filled(
+                btn_rect,
+                egui::CornerRadius::same(r.saturating_sub(1).max(3)),
+                p.hover.gamma_multiply(ht),
+            );
         }
+        let active_blend = (1.0 - (slide_idx - i as f32).abs()).clamp(0.0, 1.0);
         ui.painter().text(
             btn_rect.center(),
             Align2::CENTER_CENTER,
             label,
             FontId::proportional(11.5),
-            if is_active { p.text_bright } else { p.text2 },
+            crate::widgets::mix_color(p.text2, p.text_bright, active_blend),
         );
         if resp.clicked() {
             change_mode = Some(m);

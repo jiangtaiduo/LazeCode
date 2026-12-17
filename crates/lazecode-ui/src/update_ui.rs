@@ -720,7 +720,8 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         return;
     }
 
-    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
+    let open_t = crate::overlays::modal_open_t(ui, "update-modal");
+    crate::overlays::dialog_scrim_t(ui.painter(), screen, theme, open_t);
     let height = match &view {
         UpdateView::Available { .. } => 540.0,
         UpdateView::Failed { .. } => 420.0,
@@ -732,7 +733,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         | UpdateView::UpToDate { .. } => 340.0,
     };
     let rect = Rect::from_center_size(screen.center(), Vec2::new(600.0, height));
-    crate::overlays::frame(ui, rect, theme);
+    crate::overlays::frame_t(ui, rect, theme, open_t);
 
     let close = Rect::from_center_size(
         Pos2::new(rect.right() - 20.0, rect.top() + 20.0),

@@ -312,14 +312,39 @@ pub(super) fn appearance(
     let is_dark = model.settings.theme == ThemeMode::Dark;
 
     crate::app_ui::region(ui, body_rect, "settings-appearance-region", |ui| {
-        ScrollArea::vertical()
+        let scroll_id = ui.make_persistent_id("settings-appearance-offset");
+        let stored_offset = ui
+            .data(|data| data.get_temp::<f32>(scroll_id))
+            .unwrap_or(0.0);
+        let output = ScrollArea::vertical()
             .id_salt("settings-appearance-scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .vertical_scroll_offset(stored_offset)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let width = ui.available_width();
-                let skin_rows = ThemeSkin::ALL.len().div_ceil(3);
-                let total_h =
-                    24.0 + 2.0 * 96.0 + 18.0 + 42.0 + 26.0 + skin_rows as f32 * 86.0 + 180.0;
+                let width = (ui.available_width() - 10.0).max(160.0);
+                let scheme_cols = 2usize;
+                let scheme_rows = UiScheme::ALL.len().div_ceil(scheme_cols);
+                let scheme_gap = 10.0;
+                let scheme_card_h = 88.0;
+                let skin_cols = 4usize;
+                let skin_rows = ThemeSkin::ALL.len().div_ceil(skin_cols);
+                let skin_gap = 8.0;
+                let skin_card_h = 64.0;
+                // Mirrors the sequential `y` advances below (and a 12px bottom margin).
+                let total_h = 8.0
+                    + 14.0
+                    + scheme_rows as f32 * (scheme_card_h + scheme_gap)
+                    + 18.0
+                    + 38.0
+                    + 12.0
+                    + skin_rows as f32 * (skin_card_h + skin_gap)
+                    + 14.0
+                    + 40.0
+                    + 40.0
+                    + 34.0
+                    + 34.0
+                    + 20.0;
                 let (canvas, _) = ui.allocate_exact_size(Vec2::new(width, total_h), Sense::hover());
 
                 let mut y = canvas.top() + 8.0;
@@ -329,7 +354,7 @@ pub(super) fn appearance(
                     Pos2::new(canvas.left(), y),
                     Align2::LEFT_CENTER,
                     crate::tr!(model, "Interface style", "界面风格方案"),
-                    FontId::proportional(12.0),
+                    FontId::proportional(crate::theme::SMALL),
                     p.text2,
                 );
                 ui.painter().text(
@@ -340,15 +365,12 @@ pub(super) fn appearance(
                         "Switch layout architecture, materiality and interaction style.",
                         "自由切换布局骨架、面板材质与交互风格。"
                     ),
-                    FontId::proportional(10.5),
+                    FontId::proportional(11.5),
                     p.text3,
                 );
 
-                let scheme_gap = 10.0;
-                let scheme_cols = 2usize;
                 let scheme_card_w =
                     ((canvas.width() - 12.0 - scheme_gap) / scheme_cols as f32).max(180.0);
-                let scheme_card_h = 88.0;
                 let scheme_top = y + 14.0;
                 let mut chosen_scheme = None;
 
@@ -362,39 +384,39 @@ pub(super) fn appearance(
                         ),
                         Vec2::new(scheme_card_w, scheme_card_h),
                     );
-                    let resp = ui.interact(
-                        card,
-                        ui.scope_id().with(("ui-scheme-card", scheme.id())),
-                        Sense::click(),
-                    );
+                    let sid = ui.scope_id().with(("ui-scheme-card", scheme.id()));
+                    let resp = ui.interact(card, sid, Sense::click());
                     let active = scheme == current_scheme;
-                    let cr = CornerRadius::same(theme.style.control_radius);
-                    ui.painter().rect_filled(
-                        card,
-                        cr,
-                        if active {
-                            p.selected_row
-                        } else if resp.hovered() {
-                            p.hover
-                        } else {
-                            p.surface_card
-                        },
+                    let ht = crate::widgets::hover_t(
+                        ui,
+                        sid.with("hov"),
+                        !active && resp.hovered(),
                     );
+                    let cr = CornerRadius::same(theme.style.control_radius);
+                    let fill = if active {
+                        p.selected_row
+                    } else {
+                        crate::widgets::mix_color(p.surface_card, p.hover, ht)
+                    };
+                    ui.painter().rect_filled(card, cr, fill);
+                    let stroke_col = if active {
+                        p.accent
+                    } else {
+                        crate::widgets::mix_color(p.border, p.border_strong, ht)
+                    };
                     ui.painter().rect_stroke(
                         card,
                         cr,
-                        Stroke::new(
-                            if active { 1.5 } else { 1.0 },
-                            if active {
-                                p.accent
-                            } else if resp.hovered() {
-                                p.border_strong
-                            } else {
-                                p.border
-                            },
-                        ),
+                        Stroke::new(if active { 1.5 } else { 1.0 }, stroke_col),
                         StrokeKind::Inside,
                     );
+                    if card.width() > 16.0 {
+                        ui.painter().hline(
+                            (card.left() + 6.0)..=(card.right() - 6.0),
+                            card.top() + 1.0,
+                            Stroke::new(1.0, p.rim_highlight),
+                        );
+                    }
 
                     let thumb_w = 108.0;
                     let thumb_rect = Rect::from_min_size(
@@ -429,7 +451,7 @@ pub(super) fn appearance(
                         crate::skins::scheme_subtitle(scheme, zh),
                         0.0,
                         egui::TextFormat {
-                            font_id: FontId::proportional(10.5),
+                            font_id: FontId::proportional(11.0),
                             color: if active { p.text2 } else { p.text3 },
                             ..Default::default()
                         },
@@ -451,7 +473,6 @@ pub(super) fn appearance(
                     model.save_settings();
                 }
 
-                let scheme_rows = UiScheme::ALL.len().div_ceil(scheme_cols);
                 y = scheme_top + scheme_rows as f32 * (scheme_card_h + scheme_gap) + 18.0;
 
                 // 2. Theme mode (Dark / Light)
@@ -459,7 +480,7 @@ pub(super) fn appearance(
                     Pos2::new(canvas.left(), y),
                     Align2::LEFT_CENTER,
                     crate::tr!(model, "Theme", "明暗模式"),
-                    FontId::proportional(11.5),
+                    FontId::proportional(crate::theme::SMALL),
                     p.text2,
                 );
                 let dark_rect = Rect::from_min_size(
@@ -501,13 +522,13 @@ pub(super) fn appearance(
                     model.save_settings();
                 }
 
-                y += 40.0;
-                // 3. Theme pairs (7 curated OKLCH skins)
+                y += 38.0;
+                // 3. Theme pairs (7 curated OKLCH skins in a crisp 4-column grid)
                 ui.painter().text(
                     Pos2::new(canvas.left(), y),
                     Align2::LEFT_CENTER,
                     crate::tr!(model, "Theme pair", "主题配色"),
-                    FontId::proportional(11.5),
+                    FontId::proportional(crate::theme::SMALL),
                     p.text2,
                 );
                 ui.painter().text(
@@ -518,51 +539,50 @@ pub(super) fn appearance(
                         "One selection applies to dark and light.",
                         "一次选择同时应用于深色与浅色。"
                     ),
-                    FontId::proportional(10.0),
+                    FontId::proportional(11.5),
                     p.text3,
                 );
-                let gap = 8.0;
-                let cols = 3usize;
-                let card_w =
-                    ((canvas.width() - 12.0 - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
-                let card_h = 78.0;
-                let grid_top = y + 10.0;
+                let card_w = ((canvas.width()
+                    - 12.0
+                    - skin_gap * (skin_cols as f32 - 1.0))
+                    / skin_cols as f32)
+                    .max(98.0);
+                let grid_top = y + 12.0;
                 let mut chosen_skin = None;
                 for (index, skin) in ThemeSkin::ALL.into_iter().enumerate() {
-                    let col = index % cols;
-                    let row = index / cols;
+                    let col = index % skin_cols;
+                    let row = index / skin_cols;
                     let card = Rect::from_min_size(
                         Pos2::new(
-                            canvas.left() + col as f32 * (card_w + gap),
-                            grid_top + row as f32 * (card_h + gap),
+                            canvas.left() + col as f32 * (card_w + skin_gap),
+                            grid_top + row as f32 * (skin_card_h + skin_gap),
                         ),
-                        Vec2::new(card_w, card_h),
+                        Vec2::new(card_w, skin_card_h),
                     );
-                    let response = ui.interact(
-                        card,
-                        ui.scope_id().with(("theme-card", skin.id())),
-                        Sense::click(),
-                    );
+                    let sid = ui.scope_id().with(("theme-card", skin.id()));
+                    let response = ui.interact(card, sid, Sense::click());
                     let active = skin == current_skin;
-                    let cr = CornerRadius::same(theme.style.control_radius);
-                    ui.painter().rect_filled(
-                        card,
-                        cr,
-                        if active {
-                            p.selected_row
-                        } else if response.hovered() {
-                            p.hover
-                        } else {
-                            p.surface_card
-                        },
+                    let ht = crate::widgets::hover_t(
+                        ui,
+                        sid.with("hov"),
+                        !active && response.hovered(),
                     );
+                    let cr = CornerRadius::same(theme.style.control_radius);
+                    let fill = if active {
+                        p.selected_row
+                    } else {
+                        crate::widgets::mix_color(p.surface_card, p.hover, ht)
+                    };
+                    ui.painter().rect_filled(card, cr, fill);
+                    let border_col = if active {
+                        p.accent
+                    } else {
+                        crate::widgets::mix_color(p.border, p.border_strong, ht)
+                    };
                     ui.painter().rect_stroke(
                         card,
                         cr,
-                        Stroke::new(
-                            if active { 1.5 } else { 1.0 },
-                            if active { p.accent } else { p.border },
-                        ),
+                        Stroke::new(if active { 1.5 } else { 1.0 }, border_col),
                         StrokeKind::Inside,
                     );
                     crate::widgets::text_clipped(
@@ -572,7 +592,7 @@ pub(super) fn appearance(
                             Pos2::new(card.right() - 14.0, card.top() + 20.0),
                         ),
                         crate::skins::display_name(skin, zh),
-                        FontId::proportional(11.0),
+                        FontId::proportional(11.5),
                         if active { p.text } else { p.text2 },
                         Align2::LEFT_CENTER,
                     );
@@ -583,13 +603,13 @@ pub(super) fn appearance(
                             p.accent,
                         );
                     }
-                    let preview_w = ((card.width() - 24.0) / 2.0).max(1.0);
-                    let preview_h = (card.height() - 30.0).max(1.0);
-                    let preview_y = card.top() + 24.0;
+                    let preview_w = ((card.width() - 20.0) / 2.0).max(1.0);
+                    let preview_h = (card.height() - 28.0).max(1.0);
+                    let preview_y = card.top() + 22.0;
                     skin_card_preview(
                         ui.painter(),
                         Rect::from_min_size(
-                            Pos2::new(card.left() + 8.0, preview_y),
+                            Pos2::new(card.left() + 6.0, preview_y),
                             Vec2::new(preview_w, preview_h),
                         ),
                         &crate::skins::palette_for(skin, true, current_scheme),
@@ -597,7 +617,7 @@ pub(super) fn appearance(
                     skin_card_preview(
                         ui.painter(),
                         Rect::from_min_size(
-                            Pos2::new(card.left() + 16.0 + preview_w, preview_y),
+                            Pos2::new(card.left() + 14.0 + preview_w, preview_y),
                             Vec2::new(preview_w, preview_h),
                         ),
                         &crate::skins::palette_for(skin, false, current_scheme),
@@ -611,15 +631,14 @@ pub(super) fn appearance(
                     rt.applied_theme = None;
                     model.save_settings();
                 }
-                let rows = ThemeSkin::ALL.len().div_ceil(cols);
-                y = grid_top + rows as f32 * (card_h + gap) + 12.0;
+                y = grid_top + skin_rows as f32 * (skin_card_h + skin_gap) + 14.0;
 
                 // 4. Language
                 ui.painter().text(
                     Pos2::new(canvas.left(), y),
                     Align2::LEFT_CENTER,
                     crate::tr!(model, "Language", "语言"),
-                    FontId::proportional(11.5),
+                    FontId::proportional(crate::theme::SMALL),
                     p.text2,
                 );
                 let en_rect = Rect::from_min_size(
@@ -666,7 +685,7 @@ pub(super) fn appearance(
                     Pos2::new(canvas.left(), y),
                     Align2::LEFT_CENTER,
                     crate::tr!(model, "Minimap", "缩略图"),
-                    FontId::proportional(11.5),
+                    FontId::proportional(crate::theme::SMALL),
                     p.text2,
                 );
                 let check =
@@ -682,7 +701,7 @@ pub(super) fn appearance(
                     Pos2::new(canvas.left(), y),
                     Align2::LEFT_CENTER,
                     crate::tr!(model, "Translucent chrome", "毛玻璃半透边栏"),
-                    FontId::proportional(11.5),
+                    FontId::proportional(crate::theme::SMALL),
                     p.text2,
                 );
                 let trans_check =
@@ -700,7 +719,7 @@ pub(super) fn appearance(
                         "Used by Cupertino Craft style",
                         "应用于「静谧原生」风格"
                     ),
-                    FontId::proportional(10.5),
+                    FontId::proportional(11.5),
                     p.text3,
                 );
 
@@ -709,7 +728,7 @@ pub(super) fn appearance(
                     Pos2::new(canvas.left(), y),
                     Align2::LEFT_CENTER,
                     crate::tr!(model, "Zen focus mode", "Zen 专注模式"),
-                    FontId::proportional(11.5),
+                    FontId::proportional(crate::theme::SMALL),
                     p.text2,
                 );
                 let zen_check =
@@ -718,5 +737,23 @@ pub(super) fn appearance(
                     model.ui.zen_mode = !model.ui.zen_mode;
                 }
             });
+        let current_offset = output.state.clamped_offset().y;
+        ui.data_mut(|data| data.insert_temp(scroll_id, current_offset));
+        let track = Rect::from_min_max(
+            Pos2::new(body_rect.right() - 8.0, body_rect.top()),
+            body_rect.max,
+        );
+        let mut next_offset = current_offset;
+        if crate::widgets::scrollbar(
+            ui,
+            track,
+            output.content_size.y,
+            output.inner_rect.height(),
+            &mut next_offset,
+            theme,
+        ) {
+            ui.data_mut(|data| data.insert_temp(scroll_id, next_offset));
+            ui.ctx().request_repaint();
+        }
     });
 }

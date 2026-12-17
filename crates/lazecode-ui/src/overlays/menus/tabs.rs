@@ -290,14 +290,15 @@ pub(super) fn draw_tree_context_menu(
                     Pos2::new(sub_rect.left() + 4.0, sy),
                     Vec2::new(sub_rect.width() - 8.0, 22.0),
                 );
-                let s_resp = ui.interact(
-                    s_row,
-                    ui.scope_id().with(("tsub", sub_code)),
-                    Sense::click(),
-                );
-                if s_resp.hovered() {
-                    ui.painter()
-                        .rect_filled(s_row, egui::CornerRadius::same(row_r), p.hover);
+                let sid = ui.scope_id().with(("tsub", sub_code));
+                let s_resp = ui.interact(s_row, sid, Sense::click());
+                let s_ht = crate::widgets::hover_t(ui, sid.with("hov"), s_resp.hovered());
+                if s_ht > 0.01 {
+                    ui.painter().rect_filled(
+                        s_row,
+                        egui::CornerRadius::same(row_r),
+                        p.hover.gamma_multiply(s_ht),
+                    );
                 }
                 ui.painter().text(
                     Pos2::new(s_row.left() + 10.0, s_row.center().y),

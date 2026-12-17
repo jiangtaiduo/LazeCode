@@ -39,7 +39,7 @@ pub(super) fn font_picker(
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(11.5),
+        FontId::proportional(crate::theme::SMALL),
         p.text2,
     );
     let current = match target {
@@ -154,19 +154,19 @@ pub(super) fn heading(ui: &mut Ui, theme: &Theme, rect: Rect, title: &str, subti
         Pos2::new(rect.left(), rect.top() + 8.0),
         Align2::LEFT_CENTER,
         title,
-        FontId::proportional(15.0),
+        FontId::proportional(crate::theme::HEADING),
         p.text,
     );
     ui.painter().text(
-        Pos2::new(rect.left(), rect.top() + 28.0),
+        Pos2::new(rect.left(), rect.top() + 29.0),
         Align2::LEFT_CENTER,
         subtitle,
-        FontId::proportional(10.5),
+        FontId::proportional(11.5),
         p.text3,
     );
     ui.painter().hline(
         rect.x_range(),
-        rect.top() + 44.5,
+        rect.top() + 45.5,
         Stroke::new(1.0, p.border_soft),
     );
 }
@@ -187,30 +187,30 @@ pub(super) fn labelled_input(
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(11.5),
+        FontId::proportional(crate::theme::SMALL),
         p.text2,
     );
     let input = Rect::from_min_size(
         Pos2::new(rect.left() + 160.0, y - 13.0),
         Vec2::new((rect.width() - 170.0).max(160.0), 26.0),
     );
-    crate::widgets::input_frame(ui.painter(), input, false, theme);
+    let input_id = ui.scope_id().with(("settings-input", label));
+    let focus_t = crate::motion::anim_bool(
+        ui.ctx(),
+        input_id.with("foc"),
+        ui.ctx().memory(|m| m.has_focus(input_id)),
+        crate::motion::MICRO_SECS,
+    );
+    crate::widgets::input_frame_t(ui.painter(), input, focus_t, theme);
     let response = ui.put(
         input.shrink2(Vec2::new(7.0, 3.0)),
         TextEdit::singleline(value)
+            .id(input_id)
             .frame(egui::Frame::NONE)
             .align(egui::Align2::LEFT_CENTER)
             .hint_text(hint)
-            .font(FontId::monospace(10.5)),
+            .font(FontId::monospace(11.5)),
     );
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            input,
-            egui::CornerRadius::same(theme.style.control_radius.min(6)),
-            Stroke::new(1.0, p.accent_line),
-            StrokeKind::Inside,
-        );
-    }
     let entered = response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     response.lost_focus() || entered
 }

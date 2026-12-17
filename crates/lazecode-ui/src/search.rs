@@ -117,7 +117,8 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     let p = theme.palette;
     let now = ui.input(|input| input.time);
     let screen = ui.max_rect();
-    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
+    let open_t = crate::overlays::modal_open_t(ui, "search-modal");
+    crate::overlays::dialog_scrim_t(ui.painter(), screen, theme, open_t);
     let panel = Rect::from_center_size(
         screen.center(),
         Vec2::new(
@@ -126,11 +127,24 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         ),
     );
     let r = theme.style.modal_radius;
-    crate::overlays::dialog_shadow(ui.painter(), panel, theme, r as f32, 10.0, 28.0, 64);
+    let backdrop = if open_t < 0.999 {
+        crate::motion::scale_rect_around(panel, panel.center(), crate::motion::lerp(0.97, 1.0, open_t))
+    } else {
+        panel
+    };
+    crate::overlays::dialog_shadow(
+        ui.painter(),
+        backdrop,
+        theme,
+        r as f32,
+        10.0,
+        28.0,
+        (64.0 * open_t).round() as u8,
+    );
     ui.painter()
-        .rect_filled(panel, egui::CornerRadius::same(r), p.elev);
+        .rect_filled(backdrop, egui::CornerRadius::same(r), p.elev);
     ui.painter().rect_stroke(
-        panel,
+        backdrop,
         egui::CornerRadius::same(r),
         Stroke::new(1.0, p.border_strong),
         StrokeKind::Inside,
@@ -216,26 +230,29 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             Vec2::new(26.0, 22.0),
         );
         flag_x += 28.0;
-        let t_resp = ui.interact(
-            toggle,
-            ui.scope_id().with(("search-flag", id)),
-            Sense::click(),
-        );
-        ui.painter().rect_filled(
-            toggle,
-            egui::CornerRadius::same(4),
-            if active {
-                p.accent_soft
-            } else {
-                Color32::TRANSPARENT
-            },
-        );
+        let fid = ui.scope_id().with(("search-flag", id));
+        let t_resp = ui.interact(toggle, fid, Sense::click());
+        let ht = crate::widgets::hover_t(ui, fid.with("hov"), !active && t_resp.hovered());
+        let act_t = crate::widgets::hover_t(ui, fid.with("act"), active);
+        if act_t > 0.01 {
+            ui.painter().rect_filled(
+                toggle,
+                egui::CornerRadius::same(4),
+                p.accent_soft.gamma_multiply(act_t),
+            );
+        } else if ht > 0.01 {
+            ui.painter().rect_filled(
+                toggle,
+                egui::CornerRadius::same(4),
+                p.hover.gamma_multiply(ht),
+            );
+        }
         ui.painter().text(
             toggle.center(),
             Align2::CENTER_CENTER,
             label,
-            FontId::monospace(9.5),
-            if active { p.accent } else { p.text3 },
+            FontId::monospace(11.0),
+            crate::widgets::mix_color(crate::widgets::mix_color(p.text3, p.text, ht), p.accent, act_t),
         );
         if t_resp.clicked() {
             match id {
@@ -524,7 +541,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                                 Pos2::new(row.right() - 28.0, row.bottom() - 2.0),
                             ),
                             &path.display().to_string(),
-                            FontId::proportional(11.5),
+                            FontId::proportional(12.0),
                             p.text2,
                             Align2::LEFT_CENTER,
                         );
@@ -532,7 +549,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                             Pos2::new(row.right() - 8.0, row.center().y),
                             Align2::RIGHT_CENTER,
                             count.to_string(),
-                            FontId::monospace(10.0),
+                            FontId::monospace(11.0),
                             p.text3,
                         );
                         ui.painter().hline(
@@ -546,11 +563,22 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                     }
                     ResultRow::Hit(index) => {
                         let selected = *index == state.selected;
-                        if selected || response.hovered() {
+                        let ht = crate::widgets::hover_t(
+                            ui,
+                            ui.scope_id().with(("search-hit-hov", *index)),
+                            !selected && response.hovered(),
+                        );
+                        if selected {
                             ui.painter().rect_filled(
                                 row,
                                 egui::CornerRadius::same(4),
-                                if selected { p.active } else { p.hover },
+                                p.active,
+                            );
+                        } else if ht > 0.01 {
+                            ui.painter().rect_filled(
+                                row,
+                                egui::CornerRadius::same(4),
+                                p.hover.gamma_multiply(ht),
                             );
                         }
                         let hit = &results[*index];
@@ -558,7 +586,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                             Pos2::new(row.left() + 32.0, row.center().y),
                             Align2::RIGHT_CENTER,
                             hit.line.to_string(),
-                            FontId::monospace(10.0),
+                            FontId::monospace(11.0),
                             if selected { p.text2 } else { p.text3 },
                         );
                         paint_match_line(

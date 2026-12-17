@@ -183,8 +183,8 @@ pub fn paint_themed(
     if active && theme.style.duotone_icons {
         painter.circle_filled(
             rect.center(),
-            rect.width().max(rect.height()) * 0.52,
-            theme.palette.accent_soft,
+            rect.width().max(rect.height()) * 0.54,
+            theme.palette.accent_soft.gamma_multiply(0.55),
         );
     }
     paint(painter, rect, icon, color);

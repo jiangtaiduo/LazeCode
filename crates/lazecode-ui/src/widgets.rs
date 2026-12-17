@@ -122,8 +122,9 @@ pub fn kbd(painter: &Painter, rect: Rect, label: &str, theme: &Theme) {
     );
 }
 
-/// Draw a floating card / island container with scheme-appropriate corner radius,
-/// rim highlight, and optional focus halo.
+/// Draw a floating card / island container backdrop with scheme-appropriate corner
+/// radius and optional outer focus halo. Borders & rim highlights are completed in
+/// `paint_island_border_overlay` after child panels paint so corner AA never doubles.
 pub fn paint_island_frame(
     painter: &Painter,
     rect: Rect,
@@ -145,33 +146,95 @@ pub fn paint_island_frame(
             StrokeKind::Inside,
         );
     }
-    painter.rect_filled(rect, egui::CornerRadius::same(r), fill);
-    let border_color = if focused && theme.style.focus_halo {
-        p.focus_ring
-    } else {
-        p.border_soft
-    };
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::same(r),
-        Stroke::new(1.0, border_color),
-        StrokeKind::Inside,
+    // Inset fill slightly under the 1px inside border so outer fill AA never
+    // bleeds outside the crisp corner stroke.
+    let inner_r = (r as f32 - 0.5).max(0.0).round() as u8;
+    painter.rect_filled(
+        rect.shrink(0.5),
+        egui::CornerRadius::same(inner_r),
+        fill,
     );
-    // Subtle top rim highlight for physical depth in dark and light modes.
-    if rect.width() > r as f32 * 2.5 {
-        let inset = (r as f32).max(4.0);
-        painter.hline(
-            (rect.left() + inset)..=(rect.right() - inset),
-            rect.top() + 1.0,
-            Stroke::new(1.0, p.rim_highlight),
-        );
+}
+
+/// Fill a rectangular slice (`fill`) inside an island top header (`bounds`) with
+/// top corners clipped to `top_radius`, preventing edge tabs or scrolled partial
+/// tabs from protruding out of rounded left/right island corners.
+pub fn paint_island_top_clipped_rect(
+    painter: &Painter,
+    fill: Rect,
+    bounds: Rect,
+    top_radius: u8,
+    color: Color32,
+) {
+    let clipped = fill.intersect(bounds);
+    if !clipped.is_positive() {
+        return;
+    }
+    let rad = top_radius as f32;
+    if rad <= 0.5
+        || (clipped.left() >= bounds.left() + rad - 0.05
+            && clipped.right() <= bounds.right() - rad + 0.05)
+    {
+        painter.rect_filled(clipped, egui::CornerRadius::ZERO, color);
+        return;
+    }
+    let top_y_at = |x: f32| -> f32 {
+        let mut y = bounds.top();
+        if x < bounds.left() + rad {
+            let dx = (bounds.left() + rad) - x;
+            let dy = (rad * rad - dx * dx).max(0.0).sqrt();
+            y = y.max(bounds.top() + rad - dy);
+        }
+        if x > bounds.right() - rad {
+            let dx = x - (bounds.right() - rad);
+            let dy = (rad * rad - dx * dx).max(0.0).sqrt();
+            y = y.max(bounds.top() + rad - dy);
+        }
+        y.clamp(clipped.top(), clipped.bottom())
+    };
+    const ARC_STEPS: usize = 7;
+    let mut xs = Vec::with_capacity(ARC_STEPS * 2 + 2);
+    xs.push(clipped.left());
+    if clipped.left() < bounds.left() + rad {
+        let x0 = clipped.left();
+        let x1 = clipped.right().min(bounds.left() + rad);
+        for i in 1..=ARC_STEPS {
+            xs.push(x0 + (x1 - x0) * (i as f32 / ARC_STEPS as f32));
+        }
+    }
+    if clipped.right() > bounds.right() - rad {
+        let x0 = clipped.left().max(bounds.right() - rad);
+        let x1 = clipped.right();
+        if x0 > *xs.last().unwrap_or(&clipped.left()) + 0.05 {
+            xs.push(x0);
+        }
+        for i in 1..=ARC_STEPS {
+            xs.push(x0 + (x1 - x0) * (i as f32 / ARC_STEPS as f32));
+        }
+    } else if (clipped.right() - *xs.last().unwrap_or(&clipped.left())).abs() > 0.05 {
+        xs.push(clipped.right());
+    }
+    let mut pts = Vec::with_capacity(xs.len() + 2);
+    for x in xs {
+        let y = top_y_at(x);
+        if pts
+            .last()
+            .is_none_or(|p: &Pos2| (p.x - x).abs() > 0.01 || (p.y - y).abs() > 0.01)
+        {
+            pts.push(Pos2::new(x, y));
+        }
+    }
+    pts.push(Pos2::new(clipped.right(), clipped.bottom()));
+    pts.push(Pos2::new(clipped.left(), clipped.bottom()));
+    if pts.len() >= 3 {
+        painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
     }
 }
 
 /// Smoothly animate a boolean state for subtle UI micro-transitions (hover/active)
 /// without breaking idle zero-repaint discipline.
 pub fn hover_t(ui: &Ui, id: egui::Id, active: bool) -> f32 {
-    ui.ctx().animate_bool_with_time(id, active, 0.11)
+    crate::motion::anim_bool(ui.ctx(), id, active, crate::motion::MICRO_SECS)
 }
 
 /// A small dot whose glow conveys "process running".
@@ -248,38 +311,42 @@ pub fn row_response(
 
 /// Custom checkbox used by the commit dock and settings.
 pub fn checkbox(ui: &mut Ui, rect: Rect, checked: bool, theme: &Theme) -> Response {
-    let response = ui.interact(
-        rect,
-        ui.scope_id()
-            .with(("chk", rect.min.x as i32, rect.min.y as i32)),
-        Sense::click(),
-    );
+    let id = ui
+        .scope_id()
+        .with(("chk", rect.min.x as i32, rect.min.y as i32));
+    let response = ui.interact(rect, id, Sense::click());
     let p = theme.palette;
+    let check_t = crate::motion::ease_out_cubic(crate::motion::anim_bool(
+        ui.ctx(),
+        id.with("on"),
+        checked,
+        crate::motion::MICRO_SECS,
+    ));
+    let hov_t = hover_t(ui, id.with("hov"), response.hovered());
     let box_rect = Rect::from_center_size(rect.center(), Vec2::splat(14.0));
-    if checked {
-        ui.painter()
-            .rect_filled(box_rect, egui::CornerRadius::same(4), p.accent);
-        paint_icon(
-            ui.painter(),
-            box_rect.shrink(2.0),
-            Icon::Check,
-            p.accent_on_fill,
-        );
-    } else {
-        ui.painter()
-            .rect_filled(box_rect, egui::CornerRadius::same(4), p.panel2);
+    let fill = mix_color(p.panel2, p.accent, check_t);
+    let border = mix_color(mix_color(p.border, p.border_strong, hov_t), p.accent, check_t);
+    ui.painter()
+        .rect_filled(box_rect, egui::CornerRadius::same(4), fill);
+    if check_t < 0.99 {
         ui.painter().rect_stroke(
             box_rect,
             egui::CornerRadius::same(4),
-            Stroke::new(
-                1.0,
-                if response.hovered() {
-                    p.border_strong
-                } else {
-                    p.border
-                },
-            ),
+            Stroke::new(1.0, border),
             StrokeKind::Inside,
+        );
+    }
+    if check_t > 0.02 {
+        let icon_rect = crate::motion::scale_rect_around(
+            box_rect.shrink(2.0),
+            box_rect.center(),
+            crate::motion::lerp(0.75, 1.0, check_t),
+        );
+        paint_icon(
+            ui.painter(),
+            icon_rect,
+            Icon::Check,
+            crate::motion::with_alpha(p.accent_on_fill, check_t),
         );
     }
     response
@@ -296,51 +363,48 @@ pub enum TriState {
 /// Tri-state checkbox for changelist group headers. 半选态画一条短横线
 /// （JetBrains 惯例），点击行为由调用方决定（有未勾项→全勾，否则全不勾）。
 pub fn checkbox_tri(ui: &mut Ui, rect: Rect, state: TriState, theme: &Theme) -> Response {
-    let response = ui.interact(
-        rect,
-        ui.scope_id()
-            .with(("chktri", rect.min.x as i32, rect.min.y as i32)),
-        Sense::click(),
-    );
+    let id = ui
+        .scope_id()
+        .with(("chktri", rect.min.x as i32, rect.min.y as i32));
+    let response = ui.interact(rect, id, Sense::click());
     let p = theme.palette;
+    let active = state != TriState::Unchecked;
+    let fill_t = crate::motion::ease_out_cubic(crate::motion::anim_bool(
+        ui.ctx(),
+        id.with("on"),
+        active,
+        crate::motion::MICRO_SECS,
+    ));
+    let hov_t = hover_t(ui, id.with("hov"), response.hovered());
     let box_rect = Rect::from_center_size(rect.center(), Vec2::splat(14.0));
-    match state {
-        TriState::Checked => {
-            ui.painter()
-                .rect_filled(box_rect, egui::CornerRadius::same(4), p.accent);
-            paint_icon(
-                ui.painter(),
-                box_rect.shrink(2.0),
-                Icon::Check,
-                p.accent_on_fill,
-            );
-        }
-        TriState::Partial => {
-            ui.painter()
-                .rect_filled(box_rect, egui::CornerRadius::same(4), p.accent);
-            let bar = Rect::from_min_max(
-                Pos2::new(box_rect.left() + 3.5, box_rect.center().y - 1.0),
-                Pos2::new(box_rect.right() - 3.5, box_rect.center().y + 1.0),
-            );
-            ui.painter()
-                .rect_filled(bar, egui::CornerRadius::same(1), p.accent_on_fill);
-        }
-        TriState::Unchecked => {
-            ui.painter()
-                .rect_filled(box_rect, egui::CornerRadius::same(4), p.panel2);
-            ui.painter().rect_stroke(
-                box_rect,
-                egui::CornerRadius::same(4),
-                Stroke::new(
-                    1.0,
-                    if response.hovered() {
-                        p.border_strong
-                    } else {
-                        p.border
-                    },
-                ),
-                StrokeKind::Inside,
-            );
+    let fill = mix_color(p.panel2, p.accent, fill_t);
+    let border = mix_color(mix_color(p.border, p.border_strong, hov_t), p.accent, fill_t);
+    ui.painter()
+        .rect_filled(box_rect, egui::CornerRadius::same(4), fill);
+    if fill_t < 0.99 {
+        ui.painter().rect_stroke(
+            box_rect,
+            egui::CornerRadius::same(4),
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+    }
+    if fill_t > 0.02 {
+        let fg = crate::motion::with_alpha(p.accent_on_fill, fill_t);
+        match state {
+            TriState::Checked => {
+                let icon_rect = crate::motion::scale_rect_around(
+                    box_rect.shrink(2.0),
+                    box_rect.center(),
+                    crate::motion::lerp(0.75, 1.0, fill_t),
+                );
+                paint_icon(ui.painter(), icon_rect, Icon::Check, fg);
+            }
+            TriState::Partial | TriState::Unchecked => {
+                let half_w = crate::motion::lerp(1.5, box_rect.width() * 0.5 - 3.5, fill_t);
+                let bar = Rect::from_center_size(box_rect.center(), Vec2::new(half_w * 2.0, 2.0));
+                ui.painter().rect_filled(bar, egui::CornerRadius::same(1), fg);
+            }
         }
     }
     response
@@ -369,12 +433,14 @@ pub fn primary_button(
             Sense::hover()
         },
     );
+    let hov_t = hover_t(ui, id.with("hov"), enabled && response.hovered());
+    let pressed = enabled && response.is_pointer_button_down_on();
     let fill = if !enabled {
         p.surface_card
-    } else if response.hovered() {
-        p.accent_hover
+    } else if pressed {
+        p.accent_press
     } else {
-        p.accent
+        mix_color(p.accent, p.accent_hover, hov_t)
     };
     let text_color = if enabled { p.accent_on_fill } else { p.text3 };
     ui.painter()
@@ -428,39 +494,37 @@ pub fn secondary_button(
         .with(("secondary", rect.min.x as i32, rect.min.y as i32, label));
     let response = ui.interact(rect, id, Sense::click());
     let t = hover_t(ui, id.with("hov"), response.hovered());
-    let fill = if t > 0.01 {
-        if theme.dark {
-            p.hover.gamma_multiply(t)
-        } else {
-            p.elev
-        }
-    } else if theme.dark {
+    let base_fill = if theme.dark {
         Color32::TRANSPARENT
     } else {
         p.surface_card
     };
+    let hover_fill = if theme.dark { p.hover } else { p.elev };
+    let fill = mix_color(base_fill, hover_fill, t);
+    let border = mix_color(p.border, p.border_strong, t);
+    let fg = mix_color(p.text2, p.text, t);
     ui.painter()
         .rect_filled(rect, egui::CornerRadius::same(r), fill);
     ui.painter().rect_stroke(
         rect,
         egui::CornerRadius::same(r),
-        Stroke::new(
-            1.0,
-            if response.hovered() {
-                p.border_strong
-            } else {
-                p.border
-            },
-        ),
+        Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
+    if !theme.dark && rect.width() > r as f32 * 2.0 {
+        ui.painter().hline(
+            (rect.left() + r as f32 * 0.5)..=(rect.right() - r as f32 * 0.5),
+            rect.top() + 0.8,
+            Stroke::new(1.0, p.rim_highlight),
+        );
+    }
     let mut text_rect = rect;
     if let Some(icon) = icon {
         let icon_rect = Rect::from_center_size(
             Pos2::new(rect.left() + 14.0, rect.center().y),
             Vec2::splat(13.0),
         );
-        paint_icon(ui.painter(), icon_rect, icon, p.text2);
+        paint_icon(ui.painter(), icon_rect, icon, fg);
         text_rect.min.x += 22.0;
     }
     text_clipped(
@@ -468,7 +532,7 @@ pub fn secondary_button(
         text_rect,
         label,
         FontId::proportional(12.5),
-        p.text2,
+        fg,
         Align2::CENTER_CENTER,
     );
     response
@@ -484,30 +548,43 @@ pub fn secondary_button_enabled(
     theme: &Theme,
 ) -> Response {
     let p = theme.palette;
+    let r = theme.style.control_radius;
+    let id = ui
+        .scope_id()
+        .with(("secondarye", rect.min.x as i32, rect.min.y as i32, label));
     let response = ui.interact(
         rect,
-        ui.scope_id()
-            .with(("secondarye", rect.min.x as i32, rect.min.y as i32, label)),
-        Sense::click(),
-    );
-    let hovered = enabled && response.hovered();
-    let fill = if hovered {
-        if theme.dark {
-            p.hover
+        id,
+        if enabled {
+            Sense::click()
         } else {
-            p.elev
-        }
-    } else if enabled && !theme.dark {
+            Sense::hover()
+        },
+    );
+    let t = hover_t(ui, id.with("hov"), enabled && response.hovered());
+    let base_fill = if enabled && !theme.dark {
         p.surface_card
     } else {
         Color32::TRANSPARENT
     };
+    let hover_fill = if theme.dark { p.hover } else { p.elev };
+    let fill = mix_color(base_fill, hover_fill, t);
+    let border = if enabled {
+        mix_color(p.border, p.border_strong, t)
+    } else {
+        p.border_soft
+    };
+    let fg = if enabled {
+        mix_color(p.text2, p.text, t)
+    } else {
+        p.text3
+    };
     ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(6), fill);
+        .rect_filled(rect, egui::CornerRadius::same(r), fill);
     ui.painter().rect_stroke(
         rect,
-        egui::CornerRadius::same(6),
-        Stroke::new(1.0, if enabled { p.border } else { p.border_soft }),
+        egui::CornerRadius::same(r),
+        Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
     let mut text_rect = rect;
@@ -516,12 +593,7 @@ pub fn secondary_button_enabled(
             Pos2::new(rect.left() + 14.0, rect.center().y),
             Vec2::splat(13.0),
         );
-        paint_icon(
-            ui.painter(),
-            icon_rect,
-            icon,
-            if enabled { p.text2 } else { p.text3 },
-        );
+        paint_icon(ui.painter(), icon_rect, icon, fg);
         text_rect.min.x += 22.0;
     }
     text_clipped(
@@ -529,7 +601,7 @@ pub fn secondary_button_enabled(
         text_rect,
         label,
         FontId::proportional(12.5),
-        if enabled { p.text2 } else { p.text3 },
+        fg,
         Align2::CENTER_CENTER,
     );
     response
@@ -564,32 +636,38 @@ pub fn icon_button_enabled(
         },
     );
     let t = hover_t(ui, id.with("hov"), enabled && response.hovered());
-    if enabled && active {
-        ui.painter().rect_filled(
-            rect,
-            egui::CornerRadius::same(r),
-            if theme.style.duotone_icons {
-                p.accent_soft
-            } else {
-                p.active
-            },
-        );
+    let active_t = hover_t(ui, id.with("act"), enabled && active);
+    let active_fill = if theme.style.duotone_icons {
+        p.accent_soft
+    } else {
+        p.active
+    };
+    if enabled && active_t > 0.01 {
+        let fill = mix_color(p.hover.gamma_multiply(t), active_fill, active_t);
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(r), fill);
+        if theme.style.focus_halo && active_t > 0.2 {
+            ui.painter().rect_stroke(
+                rect,
+                egui::CornerRadius::same(r),
+                Stroke::new(1.0, p.accent_line.gamma_multiply(0.45 * active_t)),
+                StrokeKind::Inside,
+            );
+        }
     } else if enabled && t > 0.01 {
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(r), p.hover.gamma_multiply(t));
     }
     let color = if !enabled {
         p.text3.gamma_multiply(0.45)
-    } else if active {
-        if theme.style.duotone_icons {
+    } else {
+        let active_fg = if theme.style.duotone_icons {
             p.accent
         } else {
             p.text
-        }
-    } else if response.hovered() {
-        p.text
-    } else {
-        p.text2
+        };
+        let rest_or_hov = mix_color(p.text2, p.text, t);
+        mix_color(rest_or_hov, active_fg, active_t)
     };
     let icon_rect =
         Rect::from_center_size(rect.center(), Vec2::splat(14.0_f32.min(rect.width() - 4.0)));
@@ -629,22 +707,22 @@ pub fn scrollbar(
     let t = ((*offset) / max_offset).clamp(0.0, 1.0);
     let thumb = Rect::from_min_size(
         Pos2::new(track.min.x + 2.0, track.min.y + travel * t),
-        Vec2::new(track.width() - 4.0, thumb_height),
+        Vec2::new((track.width() - 4.0).max(4.0), thumb_height),
     );
-    let response = ui.interact(
-        thumb,
-        ui.scope_id()
-            .with(("scrollbar", track.min.x as i32, track.min.y as i32)),
-        Sense::drag(),
-    );
+    let scroll_id = ui
+        .scope_id()
+        .with(("scrollbar", track.min.x as i32, track.min.y as i32));
+    let response = ui.interact(thumb, scroll_id, Sense::drag());
     let dragging = response.dragged_by(egui::PointerButton::Primary);
-    let color = if response.hovered() || dragging {
-        p.scrollbar_hover
-    } else {
-        p.scrollbar
-    };
+    let hov_t = hover_t(ui, scroll_id.with("hov"), response.hovered() || dragging);
+    let color = mix_color(p.scrollbar, p.scrollbar_hover, hov_t);
+    let inset = crate::motion::lerp(1.5, 0.25, hov_t);
+    let draw_thumb = Rect::from_min_max(
+        Pos2::new((thumb.left() + inset).min(thumb.right() - 3.5), thumb.top()),
+        thumb.max,
+    );
     ui.painter()
-        .rect_filled(thumb, egui::CornerRadius::same(4), color);
+        .rect_filled(draw_thumb, egui::CornerRadius::same(4), color);
     if dragging && travel > 0.0 {
         let delta = response.drag_delta().y;
         *offset = (*offset + delta / travel * max_offset).clamp(0.0, max_offset);
@@ -660,23 +738,38 @@ pub fn section_label(painter: &Painter, pos: Pos2, text: &str, theme: &Theme) {
         pos,
         Align2::LEFT_CENTER,
         text.to_uppercase(),
-        FontId::proportional(11.0),
+        FontId::proportional(crate::theme::MICRO),
         theme.palette.text3,
+    );
+}
+
+/// Draw an input field backdrop with scheme corner radius, sunken surface, and
+/// animated focus border interpolation (`focus_t` in `[0.0, 1.0]`).
+pub fn input_frame_t(painter: &Painter, rect: Rect, focus_t: f32, theme: &Theme) {
+    let p = theme.palette;
+    let r = theme.style.control_radius.min(6);
+    let focus_t = focus_t.clamp(0.0, 1.0);
+    if focus_t > 0.02 {
+        painter.rect_stroke(
+            rect.expand(1.5),
+            egui::CornerRadius::same(r + 2),
+            Stroke::new(2.0, p.focus_glow.gamma_multiply(focus_t)),
+            StrokeKind::Inside,
+        );
+    }
+    painter.rect_filled(rect, egui::CornerRadius::same(r), p.surface_sunken);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(r),
+        Stroke::new(1.0, mix_color(p.border, p.accent_line, focus_t)),
+        StrokeKind::Inside,
     );
 }
 
 /// Draw an input field backdrop with scheme corner radius, sunken surface, and
 /// optional active focus border.
 pub fn input_frame(painter: &Painter, rect: Rect, focused: bool, theme: &Theme) {
-    let p = theme.palette;
-    let r = theme.style.control_radius.min(6);
-    painter.rect_filled(rect, egui::CornerRadius::same(r), p.surface_sunken);
-    painter.rect_stroke(
-        rect,
-        egui::CornerRadius::same(r),
-        Stroke::new(1.0, if focused { p.accent_line } else { p.border }),
-        StrokeKind::Inside,
-    );
+    input_frame_t(painter, rect, if focused { 1.0 } else { 0.0 }, theme);
 }
 
 /// Derive a legible `(badge_fill, badge_ink)` pair from a project's pastel
@@ -694,18 +787,12 @@ pub fn project_badge_colors(tone: Color32, theme: &Theme) -> (Color32, Color32) 
     }
 }
 
-/// Linearly interpolate two colors in sRGB space (`t` clamped to `[0, 1]`).
+/// Linearly interpolate two colors in gamma space (`t` clamped to `[0, 1]`).
+/// `Color32` stores premultiplied channels, so interpolate the stored values
+/// directly; passing them through `from_rgba_unmultiplied` would multiply the
+/// alpha in a second time and darken translucent colors.
 pub fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let inv = 1.0 - t;
-    let lerp =
-        |u: u8, v: u8| -> u8 { (u as f32 * inv + v as f32 * t).round().clamp(0.0, 255.0) as u8 };
-    Color32::from_rgba_unmultiplied(
-        lerp(a.r(), b.r()),
-        lerp(a.g(), b.g()),
-        lerp(a.b(), b.b()),
-        lerp(a.a(), b.a()),
-    )
+    a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
 }
 
 fn rgb_hue_chroma(color: Color32) -> (f32, u8) {
@@ -912,5 +999,107 @@ mod widget_tests {
 
         let (vis_on2, _) = cursor_blink_state(1.065);
         assert!(vis_on2);
+    }
+
+    #[test]
+    fn mix_color_preserves_premultiplied_alpha_channels() {
+        // `white @ 20` is stored premultiplied as [20, 20, 20, 20].
+        let white20 = Color32::from_rgba_unmultiplied(255, 255, 255, 20);
+        assert_eq!(mix_color(Color32::TRANSPARENT, white20, 1.0), white20);
+        assert_eq!(mix_color(white20, white20, 0.0), white20);
+
+        // Translucent midpoints must keep their alpha-composited brightness
+        // instead of being dark-premultiplied a second time.
+        let surface = Color32::from_rgb(240, 240, 240);
+        let black15 = Color32::from_rgba_unmultiplied(0, 0, 0, 15);
+        let mid = mix_color(surface, black15, 0.5);
+        assert_eq!(mid.a(), 135);
+        assert!(mid.r() >= 110, "translucent midpoint too dark: {mid:?}");
+    }
+
+    #[test]
+    fn island_top_clipped_rect_respects_left_and_right_corner_arcs() {
+        let ctx = egui::Context::default();
+        let bounds = Rect::from_min_max(Pos2::new(100.0, 40.0), Pos2::new(400.0, 72.0));
+        let top_radius: u8 = 7;
+        let rad = f32::from(top_radius);
+        let marker = Color32::from_rgb(0x42, 0x87, 0xf5);
+
+        let collect_points = |fill: Rect| -> Vec<Pos2> {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                paint_island_top_clipped_rect(ui.painter(), fill, bounds, top_radius, marker);
+            });
+            out.textures_delta.clear();
+            for clipped in out.shapes {
+                match clipped.shape {
+                    egui::Shape::Path(path) if path.fill == marker => return path.points,
+                    egui::Shape::Rect(rect) if rect.fill == marker => {
+                        return vec![
+                            rect.rect.left_top(),
+                            rect.rect.right_top(),
+                            rect.rect.right_bottom(),
+                            rect.rect.left_bottom(),
+                        ];
+                    }
+                    _ => {}
+                }
+            }
+            panic!("expected shape painted for fill {fill:?}");
+        };
+
+        let assert_inside_top_arcs = |pts: &[Pos2], label: &str| {
+            let tl_c = Pos2::new(bounds.left() + rad, bounds.top() + rad);
+            let tr_c = Pos2::new(bounds.right() - rad, bounds.top() + rad);
+            for p in pts {
+                if p.x < tl_c.x && p.y < tl_c.y {
+                    let dist = p.distance(tl_c);
+                    assert!(
+                        dist <= rad + 0.02,
+                        "{label}: point {p:?} spilled outside TL radius {rad} (dist={dist})"
+                    );
+                }
+                if p.x > tr_c.x && p.y < tr_c.y {
+                    let dist = p.distance(tr_c);
+                    assert!(
+                        dist <= rad + 0.02,
+                        "{label}: point {p:?} spilled outside TR radius {rad} (dist={dist})"
+                    );
+                }
+            }
+        };
+
+        // 1. Leftmost tab intersecting the TL island arc (e.g., scrolled/Tab 0 flush left).
+        let left_tab = Rect::from_min_max(Pos2::new(92.0, 40.0), Pos2::new(210.0, 72.0));
+        let left_pts = collect_points(left_tab);
+        assert!(left_pts.len() > 4, "left tab should curve around TL corner");
+        assert_inside_top_arcs(&left_pts, "left_tab");
+        assert!(
+            left_pts.iter().all(|p| p.x >= bounds.left() - 0.01),
+            "left tab must clamp to bounds.left()"
+        );
+
+        // 2. Scrolled rightmost tab intersecting the TR island arc.
+        let right_tab = Rect::from_min_max(Pos2::new(300.0, 40.0), Pos2::new(430.0, 72.0));
+        let right_pts = collect_points(right_tab);
+        assert!(right_pts.len() > 4, "right tab should curve around TR corner");
+        assert_inside_top_arcs(&right_pts, "right_tab");
+        assert!(
+            right_pts.iter().all(|p| p.x <= bounds.right() + 0.01),
+            "right tab must clamp to bounds.right()"
+        );
+
+        // 3. Single wide tab touching BOTH TL and TR island arcs.
+        let wide_tab = Rect::from_min_max(Pos2::new(100.0, 40.0), Pos2::new(400.0, 72.0));
+        let wide_pts = collect_points(wide_tab);
+        assert_inside_top_arcs(&wide_pts, "wide_tab");
+
+        // 4. Middle tab strictly between both corner zones stays an exact 4-corner rect.
+        let mid_tab = Rect::from_min_max(Pos2::new(150.0, 40.0), Pos2::new(260.0, 72.0));
+        let mid_pts = collect_points(mid_tab);
+        assert_eq!(mid_pts.len(), 4);
     }
 }

@@ -51,7 +51,7 @@ pub(super) fn updates(
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,
         auto_label,
-        FontId::proportional(11.5),
+        FontId::proportional(crate::theme::SMALL),
         p.text2,
     );
     let check_rect =
@@ -68,7 +68,7 @@ pub(super) fn updates(
             "Five seconds after launch, once per launch (no download starts).",
             "启动 5 秒后检查，每次启动一次（不会自动下载）。"
         ),
-        FontId::proportional(10.5),
+        FontId::proportional(crate::theme::TINY),
         p.text3,
     );
 
@@ -89,7 +89,7 @@ pub(super) fn updates(
         } else {
             format!("Last checked: {checked}")
         },
-        FontId::proportional(10.5),
+        FontId::proportional(crate::theme::TINY),
         p.text3,
     );
 
@@ -104,7 +104,7 @@ pub(super) fn updates(
             } else {
                 format!("Ignored version: v{ignored}")
             },
-            FontId::proportional(10.5),
+            FontId::proportional(crate::theme::TINY),
             p.text3,
         );
         let clear_rect = Rect::from_min_size(
@@ -161,7 +161,7 @@ pub(super) fn updates(
                     len => format!("{len} chars"),
                 }
             ),
-            FontId::proportional(10.5),
+            FontId::proportional(crate::theme::TINY),
             p.text3,
         );
     } else {
@@ -172,7 +172,7 @@ pub(super) fn updates(
         );
         let galley = ui.painter().layout(
             note.to_string(),
-            FontId::proportional(10.5),
+            FontId::proportional(crate::theme::TINY),
             p.amber,
             rect.width(),
         );

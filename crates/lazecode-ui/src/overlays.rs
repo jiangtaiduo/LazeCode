@@ -56,6 +56,11 @@ pub fn push_dialog_state(
 
 pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme) {
     let screen = ui.max_rect();
+    // Popovers and context menus drawn outside `draw_menu` default to a
+    // settled frame; `draw_menu` overwrites this for the active menu.
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(crate::motion::id("lazecode-menu-open-t"), 1.0_f32);
+    });
 
     // Keep the updater worker polled even while its window is closed so an
     // automatic check can surface as the title-bar badge/toast.
@@ -106,51 +111,163 @@ fn popover_rect(rt: &mut UiRuntime, screen: Rect, anchor: Rect, width: f32, heig
     rect
 }
 
+#[derive(Clone, Copy)]
+struct ModalOpenTrack {
+    born_time: f64,
+    last_frame: u64,
+}
+
+/// True while rendering the app's initial frame timestamp (across any internal
+/// egui sizing discard passes), so one-shot tests and snapshots stay settled.
+pub(crate) fn is_initial_frame(ctx: &egui::Context) -> bool {
+    let now = ctx.input(|i| i.time);
+    ctx.data(|d| d.get_temp::<f64>(crate::motion::id("lazecode-first-frame-time")))
+        .is_none_or(|first| (now - first).abs() < 1e-6)
+}
+
+/// Modal open transition `[0.0, 1.0]` using `ease_out_cubic`. Initial frame
+/// renders stay settled at `1.0`; interactive opens animate smoothly.
+pub(crate) fn modal_open_t(ui: &Ui, key: impl std::hash::Hash + std::fmt::Debug) -> f32 {
+    modal_open_t_ctx(ui.ctx(), key)
+}
+
+pub(crate) fn modal_open_t_ctx(
+    ctx: &egui::Context,
+    key: impl std::hash::Hash + std::fmt::Debug,
+) -> f32 {
+    let frame_count = ctx
+        .data(|d| d.get_temp::<u64>(crate::motion::id("lazecode-frame-count")))
+        .unwrap_or(1);
+    let now = ctx.input(|i| i.time);
+    let initial = is_initial_frame(ctx);
+    let id = crate::motion::id(("lazecode-modal-open", key));
+    let born = ctx.data_mut(|d| {
+        let entry = d.get_temp_mut_or(
+            id,
+            ModalOpenTrack {
+                born_time: now,
+                last_frame: frame_count,
+            },
+        );
+        if initial {
+            // Seed a settled state so a modal open on the first frame stays
+            // settled on subsequent frames instead of replaying its entrance.
+            entry.born_time = now - crate::motion::MODAL_SECS as f64;
+        } else if entry.last_frame + 1 < frame_count {
+            entry.born_time = now;
+        }
+        entry.last_frame = frame_count;
+        entry.born_time
+    });
+    if initial {
+        return 1.0;
+    }
+    let frac = ((now - born) as f32 / crate::motion::MODAL_SECS).clamp(0.0, 1.0);
+    if frac < 1.0 {
+        ctx.request_repaint();
+    }
+    crate::motion::ease_out_cubic(frac)
+}
+
 /// Stable `.py-dialog-window` material: opaque dialog surface, radius 12,
 /// hairline border, heavy drop shadow.
-pub(crate) fn frame(ui: &Ui, rect: Rect, theme: &Theme) {
+pub(crate) fn frame_t(ui: &Ui, rect: Rect, theme: &Theme, open_t: f32) {
+    let open_t = open_t.clamp(0.0, 1.0);
     let p = theme.palette;
     let r = theme.style.modal_radius;
-    dialog_shadow(ui.painter(), rect, theme, r as f32, 10.0, 32.0, 72);
+    let scale_rect = if open_t < 0.999 {
+        crate::motion::scale_rect_around(rect, rect.center(), crate::motion::lerp(0.96, 1.0, open_t))
+    } else {
+        rect
+    };
+    dialog_shadow(
+        ui.painter(),
+        scale_rect,
+        theme,
+        r as f32,
+        10.0,
+        32.0,
+        (72.0 * open_t).round() as u8,
+    );
     ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(r), p.dialog);
+        .rect_filled(scale_rect, egui::CornerRadius::same(r), p.dialog);
     ui.painter().rect_stroke(
-        rect,
+        scale_rect,
         egui::CornerRadius::same(r),
         Stroke::new(1.0, p.menu_border),
         StrokeKind::Inside,
     );
-}
-
-/// Stable `.branch-ctx-menu` material: `--menu-bg` glass at 0.96, radius 8,
-/// menu shadow. (Menus and dialogs share `frame()` call sites; menus use
-/// this lighter material instead.)
-pub(crate) fn menu_frame(ui: &Ui, rect: Rect, theme: &Theme) {
-    let p = theme.palette;
-    let r = theme.style.pill_radius.max(8);
-    dialog_shadow(ui.painter(), rect, theme, r as f32, 6.0, 20.0, 56);
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(r), p.menu_bg);
-    ui.painter().rect_stroke(
-        rect,
-        egui::CornerRadius::same(r),
-        Stroke::new(1.0, p.border_strong),
-        StrokeKind::Inside,
-    );
-    if rect.width() > r as f32 * 2.0 {
+    if scale_rect.width() > r as f32 * 2.0 {
         let inset = r as f32;
         ui.painter().hline(
-            (rect.left() + inset)..=(rect.right() - inset),
-            rect.top() + 0.8,
+            (scale_rect.left() + inset)..=(scale_rect.right() - inset),
+            scale_rect.top() + 0.8,
             Stroke::new(1.0, p.rim_highlight),
         );
     }
 }
 
+pub(crate) fn frame(ui: &Ui, rect: Rect, theme: &Theme) {
+    let open_t = modal_open_t(ui, "lazecode-dialog-sheet");
+    frame_t(ui, rect, theme, open_t);
+}
+
+/// Stable `.branch-ctx-menu` material: `--menu-bg` glass at 0.96, radius 8,
+/// menu shadow with subtle animated pop entrance when opened interactively.
+pub(crate) fn menu_frame(ui: &Ui, rect: Rect, theme: &Theme) {
+    let p = theme.palette;
+    let r = theme.style.pill_radius.max(8);
+    let open_t = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(crate::motion::id("lazecode-menu-open-t")))
+        .unwrap_or(1.0);
+    let frame_rect = if open_t < 0.999 {
+        let origin = Pos2::new(rect.center().x, rect.top() + 6.0);
+        crate::motion::scale_rect_around(rect, origin, crate::motion::lerp(0.95, 1.0, open_t))
+    } else {
+        rect
+    };
+    dialog_shadow(
+        ui.painter(),
+        frame_rect,
+        theme,
+        r as f32,
+        6.0,
+        20.0,
+        (56.0 * open_t).round() as u8,
+    );
+    ui.painter().rect_filled(
+        frame_rect,
+        egui::CornerRadius::same(r),
+        p.menu_bg.gamma_multiply(crate::motion::lerp(0.85, 1.0, open_t)),
+    );
+    ui.painter().rect_stroke(
+        frame_rect,
+        egui::CornerRadius::same(r),
+        Stroke::new(1.0, p.border_strong.gamma_multiply(open_t)),
+        StrokeKind::Inside,
+    );
+    if frame_rect.width() > r as f32 * 2.0 {
+        let inset = r as f32;
+        ui.painter().hline(
+            (frame_rect.left() + inset)..=(frame_rect.right() - inset),
+            frame_rect.top() + 0.8,
+            Stroke::new(1.0, p.rim_highlight.gamma_multiply(open_t)),
+        );
+    }
+}
+
+/// Consistent translucent backdrop scrim behind modal sheets.
+pub(crate) fn dialog_scrim_t(painter: &egui::Painter, screen: Rect, theme: &Theme, open_t: f32) {
+    let base = if theme.dark { 138 } else { 88 };
+    let alpha = (base as f32 * open_t.clamp(0.0, 1.0)).round() as u8;
+    painter.rect_filled(screen, 0.0, Color32::from_black_alpha(alpha));
+}
+
 /// Consistent translucent backdrop scrim behind modal sheets.
 pub(crate) fn dialog_scrim(painter: &egui::Painter, screen: Rect, theme: &Theme) {
-    let alpha = if theme.dark { 138 } else { 88 };
-    painter.rect_filled(screen, 0.0, Color32::from_black_alpha(alpha));
+    let open_t = modal_open_t_ctx(painter.ctx(), "lazecode-dialog-sheet");
+    dialog_scrim_t(painter, screen, theme, open_t);
 }
 
 /// Draw a full-width dialog title header matching `modal_radius` top corners.
@@ -271,19 +388,26 @@ pub(crate) fn menu_row(
         },
     );
     let hovered = response.hovered() && enabled;
+    let ht = crate::widgets::hover_t(ui, id_salt.with("hov"), hovered);
     let r = theme.style.control_radius.min(6);
-    if hovered {
-        ui.painter()
-            .rect_filled(row, egui::CornerRadius::same(r), p.menu_item_hover);
+    if ht > 0.01 {
+        ui.painter().rect_filled(
+            row,
+            egui::CornerRadius::same(r),
+            p.menu_item_hover.gamma_multiply(ht),
+        );
     }
-    let color = if !enabled {
+    let base_color = if !enabled {
         p.text3
-    } else if hovered {
-        p.menu_item_text
     } else if danger {
         p.rose
     } else {
         p.text
+    };
+    let color = if !enabled {
+        base_color
+    } else {
+        crate::widgets::mix_color(base_color, p.menu_item_text, ht)
     };
     crate::widgets::text_clipped(
         ui.painter(),
@@ -345,4 +469,57 @@ fn used_worktree_branches_with(
         }
     }
     used
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_at<R>(ctx: &egui::Context, time: f64, frame: u64, mut f: impl FnMut() -> R) -> R {
+        let mut res = None;
+        let input = egui::RawInput {
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |_| {
+            ctx.data_mut(|d| {
+                d.get_temp_mut_or(crate::motion::id("lazecode-first-frame-time"), time);
+                d.insert_temp(crate::motion::id("lazecode-frame-count"), frame);
+            });
+            res = Some(f());
+        });
+        out.textures_delta.clear();
+        res.expect("ui callback executed")
+    }
+
+    #[test]
+    fn modal_open_settles_on_initial_frame_and_animates_reopens() {
+        let ctx = egui::Context::default();
+        // Frame 1 (initial render): settles at 1.0 immediately.
+        assert_eq!(
+            run_at(&ctx, 1.0, 1, || modal_open_t_ctx(&ctx, "sheet")),
+            1.0
+        );
+        // Frame 2 while the modal remains open: must stay settled (seeded state).
+        assert_eq!(
+            run_at(&ctx, 1.05, 2, || modal_open_t_ctx(&ctx, "sheet")),
+            1.0
+        );
+        // Frame 3 is skipped (modal closed); reopening at frame 4 starts at 0.0.
+        let t0 = run_at(&ctx, 1.5, 4, || modal_open_t_ctx(&ctx, "sheet"));
+        assert!((t0 - 0.0).abs() < 1e-5);
+        let t_mid = run_at(&ctx, 1.5 + crate::motion::MODAL_SECS as f64 * 0.5, 5, || {
+            modal_open_t_ctx(&ctx, "sheet")
+        });
+        assert!(t_mid > 0.75 && t_mid < 1.0, "unexpected midpoint {t_mid}");
+        let t_done = run_at(&ctx, 1.5 + crate::motion::MODAL_SECS as f64 + 0.05, 6, || {
+            modal_open_t_ctx(&ctx, "sheet")
+        });
+        assert_eq!(t_done, 1.0);
+
+        // Skipping a frame (closed at frame 7) and reopening at frame 8 resets entrance.
+        let _closed = run_at(&ctx, 2.5, 7, || ());
+        let reopened = run_at(&ctx, 2.6, 8, || modal_open_t_ctx(&ctx, "sheet"));
+        assert!((reopened - 0.0).abs() < 1e-5);
+    }
 }

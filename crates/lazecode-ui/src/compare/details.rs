@@ -673,12 +673,12 @@ fn meta_rect_content(
     let date_line = if zh {
         format!(
             "{email} 于 {}",
-            crate::panel::format_commit_datetime(details_commit.time)
+            crate::panel::format_commit_datetime(details_commit.time, true)
         )
     } else {
         format!(
             "{email} on {}",
-            crate::panel::format_commit_datetime(details_commit.time)
+            crate::panel::format_commit_datetime(details_commit.time, false)
         )
     };
     let branches: Vec<String> = details_commit

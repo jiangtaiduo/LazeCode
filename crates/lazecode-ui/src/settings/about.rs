@@ -67,14 +67,14 @@ pub(super) fn about(ui: &mut Ui, model: &AppModel, theme: &Theme, rect: Rect) {
             Pos2::new(card.left() + 16.0, y),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(11.0),
+            FontId::proportional(crate::theme::CAPTION),
             p.text3,
         );
         ui.painter().text(
             Pos2::new(card.left() + 146.0, y),
             Align2::LEFT_CENTER,
             value,
-            FontId::monospace(10.5),
+            FontId::monospace(11.5),
             p.text,
         );
         y += 28.0;
@@ -88,7 +88,7 @@ pub(super) fn about(ui: &mut Ui, model: &AppModel, theme: &Theme, rect: Rect) {
             "No WebView, no bundled JavaScript, no telemetry.",
             "无 WebView、无内置 JavaScript、无遥测。"
         ),
-        FontId::proportional(11.0),
+        FontId::proportional(crate::theme::CAPTION),
         p.text2,
     );
     y += 22.0;
@@ -96,7 +96,7 @@ pub(super) fn about(ui: &mut Ui, model: &AppModel, theme: &Theme, rect: Rect) {
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,
         "github.com/jiangtaiduo/LazeCode",
-        FontId::proportional(10.5),
+        FontId::proportional(crate::theme::TINY),
         p.blue,
     );
     let _ = (primary_button, text_clipped);

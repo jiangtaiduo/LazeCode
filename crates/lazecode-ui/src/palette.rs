@@ -15,28 +15,63 @@ use crate::widgets::{kbd, text_clipped};
 
 const WIDTH: f32 = 640.0;
 const ROW_H: f32 = 38.0;
+const PALETTE_SLIDE_MAX_ROWS: usize = 8;
+
+fn palette_slide_needs_snap(
+    prev: Option<(u64, usize)>,
+    opened_frame: u64,
+    selected: usize,
+) -> bool {
+    match prev {
+        None => true,
+        Some((opened, prev_selected)) => {
+            opened != opened_frame || prev_selected.abs_diff(selected) > PALETTE_SLIDE_MAX_ROWS
+        }
+    }
+}
 
 pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme) {
     let p = theme.palette;
     let screen = ui.max_rect();
-    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
+    let open_t = crate::overlays::modal_open_t(ui, "palette-modal");
+    crate::overlays::dialog_scrim_t(ui.painter(), screen, theme, open_t);
     let panel = Rect::from_min_size(
         Pos2::new(
             screen.center().x - WIDTH * 0.5,
-            screen.top() + screen.height() * 0.13,
+            screen.top() + screen.height() * 0.13 + crate::motion::lerp(-10.0, 0.0, open_t),
         ),
         Vec2::new(WIDTH, 460.0),
     );
     let r = theme.style.modal_radius;
-    crate::overlays::dialog_shadow(ui.painter(), panel, theme, r as f32, 10.0, 28.0, 68);
+    let backdrop = if open_t < 0.999 {
+        crate::motion::scale_rect_around(panel, panel.center(), crate::motion::lerp(0.97, 1.0, open_t))
+    } else {
+        panel
+    };
+    crate::overlays::dialog_shadow(
+        ui.painter(),
+        backdrop,
+        theme,
+        r as f32,
+        10.0,
+        28.0,
+        (68.0 * open_t).round() as u8,
+    );
     ui.painter()
-        .rect_filled(panel, egui::CornerRadius::same(r), p.elev);
+        .rect_filled(backdrop, egui::CornerRadius::same(r), p.elev);
     ui.painter().rect_stroke(
-        panel,
+        backdrop,
         egui::CornerRadius::same(r),
         Stroke::new(1.0, p.border_strong),
         StrokeKind::Inside,
     );
+    if backdrop.width() > r as f32 * 2.0 {
+        ui.painter().hline(
+            (backdrop.left() + r as f32)..=(backdrop.right() - r as f32),
+            backdrop.top() + 0.8,
+            Stroke::new(1.0, p.rim_highlight),
+        );
+    }
     let input_rect = Rect::from_min_size(
         Pos2::new(panel.left() + 10.0, panel.top() + 10.0),
         Vec2::new(panel.width() - 20.0, 38.0),
@@ -174,14 +209,44 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     let mut activate = false;
     let list_rect = Rect::from_min_size(
         Pos2::new(panel.left() + 6.0, input_rect.bottom() + 6.0),
-        Vec2::new(panel.width() - 12.0, (panel.height() - 72.0).max(ROW_H)),
+        Vec2::new(panel.width() - 12.0, (panel.height() - 84.0).max(ROW_H)),
     );
+    let selected = rt.palette.selected;
+    let slide_track_key = ui.scope_id().with("palette-sel-track");
+    let slide_epoch_key = ui.scope_id().with("palette-sel-epoch");
+    let slide_epoch = ui.data_mut(|data| {
+        let prev = data.get_temp::<(u64, usize)>(slide_track_key);
+        let mut epoch = data.get_temp::<u64>(slide_epoch_key).unwrap_or(0);
+        if palette_slide_needs_snap(prev, rt.palette.opened_frame, selected) {
+            epoch = epoch.wrapping_add(1);
+            data.insert_temp(slide_epoch_key, epoch);
+        }
+        data.insert_temp(slide_track_key, (rt.palette.opened_frame, selected));
+        epoch
+    });
+    let sel_slide = crate::motion::anim_value(
+        ui.ctx(),
+        ui.scope_id().with(("palette-sel-slide", slide_epoch)),
+        selected as f32,
+        crate::motion::INDICATOR_SECS,
+    );
+    let smooth_slide =
+        (sel_slide - selected as f32).abs() <= PALETTE_SLIDE_MAX_ROWS as f32;
     ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
         egui::ScrollArea::vertical()
             .id_salt("palette-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
+                if smooth_slide && !items.is_empty() {
+                    let row_top = ui.cursor().min;
+                    let pill_rect = Rect::from_min_size(
+                        Pos2::new(row_top.x, row_top.y + sel_slide * ROW_H),
+                        Vec2::new(list_rect.width(), ROW_H - 2.0),
+                    );
+                    ui.painter()
+                        .rect_filled(pill_rect, egui::CornerRadius::same(5), p.active);
+                }
                 for (index, item) in items.iter().enumerate() {
                     let (row, response) = ui.allocate_exact_size(
                         Vec2::new(list_rect.width(), ROW_H - 2.0),
@@ -192,10 +257,25 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
                     }
                     let selected = rt.palette.selected == index;
                     if selected {
-                        ui.painter()
-                            .rect_filled(row, egui::CornerRadius::same(5), p.active);
+                        if !smooth_slide {
+                            ui.painter()
+                                .rect_filled(row, egui::CornerRadius::same(5), p.active);
+                        }
                         if keyboard_navigation {
                             response.scroll_to_me(Some(egui::Align::Center));
+                        }
+                    } else {
+                        let ht = crate::widgets::hover_t(
+                            ui,
+                            ui.scope_id().with(("palette-row-hov", index)),
+                            response.hovered(),
+                        );
+                        if ht > 0.01 {
+                            ui.painter().rect_filled(
+                                row,
+                                egui::CornerRadius::same(5),
+                                p.hover.gamma_multiply(ht),
+                            );
                         }
                     }
                     let icon_rect = Rect::from_center_size(
@@ -284,22 +364,27 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     if is_escape || outside_click {
         model.ui.command_palette_open = false;
     }
+    ui.painter().hline(
+        (panel.left() + 8.0)..=(panel.right() - 8.0),
+        panel.bottom() - 26.0,
+        Stroke::new(1.0, p.hairline),
+    );
     ui.painter().text(
-        Pos2::new(panel.left() + 12.0, panel.bottom() - 12.0),
+        Pos2::new(panel.left() + 14.0, panel.bottom() - 13.0),
         Align2::LEFT_CENTER,
         if model.settings.language.is_zh() {
             format!("{} 个结果", items.len())
         } else {
             format!("{} results", items.len())
         },
-        FontId::monospace(9.0),
+        FontId::proportional(crate::theme::MICRO),
         p.text3,
     );
     ui.painter().text(
-        Pos2::new(panel.right() - 12.0, panel.bottom() - 12.0),
+        Pos2::new(panel.right() - 14.0, panel.bottom() - 13.0),
         Align2::RIGHT_CENTER,
         crate::tr!(model, "↑↓ navigate · ↵ open", "↑↓ 选择 · ↵ 打开"),
-        FontId::monospace(9.0),
+        FontId::proportional(crate::theme::MICRO),
         p.text3,
     );
 }
@@ -1643,8 +1728,8 @@ mod tests {
     use lazecode_core::{AppModel, LspManager, ProjectState, Settings, UiState};
 
     use super::{
-        build_items, file_match_score, parse_jump_suffix, relative_existing_file, JumpSpec,
-        PaletteAction,
+        build_items, file_match_score, palette_slide_needs_snap, parse_jump_suffix,
+        relative_existing_file, JumpSpec, PaletteAction,
     };
 
     #[test]
@@ -1791,5 +1876,14 @@ mod tests {
         assert!(file_match_score("web/src/api/expert.ts", "expert").is_some());
         assert!(file_match_score("web/src/api/expert.ts", "wsaet").is_some());
         assert!(file_match_score("web/src/api/expert.ts", "expert.py").is_none());
+    }
+
+    #[test]
+    fn palette_slide_snaps_on_reopen_and_large_jumps() {
+        assert!(palette_slide_needs_snap(None, 5, 0));
+        assert!(!palette_slide_needs_snap(Some((5, 3)), 5, 4));
+        assert!(!palette_slide_needs_snap(Some((5, 3)), 5, 11));
+        assert!(palette_slide_needs_snap(Some((5, 3)), 5, 12));
+        assert!(palette_slide_needs_snap(Some((5, 0)), 6, 0));
     }
 }

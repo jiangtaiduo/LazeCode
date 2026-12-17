@@ -51,7 +51,8 @@ const SECTIONS_ZH: [&str; 8] = [
 pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme) {
     let p = theme.palette;
     let screen = ui.max_rect();
-    crate::overlays::dialog_scrim(ui.painter(), screen, theme);
+    let open_t = crate::overlays::modal_open_t(ui, "settings-modal");
+    crate::overlays::dialog_scrim_t(ui.painter(), screen, theme, open_t);
     let panel = Rect::from_center_size(
         screen.center(),
         Vec2::new(
@@ -60,21 +61,34 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         ),
     );
     let r = theme.style.modal_radius;
-    crate::overlays::dialog_shadow(ui.painter(), panel, theme, r as f32, 10.0, 32.0, 72);
+    let backdrop = if open_t < 0.999 {
+        crate::motion::scale_rect_around(panel, panel.center(), crate::motion::lerp(0.97, 1.0, open_t))
+    } else {
+        panel
+    };
+    crate::overlays::dialog_shadow(
+        ui.painter(),
+        backdrop,
+        theme,
+        r as f32,
+        10.0,
+        32.0,
+        (72.0 * open_t).round() as u8,
+    );
     ui.painter()
-        .rect_filled(panel, egui::CornerRadius::same(r), p.elev);
+        .rect_filled(backdrop, egui::CornerRadius::same(r), p.elev);
     ui.painter().rect_stroke(
-        panel,
+        backdrop,
         egui::CornerRadius::same(r),
         Stroke::new(1.0, p.border_strong),
         StrokeKind::Inside,
     );
     ui.painter().hline(
-        (panel.left() + r as f32)..=(panel.right() - r as f32),
-        panel.top() + 1.0,
+        (backdrop.left() + r as f32)..=(backdrop.right() - r as f32),
+        backdrop.top() + 1.0,
         Stroke::new(1.0, p.rim_highlight),
     );
-    let nav = Rect::from_min_max(panel.min, Pos2::new(panel.left() + 190.0, panel.bottom()));
+    let nav = Rect::from_min_max(backdrop.min, Pos2::new(backdrop.left() + 190.0, backdrop.bottom()));
     ui.painter().rect_filled(
         nav,
         egui::CornerRadius {
@@ -85,11 +99,16 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         },
         p.panel,
     );
+    ui.painter().vline(
+        nav.right(),
+        nav.y_range(),
+        Stroke::new(1.0, p.border_soft),
+    );
     ui.painter().text(
         Pos2::new(nav.left() + 22.0, nav.top() + 34.0),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Settings", "设置"),
-        FontId::proportional(18.0),
+        FontId::proportional(15.5),
         p.text,
     );
     let mut y = nav.top() + 66.0;
@@ -98,39 +117,51 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
     } else {
         &SECTIONS_EN
     };
+    let active_sec = model.ui.settings_section.min(sections.len() - 1);
+    let slide_sec = crate::motion::anim_value(
+        ui.ctx(),
+        crate::motion::id("settings-nav-slide"),
+        active_sec as f32,
+        crate::motion::INDICATOR_SECS,
+    );
+    let nav_r = theme.style.control_radius.min(6);
+    let active_pill = Rect::from_min_size(
+        Pos2::new(nav.left() + 10.0, nav.top() + 66.0 + slide_sec * 35.0),
+        Vec2::new(nav.width() - 20.0, 32.0),
+    );
+    ui.painter()
+        .rect_filled(active_pill, egui::CornerRadius::same(nav_r), p.active);
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            Pos2::new(active_pill.left(), active_pill.top() + 6.0),
+            Vec2::new(2.5, 20.0),
+        ),
+        egui::CornerRadius::same(1),
+        p.accent,
+    );
     for (index, label) in sections.iter().enumerate() {
         let row = Rect::from_min_size(
             Pos2::new(nav.left() + 10.0, y),
             Vec2::new(nav.width() - 20.0, 32.0),
         );
-        let response = ui.interact(
-            row,
-            ui.scope_id().with(("settings-section", index)),
-            Sense::click(),
-        );
-        let nav_r = theme.style.control_radius.min(6);
-        if model.ui.settings_section == index {
-            ui.painter()
-                .rect_filled(row, egui::CornerRadius::same(nav_r), p.active);
+        let sid = ui.scope_id().with(("settings-section", index));
+        let response = ui.interact(row, sid, Sense::click());
+        let selected = model.ui.settings_section == index;
+        let ht = crate::widgets::hover_t(ui, sid.with("hov"), !selected && response.hovered());
+        if ht > 0.01 {
             ui.painter().rect_filled(
-                Rect::from_min_size(Pos2::new(row.left(), row.top() + 6.0), Vec2::new(2.5, 20.0)),
-                egui::CornerRadius::same(1),
-                p.accent,
+                row,
+                egui::CornerRadius::same(nav_r),
+                p.hover.gamma_multiply(ht),
             );
-        } else if response.hovered() {
-            ui.painter()
-                .rect_filled(row, egui::CornerRadius::same(nav_r), p.hover);
         }
+        let active_blend = (1.0 - (slide_sec - index as f32).abs()).clamp(0.0, 1.0);
         ui.painter().text(
             Pos2::new(row.left() + 16.0, row.center().y),
             Align2::LEFT_CENTER,
             *label,
-            FontId::proportional(12.0),
-            if model.ui.settings_section == index {
-                p.text
-            } else {
-                p.text2
-            },
+            FontId::proportional(13.0),
+            crate::widgets::mix_color(crate::widgets::mix_color(p.text2, p.text, ht), p.text, active_blend),
         );
         if response.clicked() {
             model.ui.settings_section = index;
@@ -141,7 +172,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         Pos2::new(nav.left() + 22.0, nav.bottom() - 24.0),
         Align2::LEFT_CENTER,
         format!("LazeCode {}", model.version),
-        FontId::proportional(9.5),
+        FontId::proportional(crate::theme::MICRO),
         p.text3,
     );
 
@@ -153,16 +184,21 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         Pos2::new(panel.right() - 20.0, panel.top() + 18.0),
         Vec2::splat(22.0),
     );
-    let close_response = ui.interact(close, ui.scope_id().with("settings-close"), Sense::click());
+    let close_id = ui.scope_id().with("settings-close");
+    let close_response = ui.interact(close, close_id, Sense::click());
+    let close_ht = crate::widgets::hover_t(ui, close_id.with("hov"), close_response.hovered());
+    if close_ht > 0.01 {
+        ui.painter().rect_filled(
+            close,
+            egui::CornerRadius::same(theme.style.control_radius.min(6)),
+            p.hover.gamma_multiply(close_ht),
+        );
+    }
     paint_icon(
         ui.painter(),
         close.shrink(4.0),
         Icon::X,
-        if close_response.hovered() {
-            p.text
-        } else {
-            p.text3
-        },
+        crate::widgets::mix_color(p.text3, p.text, close_ht),
     );
     if close_response.clicked() {
         rt.settings_open = false;

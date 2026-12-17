@@ -413,8 +413,8 @@ fn build(seed: ModeSpec, dark: bool, scheme: UiScheme) -> Palette {
     let (shell_l, panel_l, canvas_l, editor_l, raised_l, border_l) = match (scheme, dark) {
         (UiScheme::PrecisionCockpit, true) => (0.165, 0.172, 0.205, 0.242, 0.285, 0.355),
         (UiScheme::PrecisionCockpit, false) => (0.892, 0.916, 0.946, 0.988, 0.996, 0.755),
-        (UiScheme::CupertinoCraft, true) => (0.180, 0.185, 0.212, 0.240, 0.286, 0.360),
-        (UiScheme::CupertinoCraft, false) => (0.900, 0.922, 0.948, 0.992, 0.998, 0.765),
+        (UiScheme::CupertinoCraft, true) => (0.174, 0.184, 0.212, 0.240, 0.288, 0.365),
+        (UiScheme::CupertinoCraft, false) => (0.932, 0.948, 0.966, 0.994, 0.999, 0.790),
         (UiScheme::FloatingBento, true) => (0.132, 0.194, 0.216, 0.238, 0.282, 0.345),
         (UiScheme::FloatingBento, false) => (0.865, 0.944, 0.964, 0.992, 0.998, 0.755),
         (UiScheme::InkSanctuary, true) => (0.158, 0.182, 0.204, 0.224, 0.268, 0.338),
@@ -433,7 +433,7 @@ fn build(seed: ModeSpec, dark: bool, scheme: UiScheme) -> Palette {
     let editor_bg = surface(editor_l, 0.80);
     let raised = surface(raised_l, 0.65);
     let border = surface(border_l, 0.55);
-    let border_soft = surface(if dark { 0.295 } else { 0.825 }, 0.48);
+    let border_soft = surface(if dark { 0.295 } else { 0.848 }, 0.48);
     let border_strong = surface(if dark { 0.445 } else { 0.625 }, 0.58);
     let rail = surface(panel_l + if dark { -0.012 } else { 0.004 }, 0.82);
     let titlebar = surface(
@@ -622,10 +622,13 @@ fn build(seed: ModeSpec, dark: bool, scheme: UiScheme) -> Palette {
         accent,
         if dark { 0.30 } else { 0.22 },
     );
-    let hover = alpha(if dark { white } else { Color32::BLACK }, 20);
+    let hover = alpha(
+        if dark { white } else { Color32::BLACK },
+        if dark { 20 } else { 15 },
+    );
     let active = alpha(
         if dark { white } else { Color32::BLACK },
-        if dark { 36 } else { 38 },
+        if dark { 36 } else { 32 },
     );
     let hairline = alpha(
         if dark { white } else { Color32::BLACK },
@@ -654,11 +657,11 @@ fn build(seed: ModeSpec, dark: bool, scheme: UiScheme) -> Palette {
         white,
         if dark {
             match scheme {
-                UiScheme::CupertinoCraft | UiScheme::FloatingBento => 22,
-                _ => 12,
+                UiScheme::CupertinoCraft | UiScheme::FloatingBento => 24,
+                _ => 14,
             }
         } else {
-            165
+            185
         },
     );
     let focus_ring = alpha(accent, if dark { 150 } else { 155 });

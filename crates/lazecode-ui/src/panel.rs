@@ -63,12 +63,22 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         ui.painter().rect_filled(rect, 0.0, p.panel);
     }
     let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEAD_H));
+    let inner_x = if r > 0 {
+        (rect.left() + 1.0)..=(rect.right() - 1.0)
+    } else {
+        head.left()..=head.right()
+    };
     if r > 0 {
+        let head_inner = Rect::from_min_max(
+            Pos2::new(head.left() + 1.0, head.top() + 1.0),
+            Pos2::new(head.right() - 1.0, head.bottom()),
+        );
+        let r_in = r.saturating_sub(1);
         ui.painter().rect_filled(
-            head,
+            head_inner,
             egui::CornerRadius {
-                nw: r,
-                ne: r,
+                nw: r_in,
+                ne: r_in,
                 sw: 0,
                 se: 0,
             },
@@ -78,7 +88,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         ui.painter().rect_filled(head, 0.0, p.panel);
     }
     ui.painter().hline(
-        head.x_range(),
+        inner_x,
         head.bottom() - 0.5,
         Stroke::new(1.0, p.border_soft),
     );
@@ -97,12 +107,22 @@ pub fn draw_terminal_dock(
     let r = theme.style.island_radius;
     // 稳定版 `.terminal-header-bar`（30px，双击最大化）。
     let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 30.0));
+    let r_in = r.saturating_sub(1);
+    let inner_x = if r > 0 {
+        (head.left() + 1.0)..=(head.right() - 1.0)
+    } else {
+        head.left()..=head.right()
+    };
     if r > 0 {
+        let head_inner = Rect::from_min_max(
+            Pos2::new(head.left() + 1.0, head.top() + 1.0),
+            Pos2::new(head.right() - 1.0, head.bottom()),
+        );
         ui.painter().rect_filled(
-            head,
+            head_inner,
             egui::CornerRadius {
-                nw: r,
-                ne: r,
+                nw: r_in,
+                ne: r_in,
                 sw: 0,
                 se: 0,
             },
@@ -112,7 +132,7 @@ pub fn draw_terminal_dock(
         ui.painter().rect_filled(head, 0.0, p.titlebar);
     }
     ui.painter().hline(
-        head.x_range(),
+        inner_x,
         head.bottom() - 0.5,
         Stroke::new(1.0, p.border_soft),
     );
@@ -230,24 +250,54 @@ pub fn draw_terminal_dock(
                                 Stroke::new(1.0, p.border_soft),
                                 StrokeKind::Inside,
                             );
+                            ui.painter().hline(
+                                (pill.left() + 6.0)..=(pill.right() - 6.0),
+                                pill.top() + 0.8,
+                                Stroke::new(1.0, p.rim_highlight),
+                            );
                         } else {
+                            if r > 0 {
+                                let head_inner = Rect::from_min_max(
+                                    Pos2::new(head.left() + 1.0, head.top() + 1.0),
+                                    Pos2::new(head.right() - 1.0, head.bottom()),
+                                );
+                                crate::widgets::paint_island_top_clipped_rect(
+                                    ui.painter(),
+                                    tab,
+                                    head_inner,
+                                    r_in,
+                                    p.terminal_bg,
+                                );
+                            } else {
+                                ui.painter().rect_filled(
+                                    tab,
+                                    egui::CornerRadius {
+                                        nw: 4,
+                                        ne: 4,
+                                        se: 0,
+                                        sw: 0,
+                                    },
+                                    p.terminal_bg,
+                                );
+                            }
+                        }
+                    } else {
+                        let hov_t = crate::widgets::hover_t(
+                            ui,
+                            ui.scope_id().with(("ctab-hov", id)),
+                            response.hovered() || close_response.hovered(),
+                        );
+                        if hov_t > 0.01 {
                             ui.painter().rect_filled(
-                                tab,
-                                egui::CornerRadius {
-                                    nw: 4,
-                                    ne: 4,
-                                    se: 0,
-                                    sw: 0,
+                                if theme.style.pill_tabs {
+                                    tab.shrink2(Vec2::new(2.0, 2.0))
+                                } else {
+                                    tab
                                 },
-                                p.terminal_bg,
+                                egui::CornerRadius::same(theme.style.control_radius.min(6)),
+                                p.hover.gamma_multiply(hov_t),
                             );
                         }
-                    } else if response.hovered() || close_response.hovered() {
-                        ui.painter().rect_filled(
-                            tab,
-                            egui::CornerRadius::same(theme.style.control_radius.min(5)),
-                            p.hover,
-                        );
                     }
                     paint_terminal_tab_glyph(
                         ui,
@@ -356,25 +406,28 @@ pub fn draw_terminal_dock(
     });
     // The horizontal ScrollArea clips to its viewport, so an active-tab bar
     // drawn inside it loses its last pixel at the header edge. Draw the bar on
-    // the header painter instead, clipped horizontally to the tab viewport.
-    if let Some(tab) = active_tab_rect {
-        let bar_inset = if theme.scheme == lazecode_core::UiScheme::InkSanctuary {
-            10.0
-        } else {
-            0.0
-        };
-        let clip = Rect::from_min_max(
-            Pos2::new(tabs_viewport.left(), tabs_viewport.top()),
-            Pos2::new(tabs_viewport.right(), head.bottom() + 1.0),
-        );
-        ui.painter().with_clip_rect(clip).rect_filled(
-            Rect::from_min_max(
-                Pos2::new(tab.left() + bar_inset, head.bottom() - 2.0),
-                Pos2::new(tab.right() - bar_inset, head.bottom()),
-            ),
-            egui::CornerRadius::ZERO,
-            p.accent,
-        );
+    // the header painter instead for rectangular-tab schemes (`InkSanctuary` and
+    // `PrecisionCockpit`); pill-tab schemes use elevated pill chrome instead.
+    if !theme.style.pill_tabs {
+        if let Some(tab) = active_tab_rect {
+            let bar_inset = if theme.scheme == lazecode_core::UiScheme::InkSanctuary {
+                10.0
+            } else {
+                0.0
+            };
+            let clip = Rect::from_min_max(
+                Pos2::new(tabs_viewport.left(), tabs_viewport.top()),
+                Pos2::new(tabs_viewport.right(), head.bottom() + 1.0),
+            );
+            ui.painter().with_clip_rect(clip).rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(tab.left() + bar_inset, head.bottom() - 2.0),
+                    Pos2::new(tab.right() - bar_inset, head.bottom()),
+                ),
+                egui::CornerRadius::ZERO,
+                p.accent,
+            );
+        }
     }
     if !tabs.is_empty() {
         rt.last_revealed_terminal_tab = active_tab_id;
@@ -470,7 +523,24 @@ pub fn draw_terminal_dock(
 
     // 终端画布：稳定版 `.terminal-canvas-host`（12px 14px 内边距，--term-bg）。
     let body = Rect::from_min_max(Pos2::new(rect.left(), head.bottom()), rect.max);
-    ui.painter().rect_filled(body, 0.0, p.terminal_bg);
+    if r > 0 {
+        let body_inner = Rect::from_min_max(
+            Pos2::new(body.left() + 1.0, body.top()),
+            Pos2::new(body.right() - 1.0, body.bottom() - 1.0),
+        );
+        ui.painter().rect_filled(
+            body_inner,
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: r_in,
+                se: r_in,
+            },
+            p.terminal_bg,
+        );
+    } else {
+        ui.painter().rect_filled(body, 0.0, p.terminal_bg);
+    }
     let content = Rect::from_min_max(
         Pos2::new(body.left() + 14.0, body.top() + 12.0),
         Pos2::new(body.right() - 14.0, body.bottom() - 12.0),
@@ -712,67 +782,87 @@ fn draw_git_panel(
         p.text,
     );
 
-    let mut tab_x = head.left() + 48.0;
+    let tab_x = head.left() + 48.0;
     let is_log = model.ui.git_subtab == lazecode_core::GitSubtab::Log;
 
     // 1. Log subtab
-    let log_rect = Rect::from_min_size(Pos2::new(tab_x, head.top() + 5.0), Vec2::new(44.0, 22.0));
+    let is_console = model.ui.git_subtab == lazecode_core::GitSubtab::Console;
+    let subtab_id_base = ui.scope_id().with("git-subtab");
+    let log_rect_init =
+        Rect::from_min_size(Pos2::new(tab_x, head.top() + 5.0), Vec2::new(44.0, 22.0));
+    let console_rect = Rect::from_min_size(
+        Pos2::new(tab_x + 48.0, head.top() + 5.0),
+        Vec2::new(66.0, 22.0),
+    );
+    let slide_t = crate::motion::ease_out_cubic(crate::motion::anim_bool(
+        ui.ctx(),
+        subtab_id_base.with("slide"),
+        is_console,
+        crate::motion::INDICATOR_SECS,
+    ));
+    let active_pill = Rect::from_min_size(
+        Pos2::new(
+            crate::motion::lerp(log_rect_init.left(), console_rect.left(), slide_t),
+            log_rect_init.top(),
+        ),
+        Vec2::new(
+            crate::motion::lerp(log_rect_init.width(), console_rect.width(), slide_t),
+            22.0,
+        ),
+    );
+    ui.painter()
+        .rect_filled(active_pill, egui::CornerRadius::same(6), p.hover);
+    ui.painter().rect_stroke(
+        active_pill,
+        egui::CornerRadius::same(6),
+        Stroke::new(1.0, p.border_soft),
+        StrokeKind::Inside,
+    );
+
     let log_resp = ui.interact(
-        log_rect,
-        ui.scope_id().with("git-subtab-log"),
+        log_rect_init,
+        subtab_id_base.with("log"),
         Sense::click(),
     );
-    if is_log {
-        ui.painter()
-            .rect_filled(log_rect, egui::CornerRadius::same(6), p.hover);
-        ui.painter().rect_stroke(
-            log_rect,
-            egui::CornerRadius::same(6),
-            Stroke::new(1.0, p.border_soft),
-            StrokeKind::Inside,
-        );
-    } else if log_resp.hovered() {
+    let log_hov = crate::widgets::hover_t(
+        ui,
+        subtab_id_base.with("log-hov"),
+        !is_log && log_resp.hovered(),
+    );
+    if log_hov > 0.01 {
         ui.painter().rect_filled(
-            log_rect,
+            log_rect_init,
             egui::CornerRadius::same(6),
-            p.hover.gamma_multiply(0.5),
+            p.hover.gamma_multiply(0.5 * log_hov),
         );
     }
     ui.painter().text(
-        log_rect.center(),
+        log_rect_init.center(),
         Align2::CENTER_CENTER,
         crate::tr!(model, "Log", "日志"),
         FontId::proportional(12.0),
-        if is_log { p.text } else { p.text3 },
+        crate::widgets::mix_color(p.text3, p.text, (1.0 - slide_t).max(log_hov * 0.5)),
     );
     if log_resp.clicked() {
         model.ui.git_subtab = lazecode_core::GitSubtab::Log;
     }
-    tab_x += 48.0;
 
     // 2. Console subtab (Git commands log)
-    let console_rect =
-        Rect::from_min_size(Pos2::new(tab_x, head.top() + 5.0), Vec2::new(66.0, 22.0));
     let console_resp = ui.interact(
         console_rect,
-        ui.scope_id().with("git-subtab-console"),
+        subtab_id_base.with("console"),
         Sense::click(),
     );
-    let is_console = model.ui.git_subtab == lazecode_core::GitSubtab::Console;
-    if is_console {
-        ui.painter()
-            .rect_filled(console_rect, egui::CornerRadius::same(6), p.hover);
-        ui.painter().rect_stroke(
-            console_rect,
-            egui::CornerRadius::same(6),
-            Stroke::new(1.0, p.border_soft),
-            StrokeKind::Inside,
-        );
-    } else if console_resp.hovered() {
+    let console_hov = crate::widgets::hover_t(
+        ui,
+        subtab_id_base.with("console-hov"),
+        !is_console && console_resp.hovered(),
+    );
+    if console_hov > 0.01 {
         ui.painter().rect_filled(
             console_rect,
             egui::CornerRadius::same(6),
-            p.hover.gamma_multiply(0.5),
+            p.hover.gamma_multiply(0.5 * console_hov),
         );
     }
     ui.painter().text(
@@ -780,7 +870,7 @@ fn draw_git_panel(
         Align2::CENTER_CENTER,
         "Console",
         FontId::proportional(12.0),
-        if is_console { p.text } else { p.text3 },
+        crate::widgets::mix_color(p.text3, p.text, slide_t.max(console_hov * 0.5)),
     );
     if console_resp.clicked() {
         model.ui.git_subtab = lazecode_core::GitSubtab::Console;
@@ -823,14 +913,18 @@ fn draw_git_console(ui: &mut Ui, model: &AppModel, theme: &Theme, body: Rect) {
     if theme.style.island_radius == 0 {
         ui.painter().rect_filled(body, 0.0, p.terminal_bg);
     } else {
-        let r = theme.style.island_radius;
+        let r_in = theme.style.island_radius.saturating_sub(1);
+        let body_inner = Rect::from_min_max(
+            Pos2::new(body.left() + 1.0, body.top()),
+            Pos2::new(body.right() - 1.0, body.bottom() - 1.0),
+        );
         ui.painter().rect_filled(
-            body,
+            body_inner,
             egui::CornerRadius {
                 nw: 0,
                 ne: 0,
-                sw: r,
-                se: r,
+                sw: r_in,
+                se: r_in,
             },
             p.terminal_bg,
         );

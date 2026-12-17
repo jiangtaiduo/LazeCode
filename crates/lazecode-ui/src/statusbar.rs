@@ -208,23 +208,21 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             Pos2::new(x - 3.0, rect.top() + 2.0),
             Pos2::new(x - 3.0 + branch_w, rect.bottom() - 2.0),
         );
-        let response = ui.interact(
-            branch_rect,
-            ui.scope_id().with("status-branch"),
-            Sense::click(),
-        );
-        if response.hovered() {
-            painter.rect_filled(branch_rect, CornerRadius::same(4), p.hover);
+        let branch_id = ui.scope_id().with("status-branch");
+        let response = ui.interact(branch_rect, branch_id, Sense::click());
+        let ht = crate::widgets::hover_t(ui, branch_id.with("hov"), response.hovered());
+        if ht > 0.01 {
+            painter.rect_filled(
+                branch_rect,
+                CornerRadius::same(theme.style.control_radius.min(5)),
+                p.hover.gamma_multiply(ht),
+            );
         }
         paint_icon(
             ui.painter(),
             Rect::from_center_size(Pos2::new(x + 6.0, y), Vec2::splat(12.0)),
             Icon::Git,
-            if response.hovered() {
-                p.accent
-            } else {
-                p.text3
-            },
+            crate::widgets::mix_color(p.text3, p.accent, ht),
         );
         let mut bx = x + 16.0;
         text_clipped(
@@ -235,7 +233,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             ),
             &branch,
             font.clone(),
-            if response.hovered() { p.text } else { p.text2 },
+            crate::widgets::mix_color(p.text2, p.text, ht),
             Align2::LEFT_CENTER,
         );
         bx += branch_text_w + 6.0;
@@ -282,14 +280,15 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
         Pos2::new(x, rect.top() + 2.0),
         Pos2::new(x + running_w, rect.bottom() - 2.0),
     );
-    let response = ui.interact(
-        running_rect,
-        ui.scope_id().with("status-running"),
-        Sense::click(),
-    );
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(running_rect, CornerRadius::same(4), p.hover);
+    let run_id = ui.scope_id().with("status-running");
+    let response = ui.interact(running_rect, run_id, Sense::click());
+    let run_ht = crate::widgets::hover_t(ui, run_id.with("hov"), response.hovered());
+    if run_ht > 0.01 {
+        ui.painter().rect_filled(
+            running_rect,
+            CornerRadius::same(theme.style.control_radius.min(5)),
+            p.hover.gamma_multiply(run_ht),
+        );
     }
     live_dot(
         ui.painter(),
@@ -438,14 +437,15 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime, theme: &Theme
             Pos2::new(rx, rect.bottom() - 3.0),
         );
         if let Some(action) = item.action {
-            let resp = ui.interact(
-                pill,
-                ui.scope_id().with(("status-item", idx)),
-                Sense::click(),
-            );
-            if resp.hovered() {
-                ui.painter()
-                    .rect_filled(pill, CornerRadius::same(4), p.hover);
+            let pid = ui.scope_id().with(("status-item", idx));
+            let resp = ui.interact(pill, pid, Sense::click());
+            let ht = crate::widgets::hover_t(ui, pid.with("hov"), resp.hovered());
+            if ht > 0.01 {
+                ui.painter().rect_filled(
+                    pill,
+                    CornerRadius::same(theme.style.control_radius.min(5)),
+                    p.hover.gamma_multiply(ht),
+                );
             }
             if let Some(tip) = &item.tooltip {
                 let clicked = resp.clicked();

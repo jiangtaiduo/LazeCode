@@ -27,7 +27,7 @@ pub(super) fn files(
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Add ignore pattern", "添加忽略模式"),
-        FontId::proportional(11.5),
+        FontId::proportional(crate::theme::SMALL),
         p.text2,
     );
 
@@ -35,14 +35,22 @@ pub(super) fn files(
         Pos2::new(rect.left() + 160.0, y - 13.0),
         Vec2::new(200.0, 26.0),
     );
-    input_frame(ui.painter(), input_field, false, theme);
+    let pat_id = ui.scope_id().with("settings-ignore-pat-input");
+    let pat_focus = crate::motion::anim_bool(
+        ui.ctx(),
+        pat_id.with("foc"),
+        ui.ctx().memory(|m| m.has_focus(pat_id)),
+        crate::motion::MICRO_SECS,
+    );
+    crate::widgets::input_frame_t(ui.painter(), input_field, pat_focus, theme);
     let text_resp = ui.put(
         input_field.shrink2(Vec2::new(7.0, 3.0)),
         TextEdit::singleline(&mut rt.new_ignore_pattern)
+            .id(pat_id)
             .frame(egui::Frame::NONE)
             .align(egui::Align2::LEFT_CENTER)
             .hint_text("e.g. .venv, build, *.log")
-            .font(FontId::monospace(10.5)),
+            .font(FontId::monospace(11.5)),
     );
     let enter_pressed = text_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     let add_btn = Rect::from_min_size(
@@ -95,7 +103,7 @@ pub(super) fn files(
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Ignored patterns", "已忽略的模式"),
-        FontId::proportional(11.5),
+        FontId::proportional(crate::theme::SMALL),
         p.text2,
     );
 

@@ -89,28 +89,30 @@ pub(super) fn keybindings_section(
                 let (row, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
                 let recording = rt.keybind_capture == Some(action);
+                let hov_id = ui.scope_id().with(("kb-row", action.id()));
+                let ht = crate::widgets::hover_t(
+                    ui,
+                    hov_id.with("hov"),
+                    !recording && ui.interact(row, hov_id, Sense::hover()).hovered(),
+                );
                 if recording {
                     ui.painter().rect_filled(
                         row,
                         egui::CornerRadius::same(5),
                         p.accent.gamma_multiply(0.12),
                     );
-                } else if ui
-                    .interact(
+                } else if ht > 0.01 {
+                    ui.painter().rect_filled(
                         row,
-                        ui.scope_id().with(("kb-row", action.id())),
-                        Sense::hover(),
-                    )
-                    .hovered()
-                {
-                    ui.painter()
-                        .rect_filled(row, egui::CornerRadius::same(5), p.hover);
+                        egui::CornerRadius::same(5),
+                        p.hover.gamma_multiply(ht),
+                    );
                 }
                 ui.painter().text(
                     Pos2::new(row.left() + 6.0, row.center().y),
                     Align2::LEFT_CENTER,
                     keybindings::label(model, action),
-                    FontId::proportional(11.5),
+                    FontId::proportional(crate::theme::SMALL),
                     p.text,
                 );
                 let display = keybindings::binding_display(keybindings::resolved(model, action));

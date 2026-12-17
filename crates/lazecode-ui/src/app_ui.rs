@@ -27,6 +27,269 @@ pub struct Layout {
     pub status: Rect,
 }
 
+#[derive(Clone, Copy)]
+struct DrawerSlot {
+    visible: Rect,
+    content: Rect,
+    want_open: bool,
+    open_t: f32,
+}
+
+struct AnimatedLayout {
+    layout: Layout,
+    strip_full: Rect,
+    status_full: Rect,
+    zen_t: f32,
+    sidebar: Option<DrawerSlot>,
+    panel: Option<DrawerSlot>,
+    terminal_dock: Option<DrawerSlot>,
+}
+
+fn compute_animated_layout(
+    ctx: &egui::Context,
+    full: Rect,
+    model: &AppModel,
+    rt: &UiRuntime,
+    theme: &Theme,
+) -> AnimatedLayout {
+    let s = theme.style;
+    let gap = s.island_gap;
+    let titlebar = Rect::from_min_max(full.min, pos2(full.right(), full.top() + s.titlebar_h));
+    let zen_t = crate::motion::ease_out_cubic(crate::motion::anim_bool(
+        ctx,
+        crate::motion::id("anim-zen-mode"),
+        model.ui.zen_mode,
+        crate::motion::DRAWER_SECS,
+    ));
+    let chrome_frac = 1.0 - zen_t;
+    let pad_x_target = (gap * 2.0).max(if s.editor_content_pad > 0.0 {
+        16.0
+    } else {
+        0.0
+    });
+    let pad_b_target = pad_x_target.min(12.0);
+    let zen_pad_x = pad_x_target * zen_t;
+    let zen_pad_b = pad_b_target * zen_t;
+
+    let status_h = (s.status_h * chrome_frac).round().max(0.0);
+    let status = Rect::from_min_max(pos2(full.left(), full.bottom() - status_h), full.max);
+    let status_full = Rect::from_min_max(pos2(full.left(), status.top()), pos2(full.right(), status.top() + s.status_h));
+
+    let v_pad_normal = if gap > 0.0 { (gap * 0.35).round() } else { 0.0 };
+    let v_pad_top = crate::motion::lerp(v_pad_normal, zen_pad_b * 0.5, zen_t);
+    let v_pad_bot = crate::motion::lerp(v_pad_normal, zen_pad_b, zen_t);
+    let side_pad = crate::motion::lerp(gap, zen_pad_x, zen_t);
+    let workspace = Rect::from_min_max(
+        pos2(full.left() + side_pad, titlebar.bottom() + v_pad_top),
+        pos2(full.right() - side_pad, status.top() - v_pad_bot),
+    );
+
+    let vis_strip_w = (s.strip_w * chrome_frac).round().max(0.0);
+    let strip = Rect::from_min_max(
+        workspace.min,
+        pos2(workspace.left() + vis_strip_w, workspace.bottom()),
+    );
+    let strip_full = Rect::from_min_max(
+        pos2(strip.right() - s.strip_w, workspace.top()),
+        strip.max,
+    );
+
+    let mut stage_left = strip.right() + gap * chrome_frac;
+    let has_project = !model.projects.is_empty();
+    let active_single = model
+        .active_project()
+        .is_some_and(|project| project.is_single_file);
+    let sidebar_allowed =
+        !active_single || model.ui.sidebar_view == lazecode_core::SidebarView::Consoles;
+    let want_sidebar =
+        !model.ui.zen_mode && model.ui.sidebar_visible && has_project && sidebar_allowed;
+    let sb_raw = crate::motion::anim_bool(
+        ctx,
+        crate::motion::id("anim-sidebar-drawer"),
+        want_sidebar,
+        crate::motion::DRAWER_SECS,
+    );
+    let sb_t = if rt.sidebar_drag {
+        if want_sidebar { 1.0 } else { 0.0 }
+    } else {
+        crate::motion::ease_out_cubic(sb_raw)
+    };
+    let sidebar_slot = if sb_t > 0.005 && has_project && sidebar_allowed && zen_t < 0.99 {
+        let max_width = (workspace.width() - s.strip_w - gap * 2.0 - 360.0).max(180.0);
+        let target_w = drawer_width(model).clamp(180.0, max_width);
+        let vis_w = (target_w * sb_t).max(2.0);
+        let visible = Rect::from_min_max(
+            pos2(stage_left, workspace.top()),
+            pos2(stage_left + vis_w, workspace.bottom()),
+        );
+        let content = Rect::from_min_max(
+            pos2(visible.right() - target_w, workspace.top()),
+            visible.max,
+        );
+        stage_left = visible.right() + gap * sb_t;
+        Some(DrawerSlot {
+            visible,
+            content,
+            want_open: want_sidebar,
+            open_t: sb_t,
+        })
+    } else {
+        None
+    };
+
+    let stage = Rect::from_min_max(pos2(stage_left, workspace.top()), workspace.max);
+    let dock_gap = gap.max(SPLITTER);
+    let is_right = model.ui.terminal_placement == lazecode_core::TerminalPlacement::Right;
+    let (show_panel, show_terminal_bottom) = if is_right {
+        (model.ui.panel_visible, false)
+    } else if model.ui.terminal_visible {
+        (false, true)
+    } else {
+        (model.ui.panel_visible, false)
+    };
+    let want_panel = !model.ui.zen_mode && show_panel && has_project && !active_single;
+    let want_terminal =
+        !model.ui.zen_mode && has_project && model.ui.terminal_visible && (is_right || show_terminal_bottom);
+
+    let panel_raw = crate::motion::anim_bool(
+        ctx,
+        crate::motion::id("anim-bottom-panel"),
+        want_panel,
+        crate::motion::DRAWER_SECS,
+    );
+    let panel_t = if rt.panel_drag {
+        if want_panel { 1.0 } else { 0.0 }
+    } else if !want_panel && show_terminal_bottom {
+        0.0
+    } else {
+        crate::motion::ease_out_cubic(panel_raw)
+    };
+    let panel_target_h = if model.ui.panel_maximised {
+        stage.height()
+    } else {
+        let max_height = drag_limit_gap(stage.height(), dock_gap);
+        model.ui.panel_height.clamp(120.0, max_height)
+    };
+    let panel_slot = if panel_t > 0.005 && has_project && !active_single && zen_t < 0.99 {
+        let vis_h = (panel_target_h * panel_t).max(2.0);
+        let visible = Rect::from_min_max(
+            pos2(stage.left(), stage.bottom() - vis_h),
+            pos2(stage.right(), stage.bottom()),
+        );
+        let content = Rect::from_min_size(visible.min, vec2(stage.width(), panel_target_h));
+        Some(DrawerSlot {
+            visible,
+            content,
+            want_open: want_panel,
+            open_t: panel_t,
+        })
+    } else {
+        None
+    };
+
+    let term_raw = crate::motion::anim_bool(
+        ctx,
+        crate::motion::id("anim-terminal-dock"),
+        want_terminal,
+        crate::motion::DRAWER_SECS,
+    );
+    let term_t = if rt.terminal_drag {
+        if want_terminal { 1.0 } else { 0.0 }
+    } else if !want_terminal && !is_right && want_panel {
+        0.0
+    } else {
+        crate::motion::ease_out_cubic(term_raw)
+    };
+    let terminal_slot = if term_t > 0.005 && has_project && zen_t < 0.99 {
+        if is_right {
+            let max_width = drag_limit_gap(stage.width(), dock_gap);
+            let target_w = if model.ui.terminal_maximised {
+                stage.width()
+            } else {
+                model.ui.terminal_width.clamp(240.0, max_width)
+            };
+            let upper_limit = panel_slot
+                .map(|slot| slot.visible.top() - dock_gap * slot.open_t)
+                .unwrap_or_else(|| stage.bottom());
+            let vis_w = (target_w * term_t).max(2.0);
+            let visible = Rect::from_min_max(
+                pos2(stage.right() - vis_w, stage.top()),
+                pos2(stage.right(), upper_limit),
+            );
+            let content = Rect::from_min_size(visible.min, vec2(target_w, visible.height()));
+            Some(DrawerSlot {
+                visible,
+                content,
+                want_open: want_terminal,
+                open_t: term_t,
+            })
+        } else {
+            let max_height = drag_limit_gap(stage.height(), dock_gap);
+            let target_h = if model.ui.terminal_maximised {
+                stage.height()
+            } else {
+                model.ui.terminal_height.clamp(120.0, max_height)
+            };
+            let vis_h = (target_h * term_t).max(2.0);
+            let visible = Rect::from_min_max(
+                pos2(stage.left(), stage.bottom() - vis_h),
+                pos2(stage.right(), stage.bottom()),
+            );
+            let content = Rect::from_min_size(visible.min, vec2(stage.width(), target_h));
+            Some(DrawerSlot {
+                visible,
+                content,
+                want_open: want_terminal,
+                open_t: term_t,
+            })
+        }
+    } else {
+        None
+    };
+
+    let editor = if (want_panel && model.ui.panel_maximised)
+        || (want_terminal && model.ui.terminal_maximised)
+    {
+        Rect::from_min_max(stage.min, stage.min)
+    } else if is_right {
+        let right_bound = terminal_slot
+            .map(|slot| slot.visible.left() - dock_gap * slot.open_t)
+            .unwrap_or_else(|| stage.right());
+        if let Some(slot) = panel_slot {
+            Rect::from_min_max(stage.min, pos2(right_bound, slot.visible.top() - dock_gap * slot.open_t))
+        } else {
+            Rect::from_min_max(stage.min, pos2(right_bound, stage.bottom()))
+        }
+    } else if let Some(slot) = terminal_slot {
+        Rect::from_min_max(stage.min, pos2(stage.right(), slot.visible.top() - dock_gap * slot.open_t))
+    } else if let Some(slot) = panel_slot {
+        Rect::from_min_max(stage.min, pos2(stage.right(), slot.visible.top() - dock_gap * slot.open_t))
+    } else {
+        Rect::from_min_max(stage.min, pos2(stage.right(), stage.bottom()))
+    };
+
+    AnimatedLayout {
+        layout: Layout {
+            full,
+            titlebar,
+            workspace,
+            strip,
+            sidebar: sidebar_slot.map(|slot| slot.visible),
+            stage,
+            editor,
+            terminal_dock: terminal_slot.map(|slot| slot.visible),
+            panel: panel_slot.map(|slot| slot.visible),
+            status,
+        },
+        strip_full,
+        status_full,
+        zen_t,
+        sidebar: sidebar_slot,
+        panel: panel_slot,
+        terminal_dock: terminal_slot,
+    }
+}
+
 /// Drawer width for the active view: the Commit drawer persists its own
 /// width (stable `ide_commit_drawer_width`), the file tree keeps the
 /// classic sidebar width.
@@ -212,6 +475,12 @@ fn drag_limit_gap(stage_size: f32, gap: f32) -> f32 {
 
 pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
     rt.frame_count = rt.frame_count.wrapping_add(1);
+    let frame_time = ui.input(|i| i.time);
+    ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or(crate::motion::id("lazecode-first-frame-time"), frame_time);
+        d.insert_temp(crate::motion::id("lazecode-frame-count"), rt.frame_count);
+        d.insert_temp(crate::motion::id("lazecode-menu-open-t"), 1.0_f32);
+    });
     rt.filter_ime_enter(ui);
     rt.dismiss_diff_mode_if_clicked_outside(ui.ctx(), model);
     // A focused console/editor owns the keyboard, but egui still runs Tab
@@ -249,7 +518,8 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
         theme.apply(ui.ctx());
         rt.applied_theme = Some((mode, skin, scheme, translucency));
     }
-    let layout = compute_layout_for(ui.max_rect(), model, &theme);
+    let anim = compute_animated_layout(ui.ctx(), ui.max_rect(), model, rt, &theme);
+    let layout = anim.layout;
 
     // 「Commit & Push」提交成功后的一-shot：打开 Push 对话框（对齐稳定
     // 版 Commit and Push...）。标志由 JobResult 消费点置位。
@@ -318,27 +588,31 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
 
     painter.rect_filled(layout.full, 0.0, p.shell_bg);
     painter.rect_filled(layout.titlebar, 0.0, theme.chrome_titlebar());
-    if !model.ui.zen_mode {
+    if anim.zen_t < 0.995 {
+        let chrome_clip = layout.strip.intersect(ui.clip_rect());
+        let clipped = painter.with_clip_rect(chrome_clip);
         if island_mode {
-            paint_island_frame(&painter, layout.strip, p.rail, false, &theme);
+            paint_island_frame(&clipped, anim.strip_full, p.rail, false, &theme);
         } else {
-            painter.rect_filled(layout.strip, 0.0, theme.chrome_rail());
-            painter.vline(
+            clipped.rect_filled(layout.strip, 0.0, theme.chrome_rail());
+            clipped.vline(
                 layout.strip.right() - 0.5,
                 layout.strip.y_range(),
                 Stroke::new(1.0, p.hairline),
             );
         }
-        if let Some(sidebar) = layout.sidebar {
+        if let Some(slot) = anim.sidebar {
             if island_mode {
-                let sb_focus =
-                    !editor_focused && !terminal_focused && ui.rect_contains_pointer(sidebar);
-                paint_island_frame(&painter, sidebar, p.sidebar, sb_focus, &theme);
+                let sb_focus = !editor_focused
+                    && !terminal_focused
+                    && slot.want_open
+                    && ui.rect_contains_pointer(slot.visible);
+                paint_island_frame(&painter, slot.visible, p.sidebar, sb_focus, &theme);
             } else {
-                painter.rect_filled(sidebar, 0.0, theme.chrome_sidebar());
+                painter.rect_filled(slot.visible, 0.0, theme.chrome_sidebar());
                 painter.vline(
-                    sidebar.right() - 0.5,
-                    sidebar.y_range(),
+                    slot.visible.right() - 0.5,
+                    slot.visible.y_range(),
                     Stroke::new(1.0, p.border),
                 );
             }
@@ -349,25 +623,30 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
     } else {
         painter.rect_filled(layout.stage, 0.0, p.editor);
     }
-    if !model.ui.zen_mode {
-        painter.rect_filled(layout.status, 0.0, theme.chrome_statusbar());
+    if anim.zen_t < 0.995 {
+        let status_clip = layout.status.intersect(ui.clip_rect());
+        let sc = painter.with_clip_rect(status_clip);
+        sc.rect_filled(layout.status, 0.0, theme.chrome_statusbar());
         if !island_mode {
-            painter.hline(
+            sc.hline(
                 layout.status.x_range(),
                 layout.status.top() + 0.5,
                 Stroke::new(1.0, p.border_soft),
             );
         }
     }
-    if let Some(panel) = layout.panel {
+    if let Some(slot) = anim.panel {
         if island_mode {
-            let p_focus = !editor_focused && !terminal_focused && ui.rect_contains_pointer(panel);
-            paint_island_frame(&painter, panel, p.panel, p_focus, &theme);
+            let p_focus = !editor_focused
+                && !terminal_focused
+                && slot.want_open
+                && ui.rect_contains_pointer(slot.visible);
+            paint_island_frame(&painter, slot.visible, p.panel, p_focus, &theme);
         } else {
-            painter.rect_filled(panel, 0.0, p.panel);
+            painter.rect_filled(slot.visible, 0.0, p.panel);
             painter.hline(
-                panel.x_range(),
-                panel.top() + 0.5,
+                slot.visible.x_range(),
+                slot.visible.top() + 0.5,
                 Stroke::new(1.0, p.border),
             );
         }
@@ -386,25 +665,53 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
             egui::Vec2::ZERO
         }
     });
-    if !model.ui.zen_mode {
-        crate::strip::draw(ui, model, rt, &theme, layout.strip);
+    if anim.zen_t < 0.995 {
+        let strip_clip = layout.strip.intersect(ui.clip_rect());
+        if model.ui.zen_mode {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(anim.strip_full), |sub| {
+                sub.set_clip_rect(strip_clip);
+                sub.disable();
+                crate::strip::draw(sub, model, rt, &theme, anim.strip_full);
+            });
+        } else {
+            let prev_clip = ui.clip_rect();
+            ui.set_clip_rect(strip_clip);
+            crate::strip::draw(ui, model, rt, &theme, anim.strip_full);
+            ui.set_clip_rect(prev_clip);
+        }
     }
     crate::titlebar::draw(ui, model, rt, &theme, layout.titlebar);
-    if let Some(sidebar) = layout.sidebar {
-        crate::sidebar::draw(ui, model, rt, &theme, sidebar);
-        if island_mode {
-            let sb_focus =
-                !editor_focused && !terminal_focused && ui.rect_contains_pointer(sidebar);
-            paint_island_border_overlay(&painter, sidebar, sb_focus, &theme);
+    if let Some(slot) = anim.sidebar {
+        let sb_clip = slot.visible.intersect(ui.clip_rect());
+        if !slot.want_open {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(slot.content), |sub| {
+                sub.set_clip_rect(sb_clip);
+                sub.disable();
+                crate::sidebar::draw(sub, model, rt, &theme, slot.content);
+            });
+        } else {
+            let prev_clip = ui.clip_rect();
+            ui.set_clip_rect(sb_clip);
+            crate::sidebar::draw(ui, model, rt, &theme, slot.content);
+            ui.set_clip_rect(prev_clip);
         }
-        splitter_vertical(
-            ui,
-            model,
-            rt,
-            &theme,
-            sidebar.y_range(),
-            sidebar.right() + s.island_gap * 0.5,
-        );
+        if island_mode {
+            let sb_focus = !editor_focused
+                && !terminal_focused
+                && slot.want_open
+                && ui.rect_contains_pointer(slot.visible);
+            paint_island_border_overlay(&painter, slot.visible, sb_focus, &theme);
+        }
+        if slot.want_open && slot.open_t > 0.85 {
+            splitter_vertical(
+                ui,
+                model,
+                rt,
+                &theme,
+                slot.visible.y_range(),
+                slot.visible.right() + s.island_gap * 0.5,
+            );
+        }
     }
     if layout.editor.height() >= 35.0 && layout.editor.width() >= 10.0 {
         crate::editor::draw(ui, model, rt, &theme, layout.editor);
@@ -412,7 +719,8 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
             paint_island_border_overlay(&painter, layout.editor, editor_focused, &theme);
         }
     }
-    if let Some(dock) = layout.terminal_dock {
+    if let Some(slot) = anim.terminal_dock {
+        let dock = slot.visible;
         if island_mode {
             paint_island_frame(&painter, dock, p.panel, terminal_focused, &theme);
         } else {
@@ -427,7 +735,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
                     Stroke::new(1.0, p.border),
                 );
             }
-            if !model.ui.terminal_maximised {
+            if slot.want_open && slot.open_t > 0.85 && !model.ui.terminal_maximised {
                 splitter_terminal_vertical(
                     ui,
                     model,
@@ -442,7 +750,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
             if !island_mode {
                 painter.hline(dock.x_range(), dock.top() + 0.5, Stroke::new(1.0, p.border));
             }
-            if !model.ui.terminal_maximised {
+            if slot.want_open && slot.open_t > 0.85 && !model.ui.terminal_maximised {
                 splitter_terminal(
                     ui,
                     model,
@@ -454,13 +762,26 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
                 );
             }
         }
-        crate::panel::draw_terminal_dock(ui, model, rt, &theme, dock);
+        let dock_clip = dock.intersect(ui.clip_rect());
+        if !slot.want_open {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(slot.content), |sub| {
+                sub.set_clip_rect(dock_clip);
+                sub.disable();
+                crate::panel::draw_terminal_dock(sub, model, rt, &theme, slot.content);
+            });
+        } else {
+            let prev_clip = ui.clip_rect();
+            ui.set_clip_rect(dock_clip);
+            crate::panel::draw_terminal_dock(ui, model, rt, &theme, slot.content);
+            ui.set_clip_rect(prev_clip);
+        }
         if island_mode {
             paint_island_border_overlay(&painter, dock, terminal_focused, &theme);
         }
     }
-    if let Some(panel) = layout.panel {
-        if !model.ui.panel_maximised {
+    if let Some(slot) = anim.panel {
+        let panel = slot.visible;
+        if slot.want_open && slot.open_t > 0.85 && !model.ui.panel_maximised {
             splitter_horizontal(
                 ui,
                 model,
@@ -471,14 +792,41 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
                 layout.stage,
             );
         }
-        crate::panel::draw(ui, model, rt, &theme, panel);
+        let panel_clip = panel.intersect(ui.clip_rect());
+        if !slot.want_open {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(slot.content), |sub| {
+                sub.set_clip_rect(panel_clip);
+                sub.disable();
+                crate::panel::draw(sub, model, rt, &theme, slot.content);
+            });
+        } else {
+            let prev_clip = ui.clip_rect();
+            ui.set_clip_rect(panel_clip);
+            crate::panel::draw(ui, model, rt, &theme, slot.content);
+            ui.set_clip_rect(prev_clip);
+        }
         if island_mode {
-            let p_focus = !editor_focused && !terminal_focused && ui.rect_contains_pointer(panel);
+            let p_focus = !editor_focused
+                && !terminal_focused
+                && slot.want_open
+                && ui.rect_contains_pointer(panel);
             paint_island_border_overlay(&painter, panel, p_focus, &theme);
         }
     }
-    if !model.ui.zen_mode {
-        crate::statusbar::draw(ui, model, rt, &theme, layout.status);
+    if anim.zen_t < 0.995 {
+        let status_clip = layout.status.intersect(ui.clip_rect());
+        if model.ui.zen_mode {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(anim.status_full), |sub| {
+                sub.set_clip_rect(status_clip);
+                sub.disable();
+                crate::statusbar::draw(sub, model, rt, &theme, anim.status_full);
+            });
+        } else {
+            let prev_clip = ui.clip_rect();
+            ui.set_clip_rect(status_clip);
+            crate::statusbar::draw(ui, model, rt, &theme, anim.status_full);
+            ui.set_clip_rect(prev_clip);
+        }
     }
     // Overlay phase: settings, dialogs and popover menus scroll with the
     // wheel the panels were denied above.
@@ -513,7 +861,7 @@ pub fn draw(ui: &mut Ui, model: &mut AppModel, rt: &mut UiRuntime) {
         rt,
         &theme,
         layout.full,
-        layout.titlebar.bottom() + 10.0,
+        layout.status.top().min(layout.full.bottom()) - 14.0,
     );
     crate::shortcuts::handle(ui, model, rt);
     rt.prune_media_caches(ui.ctx(), model);
@@ -721,6 +1069,14 @@ fn paint_island_border_overlay(painter: &egui::Painter, rect: Rect, focused: boo
         return;
     }
     let p = theme.palette;
+    if rect.width() > r as f32 * 2.5 {
+        let inset = (r as f32).max(4.0);
+        painter.hline(
+            (rect.left() + inset)..=(rect.right() - inset),
+            rect.top() + 1.0,
+            Stroke::new(1.0, p.rim_highlight),
+        );
+    }
     let border = if focused && theme.style.focus_halo {
         p.focus_ring
     } else {
@@ -768,5 +1124,30 @@ mod tests {
             dock_drag_target(full_width, 1000.0, 240.0, full_width),
             240.0
         );
+    }
+
+    #[test]
+    fn drawer_animation_transitions_smoothly_and_settles() {
+        let ctx = egui::Context::default();
+        let id = crate::motion::id("test-drawer-anim");
+        let run = |time: f64, open: bool| -> f32 {
+            let mut val = 0.0;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |_| {
+                    val = crate::motion::anim_bool(&ctx, id, open, crate::motion::DRAWER_SECS);
+                },
+            );
+            out.textures_delta.clear();
+            val
+        };
+        assert_eq!(run(0.5, false), 0.0);
+        let mid = run(0.5 + crate::motion::DRAWER_SECS as f64 * 0.5, true);
+        assert!(mid > 0.3 && mid < 0.7, "expected mid transition, got {mid}");
+        let end = run(0.5 + crate::motion::DRAWER_SECS as f64 + 0.1, true);
+        assert_eq!(end, 1.0);
     }
 }

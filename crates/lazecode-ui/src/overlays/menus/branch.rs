@@ -1881,11 +1881,16 @@ pub(super) fn draw_branch_menu(
                             }
                         }
                         let is_highlighted = *enabled && cur_action_idx == Some(sub.selected_row);
-                        if is_highlighted {
+                        let sub_hl = crate::widgets::hover_t(
+                            ui,
+                            ui.scope_id().with(("bsub-hl", i, *code)),
+                            is_highlighted,
+                        );
+                        if sub_hl > 0.01 {
                             ui.painter().rect_filled(
                                 row,
                                 egui::CornerRadius::same(theme.style.control_radius.min(6)),
-                                p.jb_accent,
+                                p.jb_accent.gamma_multiply(sub_hl),
                             );
                         }
 

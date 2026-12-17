@@ -41,7 +41,7 @@ pub(super) fn editor(
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Font size", "字号"),
-        FontId::proportional(11.5),
+        FontId::proportional(crate::theme::SMALL),
         p.text2,
     );
     let minus = Rect::from_min_size(
@@ -72,7 +72,7 @@ pub(super) fn editor(
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Tab width", "制表宽度"),
-        FontId::proportional(11.5),
+        FontId::proportional(crate::theme::SMALL),
         p.text2,
     );
     let minus = Rect::from_min_size(
@@ -130,7 +130,7 @@ pub(super) fn editor(
             Pos2::new(rect.left(), y),
             Align2::LEFT_CENTER,
             label,
-            FontId::proportional(11.5),
+            FontId::proportional(crate::theme::SMALL),
             p.text2,
         );
         let check = Rect::from_center_size(Pos2::new(rect.left() + 170.0, y), Vec2::splat(18.0));

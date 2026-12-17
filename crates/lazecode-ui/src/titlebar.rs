@@ -586,22 +586,28 @@ fn draw_cupertino_omni(
     let omni_id = ui.scope_id().with("cupertino-omni");
     let omni_hover = ui.rect_contains_pointer(omni_rect);
     let ht = hover_t(ui, omni_id.with("hov"), omni_hover);
-    let fill = if ht > 0.01 {
-        p.elev.gamma_multiply(0.92)
+    let rest_fill = if theme.dark {
+        p.surface_card.gamma_multiply(0.90)
     } else {
-        p.surface_card.gamma_multiply(0.86)
+        crate::widgets::mix_color(p.surface_card, Color32::WHITE, 0.56)
     };
+    let hov_fill = if theme.dark {
+        p.elev.gamma_multiply(0.95)
+    } else {
+        crate::widgets::mix_color(p.elev, Color32::WHITE, 0.72)
+    };
+    let fill = crate::widgets::mix_color(rest_fill, hov_fill, ht);
     painter.rect_filled(omni_rect, CornerRadius::same(theme.style.pill_radius), fill);
     painter.rect_stroke(
         omni_rect,
         CornerRadius::same(theme.style.pill_radius),
         Stroke::new(
             1.0,
-            if omni_hover {
-                p.border_strong
-            } else {
-                p.border_soft
-            },
+            crate::widgets::mix_color(
+                if theme.dark { p.border_soft } else { p.border },
+                p.border_strong,
+                ht,
+            ),
         ),
         StrokeKind::Inside,
     );
@@ -633,7 +639,7 @@ fn draw_cupertino_omni(
             badge.center(),
             Align2::CENTER_CENTER,
             &initials,
-            FontId::proportional(9.5),
+            FontId::proportional(10.5),
             badge_fg,
         );
         text_clipped(
@@ -1297,12 +1303,16 @@ fn draw_right_cluster(
     *hovered_acc |= zen_resp.hovered();
     control_rects.push(zen_resp.rect);
     if show_zen_pill {
+        let zen_ht = hover_t(ui, ui.scope_id().with("title-zen-hov"), zen_resp.hovered());
+        let base_pill = if theme.dark {
+            p.pill_bg.gamma_multiply(0.7)
+        } else {
+            crate::widgets::mix_color(p.pill_bg, Color32::WHITE, 0.48)
+        };
         let fill = if model.ui.zen_mode {
             p.accent_soft
-        } else if zen_resp.hovered() {
-            p.hover
         } else {
-            p.pill_bg.gamma_multiply(0.7)
+            crate::widgets::mix_color(base_pill, p.hover, zen_ht)
         };
         ui.painter()
             .rect_filled(zen_rect, CornerRadius::same(theme.style.pill_radius), fill);
@@ -1314,16 +1324,21 @@ fn draw_right_cluster(
                 if model.ui.zen_mode {
                     p.accent_line
                 } else {
-                    p.border_soft
+                    crate::widgets::mix_color(p.border_soft, p.border_strong, zen_ht)
                 },
             ),
             StrokeKind::Inside,
         );
+        let zen_fg = if model.ui.zen_mode {
+            p.accent
+        } else {
+            crate::widgets::mix_color(p.text2, p.text, zen_ht)
+        };
         paint_icon(
             ui.painter(),
             Rect::from_center_size(Pos2::new(zen_rect.left() + 13.0, cy), Vec2::splat(13.0)),
             Icon::Zen,
-            if model.ui.zen_mode { p.accent } else { p.text2 },
+            zen_fg,
         );
         let label = if model.ui.zen_mode {
             crate::tr!(model, "Exit Zen", "退出专注")
@@ -1335,21 +1350,22 @@ fn draw_right_cluster(
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(11.5),
-            if model.ui.zen_mode { p.accent } else { p.text2 },
+            zen_fg,
         );
     } else {
-        if zen_resp.hovered() {
+        let zen_ht = hover_t(ui, ui.scope_id().with("title-zen-hov"), zen_resp.hovered());
+        if zen_ht > 0.01 {
             ui.painter().rect_filled(
                 zen_rect,
                 CornerRadius::same(theme.style.control_radius),
-                p.hover,
+                p.hover.gamma_multiply(zen_ht),
             );
         }
         paint_icon(
             ui.painter(),
             Rect::from_center_size(zen_rect.center(), Vec2::splat(14.5)),
             Icon::Zen,
-            if zen_resp.hovered() { p.text } else { p.text3 },
+            crate::widgets::mix_color(p.text3, p.text, zen_ht),
         );
     }
     let zen_clicked = zen_resp.clicked();

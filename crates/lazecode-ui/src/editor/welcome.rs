@@ -185,10 +185,24 @@ fn welcome_recent_card(
                 false,
             );
         }
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
+        let name = {
+            let raw = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            if raw == "." {
+                path.canonicalize()
+                    .ok()
+                    .and_then(|canon| {
+                        canon
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_else(|| path.display().to_string())
+            } else {
+                raw
+            }
+        };
         text_clipped(
             ui.painter(),
             Rect::from_min_max(

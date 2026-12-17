@@ -768,17 +768,34 @@ pub(super) fn draw_file_inner(
         }
     }
     let _ = (p, rect, tab_id);
-    // Find overlay sits above the text.
-    if rt.find.open {
-        draw_find(
-            ui,
-            theme,
-            rect,
-            &mut model.projects[index],
-            tab_id,
-            rt,
-            model.settings.language,
-        );
+    // Find overlay sits above the text and animates smoothly on open/close.
+    let find_t = crate::motion::ease_out_cubic(crate::motion::anim_bool(
+        ui.ctx(),
+        crate::motion::id(("anim-find-bar", tab_id)),
+        rt.find.open,
+        crate::motion::MODAL_SECS,
+    ));
+    if find_t > 0.02 {
+        let clip = ui.clip_rect();
+        let mut overlay =
+            egui::UiBuilder::new().max_rect(rect).id_salt("find-overlay");
+        if !rt.find.open {
+            overlay = overlay.disabled();
+        }
+        ui.scope_builder(overlay, |sub| {
+            sub.set_clip_rect(clip);
+            sub.multiply_opacity(find_t);
+            draw_find(
+                sub,
+                theme,
+                rect,
+                &mut model.projects[index],
+                tab_id,
+                rt,
+                model.settings.language,
+                find_t,
+            );
+        });
     }
 }
 

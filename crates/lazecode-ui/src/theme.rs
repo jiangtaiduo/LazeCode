@@ -303,9 +303,12 @@ impl Theme {
     /// Titlebar surface fill (translucent frosted tint when Cupertino vibrancy is on).
     pub fn chrome_titlebar(&self) -> Color32 {
         if self.style.translucent_chrome {
-            self.palette
-                .titlebar
-                .gamma_multiply(if self.dark { 0.90 } else { 0.92 })
+            if self.dark {
+                self.palette.titlebar.gamma_multiply(0.91)
+            } else {
+                crate::widgets::mix_color(self.palette.titlebar, Color32::WHITE, 0.36)
+                    .gamma_multiply(0.95)
+            }
         } else if self.scheme == UiScheme::FloatingBento {
             self.palette.shell_bg
         } else {
@@ -316,9 +319,12 @@ impl Theme {
     /// Left rail surface fill.
     pub fn chrome_rail(&self) -> Color32 {
         if self.style.translucent_chrome {
-            self.palette
-                .rail
-                .gamma_multiply(if self.dark { 0.88 } else { 0.91 })
+            if self.dark {
+                self.palette.rail.gamma_multiply(0.89)
+            } else {
+                crate::widgets::mix_color(self.palette.rail, Color32::WHITE, 0.24)
+                    .gamma_multiply(0.95)
+            }
         } else {
             self.palette.rail
         }
@@ -327,9 +333,12 @@ impl Theme {
     /// Sidebar drawer surface fill.
     pub fn chrome_sidebar(&self) -> Color32 {
         if self.style.translucent_chrome {
-            self.palette
-                .sidebar
-                .gamma_multiply(if self.dark { 0.92 } else { 0.94 })
+            if self.dark {
+                self.palette.sidebar.gamma_multiply(0.92)
+            } else {
+                crate::widgets::mix_color(self.palette.sidebar, Color32::WHITE, 0.30)
+                    .gamma_multiply(0.96)
+            }
         } else {
             self.palette.sidebar
         }
@@ -338,9 +347,12 @@ impl Theme {
     /// Statusbar surface fill.
     pub fn chrome_statusbar(&self) -> Color32 {
         if self.style.translucent_chrome {
-            self.palette
-                .statusbar
-                .gamma_multiply(if self.dark { 0.90 } else { 0.92 })
+            if self.dark {
+                self.palette.statusbar.gamma_multiply(0.90)
+            } else {
+                crate::widgets::mix_color(self.palette.statusbar, Color32::WHITE, 0.32)
+                    .gamma_multiply(0.95)
+            }
         } else if self.scheme == UiScheme::FloatingBento {
             self.palette.shell_bg
         } else {
@@ -360,16 +372,16 @@ impl Theme {
             egui::Theme::Light
         };
         ctx.style_mut_of(egui_theme, |style| {
-            // Unified type scale: 11 tiny / 12 caption / 13 body / 14 title.
+            // Unified type scale: 11.5 tiny / 12 caption / 13.5 body / 17.5 heading.
             style.text_styles = [
-                (TextStyle::Heading, FontId::proportional(20.0)),
-                (TextStyle::Body, FontId::proportional(13.0)),
+                (TextStyle::Heading, FontId::proportional(HEADING)),
+                (TextStyle::Body, FontId::proportional(BODY)),
                 (TextStyle::Button, FontId::proportional(13.0)),
-                (TextStyle::Small, FontId::proportional(12.0)),
-                (TextStyle::Monospace, FontId::monospace(13.0)),
+                (TextStyle::Small, FontId::proportional(CAPTION)),
+                (TextStyle::Monospace, FontId::monospace(MONO)),
             ]
             .into();
-            style.animation_time = 0.12;
+            style.animation_time = crate::motion::MICRO_SECS;
             style.spacing.item_spacing = egui::vec2(6.0, 4.0);
             style.spacing.button_padding = egui::vec2(8.0, 4.0);
             style.spacing.interact_size = egui::vec2(22.0, 22.0);
@@ -613,19 +625,35 @@ pub fn terminal_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("lazecode-terminal".into()))
 }
 
+pub const HEADING: f32 = 17.5;
+pub const TITLE: f32 = 15.0;
 pub const BODY: f32 = 13.5;
 pub const SMALL: f32 = 12.5;
+pub const CAPTION: f32 = 12.0;
 pub const TINY: f32 = 11.5;
+pub const MICRO: f32 = 11.0;
 pub const MONO: f32 = 13.0;
 
+pub fn heading_font() -> FontId {
+    FontId::proportional(HEADING)
+}
+pub fn title_font() -> FontId {
+    FontId::proportional(TITLE)
+}
 pub fn body_font() -> FontId {
     FontId::proportional(BODY)
 }
 pub fn small_font() -> FontId {
     FontId::proportional(SMALL)
 }
+pub fn caption_font() -> FontId {
+    FontId::proportional(CAPTION)
+}
 pub fn tiny_font() -> FontId {
     FontId::proportional(TINY)
+}
+pub fn micro_font() -> FontId {
+    FontId::proportional(MICRO)
 }
 pub fn mono_font(size: f32) -> FontId {
     FontId::monospace(size)
@@ -726,5 +754,25 @@ mod tests {
         };
         let ctx = install(&settings);
         assert_eq!(first(&ctx, FontFamily::Proportional), "PingFang SC");
+    }
+
+    #[test]
+    fn cupertino_light_frosted_chrome_stays_luminous_over_shell_bg() {
+        let theme = Theme::with_scheme(
+            ThemeMode::Light,
+            lazecode_core::ThemeSkin::Graphite,
+            UiScheme::CupertinoCraft,
+            true,
+        );
+        let title = theme.chrome_titlebar();
+        let sidebar = theme.chrome_sidebar();
+        let rail = theme.chrome_rail();
+        let status = theme.chrome_statusbar();
+        for c in [title, sidebar, rail, status] {
+            assert!(
+                c.r() >= 225 && c.g() >= 225 && c.b() >= 225,
+                "light frosted chrome color too dim: {c:?}"
+            );
+        }
     }
 }

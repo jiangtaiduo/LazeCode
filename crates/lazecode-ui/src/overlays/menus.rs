@@ -21,6 +21,20 @@ use tabs::*;
 
 pub use stash::shelf_rename_enabled;
 
+pub(super) fn menu_open_t(ui: &Ui, opened_frame: u64) -> f32 {
+    if crate::overlays::is_initial_frame(ui.ctx()) || opened_frame <= 1 {
+        return 1.0;
+    }
+    let now = ui.input(|i| i.time);
+    let born_id = crate::motion::id(("lazecode-menu-born", opened_frame));
+    let born = ui.ctx().data_mut(|d| *d.get_temp_mut_or(born_id, now));
+    let frac = ((now - born) as f32 / crate::motion::MENU_SECS).clamp(0.0, 1.0);
+    if frac < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    crate::motion::ease_out_quart(frac)
+}
+
 pub(super) fn draw_menu(
     ui: &mut Ui,
     model: &mut AppModel,
@@ -33,7 +47,10 @@ pub(super) fn draw_menu(
     let mut menu_theme = *theme;
     menu_theme.palette.text = menu_theme.palette.menu_item_text;
     let theme = &menu_theme;
+    let menu_key = crate::motion::id("lazecode-menu-open-t");
     if let Some(menu) = rt.menu.take() {
+        let open_t = menu_open_t(ui, menu.opened_frame);
+        ui.ctx().data_mut(|d| d.insert_temp(menu_key, open_t));
         match menu.kind {
             MenuKind::Project => draw_project_menu(ui, model, rt, theme, screen, menu),
             MenuKind::ProjectRailContext { project } => {

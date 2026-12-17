@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lazecode_fs::tree::FileTree;
 use lazecode_fs::ProjectWatcher;
@@ -71,6 +71,9 @@ pub enum ToastKind {
     Warning,
     Error,
 }
+
+/// Transient toast lifetime; shared by the model expiry and UI progress bar.
+pub const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug)]
 pub struct Toast {

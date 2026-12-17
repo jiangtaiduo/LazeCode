@@ -786,7 +786,7 @@ pub(super) fn draw_pane(
                         p.text2,
                         Align2::RIGHT_CENTER,
                     );
-                    let date_str = crate::panel::format_commit_datetime(commit.time);
+                    let date_str = crate::panel::format_commit_datetime(commit.time, zh);
                     ui.painter().text(
                         Pos2::new(row.right() - 10.0, row.center().y),
                         Align2::RIGHT_CENTER,

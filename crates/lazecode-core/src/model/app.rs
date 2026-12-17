@@ -2,7 +2,6 @@
 //! command queuing, LSP and settings persistence.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use crate::lsp::{self, ServerKey};
 use crate::settings::{Language, ThemeMode, WorkspaceFile};
@@ -803,7 +802,7 @@ impl AppModel {
 
     pub fn toast(&mut self, message: impl Into<String>, kind: ToastKind) {
         let message = message.into();
-        let expires = Instant::now() + Duration::from_secs(4);
+        let expires = Instant::now() + super::TOAST_LIFETIME;
         // Refresh an identical live toast instead of stacking copies; a
         // repeating background condition must not bury the editor in
         // duplicate notifications.

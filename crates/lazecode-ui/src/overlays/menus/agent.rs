@@ -15,6 +15,10 @@ pub(super) fn draw_agent_menu(
     let visible_rows = options.len().min(9);
     let height = 52.0 + visible_rows as f32 * 46.0 + 24.0;
     let rect = popover_rect(rt, screen, anchor, 320.0, height);
+    let open_t = super::menu_open_t(ui, rt.agent_menu_frame);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(crate::motion::id("lazecode-menu-open-t"), open_t);
+    });
     menu_frame(ui, rect, theme);
     ui.painter().text(
         Pos2::new(rect.left() + 14.0, rect.top() + 20.0),
@@ -61,11 +65,11 @@ pub(super) fn draw_agent_menu(
                     text_clipped(
                         ui.painter(),
                         Rect::from_min_max(
-                            Pos2::new(row.left() + 38.0, row.top() + 5.0),
-                            Pos2::new(row.right() - 12.0, row.center().y + 3.0),
+                            Pos2::new(row.left() + 38.0, row.top() + 4.0),
+                            Pos2::new(row.right() - 12.0, row.center().y + 2.0),
                         ),
                         &option.name,
-                        FontId::proportional(11.5),
+                        FontId::proportional(12.5),
                         p.text,
                         Align2::LEFT_CENTER,
                     );
@@ -86,7 +90,7 @@ pub(super) fn draw_agent_menu(
                             Pos2::new(row.right() - 12.0, row.bottom() - 3.0),
                         ),
                         &description,
-                        FontId::proportional(9.5),
+                        FontId::proportional(11.0),
                         p.text3,
                         Align2::LEFT_CENTER,
                     );
@@ -98,7 +102,7 @@ pub(super) fn draw_agent_menu(
                                 Pos2::new(row.right() - 12.0, row.center().y - 2.0),
                             ),
                             &option.command,
-                            FontId::monospace(8.5),
+                            FontId::monospace(10.5),
                             p.text3,
                             Align2::RIGHT_CENTER,
                         );

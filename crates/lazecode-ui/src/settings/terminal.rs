@@ -50,7 +50,7 @@ pub(super) fn terminal(
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Font size", "字号"),
-        FontId::proportional(11.5),
+        FontId::proportional(crate::theme::SMALL),
         p.text2,
     );
     let minus = Rect::from_min_size(
@@ -81,7 +81,7 @@ pub(super) fn terminal(
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Scrollback", "滚动历史"),
-        FontId::proportional(11.5),
+        FontId::proportional(crate::theme::SMALL),
         p.text2,
     );
     let mut x = rect.left() + 160.0;
@@ -105,7 +105,7 @@ pub(super) fn terminal(
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Image cache", "图像缓存"),
-        FontId::proportional(11.5),
+        FontId::proportional(crate::theme::SMALL),
         p.text2,
     );
     let mut x = rect.left() + 160.0;
@@ -127,7 +127,7 @@ pub(super) fn terminal(
             "Soft per-console limit; visible images may temporarily use up to 4×.",
             "每个控制台的软上限；可见图片最多可临时占用 4 倍。"
         ),
-        FontId::proportional(10.0),
+        FontId::proportional(crate::theme::TINY),
         p.text3,
     );
     y += 54.0;
@@ -135,22 +135,30 @@ pub(super) fn terminal(
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Shell", "Shell"),
-        FontId::proportional(11.5),
+        FontId::proportional(crate::theme::SMALL),
         p.text2,
     );
     let field = Rect::from_min_size(
         Pos2::new(rect.left() + 160.0, y - 13.0),
         Vec2::new(260.0, 26.0),
     );
-    input_frame(ui.painter(), field, false, theme);
+    let shell_id = ui.scope_id().with("settings-term-shell");
+    let shell_focus = crate::motion::anim_bool(
+        ui.ctx(),
+        shell_id.with("foc"),
+        ui.ctx().memory(|m| m.has_focus(shell_id)),
+        crate::motion::MICRO_SECS,
+    );
+    crate::widgets::input_frame_t(ui.painter(), field, shell_focus, theme);
     let mut shell = model.settings.terminal.shell.clone().unwrap_or_default();
     let response = ui.put(
         field.shrink2(Vec2::new(7.0, 3.0)),
         TextEdit::singleline(&mut shell)
+            .id(shell_id)
             .frame(egui::Frame::NONE)
             .align(egui::Align2::LEFT_CENTER)
             .hint_text("$SHELL")
-            .font(FontId::monospace(10.5)),
+            .font(FontId::monospace(11.5)),
     );
     if response.changed() {
         model.settings.terminal.shell = if shell.trim().is_empty() {
@@ -165,7 +173,7 @@ pub(super) fn terminal(
         Pos2::new(rect.left(), y),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Placement", "停靠位置"),
-        FontId::proportional(11.5),
+        FontId::proportional(crate::theme::SMALL),
         p.text2,
     );
     let is_bottom = model.ui.terminal_placement == lazecode_core::TerminalPlacement::Bottom;
@@ -210,7 +218,7 @@ pub(super) fn terminal(
             "RAM holds the selected scrollback; older rows spill to disk (8× lines / 64 MB) and evict oldest first.",
             "内存保留所选行数；更早的行写入磁盘（8 倍行数 / 64 MB），超出后淘汰最旧行。"
         ),
-        FontId::proportional(10.0),
+        FontId::proportional(crate::theme::TINY),
         p.text3,
     );
 }

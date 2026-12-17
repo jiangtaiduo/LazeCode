@@ -49,7 +49,12 @@ pub fn commit_file_cache_key(
 
 /// 稳定版 commitDate：今天 → "Today HH:MM"，昨天 → "Yesterday HH:MM"，
 /// 其余 → "YYYY/M/D HH:MM"（月/日不补零，时分补零）。
-pub(crate) fn format_commit_datetime(seconds: i64) -> String {
+pub(crate) fn format_commit_datetime(seconds: i64, zh: bool) -> String {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    format_commit_datetime_at(seconds, zh, now as i64)
+}
+
+fn format_commit_datetime_at(seconds: i64, zh: bool, now_secs: i64) -> String {
     unsafe {
         let t = seconds as libc::time_t;
         let mut tm: libc::tm = std::mem::zeroed();
@@ -57,7 +62,7 @@ pub(crate) fn format_commit_datetime(seconds: i64) -> String {
             return format!("{seconds}");
         }
         let clock = format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
-        let now = libc::time(std::ptr::null_mut());
+        let now = now_secs as libc::time_t;
         let mut local: libc::tm = std::mem::zeroed();
         if libc::localtime_r(&now, &mut local).is_null() {
             return format!(
@@ -76,9 +81,17 @@ pub(crate) fn format_commit_datetime(seconds: i64) -> String {
             y.tm_year == tm.tm_year && y.tm_yday == tm.tm_yday
         };
         if same_day {
-            format!("Today {clock}")
+            if zh {
+                format!("今天 {clock}")
+            } else {
+                format!("Today {clock}")
+            }
         } else if yesterday {
-            format!("Yesterday {clock}")
+            if zh {
+                format!("昨天 {clock}")
+            } else {
+                format!("Yesterday {clock}")
+            }
         } else {
             format!(
                 "{}/{}/{} {}",
@@ -404,7 +417,7 @@ pub(super) fn draw_commit_detail(
     ui.painter().text(
         Pos2::new(card_rect.right() - pad, hash_pill_rect.center().y),
         Align2::RIGHT_CENTER,
-        format_commit_datetime(details.info.time),
+        format_commit_datetime(details.info.time, lang.is_zh()),
         FontId::monospace(10.5),
         p.text3,
     );
@@ -825,5 +838,23 @@ pub(crate) fn time_ago(seconds: i64, zh: bool) -> String {
         format!("{}mo ago", delta / (86_400 * 30))
     } else {
         format!("{}y ago", delta / (86_400 * 365))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_commit_datetime_at;
+
+    #[test]
+    fn commit_datetime_respects_zh_and_en_relative_day_labels() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_secs() as i64;
+        assert!(format_commit_datetime_at(now, true, now).starts_with("今天 "));
+        assert!(format_commit_datetime_at(now, false, now).starts_with("Today "));
+        let yesterday = now - 86_400;
+        assert!(format_commit_datetime_at(yesterday, true, now).starts_with("昨天 "));
+        assert!(format_commit_datetime_at(yesterday, false, now).starts_with("Yesterday "));
     }
 }

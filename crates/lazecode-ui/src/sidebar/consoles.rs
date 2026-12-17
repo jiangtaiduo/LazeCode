@@ -160,7 +160,7 @@ pub(super) fn consoles(
                                 model.projects.len()
                             )
                         })
-                        .size(10.5)
+                        .size(11.5)
                         .color(p.text3),
                     );
                 });
@@ -201,7 +201,7 @@ pub(super) fn consoles(
                         Pos2::new(head_rect.left() + 28.0, head_rect.center().y),
                         Align2::LEFT_CENTER,
                         &group.name,
-                        FontId::proportional(11.5),
+                        FontId::proportional(12.5),
                         p.text,
                     );
                     group_summary(
@@ -252,7 +252,7 @@ pub(super) fn consoles(
                             Pos2::new(sub_rect.left() + 44.0, sub_rect.center().y),
                             Align2::LEFT_CENTER,
                             &worktree.name,
-                            FontId::proportional(10.5),
+                            FontId::proportional(11.5),
                             p.text2,
                         );
                         group_summary(
@@ -318,7 +318,7 @@ pub(super) fn consoles(
                                     Pos2::new(row_rect.right() - 62.0, row_rect.top() + 24.0),
                                 ),
                                 &row.name,
-                                FontId::proportional(11.5),
+                                FontId::proportional(12.5),
                                 p.text,
                                 Align2::LEFT_CENTER,
                             );
@@ -329,7 +329,7 @@ pub(super) fn consoles(
                                     Pos2::new(row_rect.right() - 62.0, row_rect.bottom() - 3.0),
                                 ),
                                 &row.command,
-                                FontId::monospace(9.0),
+                                FontId::monospace(10.5),
                                 p.text3,
                                 Align2::LEFT_CENTER,
                             );
@@ -337,7 +337,7 @@ pub(super) fn consoles(
                                 Pos2::new(row_rect.right() - 12.0, row_rect.center().y),
                                 Align2::RIGHT_CENTER,
                                 &row.elapsed,
-                                FontId::monospace(9.0),
+                                FontId::monospace(10.5),
                                 if row.busy { p.text2 } else { p.text3 },
                             );
                             if response.clicked() {
@@ -356,9 +356,32 @@ pub(super) fn consoles(
     });
 
     let foot = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - FOOT_H), rect.max);
-    ui.painter().rect_filled(foot, 0.0, p.sidebar);
+    let r = theme.style.island_radius;
+    if r > 0 {
+        let foot_inner = Rect::from_min_max(
+            Pos2::new(foot.left() + 1.0, foot.top()),
+            Pos2::new(foot.right() - 1.0, foot.bottom() - 1.0),
+        );
+        let r_in = r.saturating_sub(1);
+        ui.painter().rect_filled(
+            foot_inner,
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: r_in,
+                se: r_in,
+            },
+            p.sidebar,
+        );
+    } else {
+        ui.painter().rect_filled(foot, 0.0, p.sidebar);
+    }
     ui.painter().hline(
-        foot.x_range(),
+        if r > 0 {
+            (foot.left() + 1.0)..=(foot.right() - 1.0)
+        } else {
+            foot.left()..=foot.right()
+        },
         foot.top() + 0.5,
         Stroke::new(1.0, p.border_soft),
     );
@@ -370,7 +393,7 @@ pub(super) fn consoles(
             "Each console stays with its project.",
             "每个控制台都跟随其项目。"
         ),
-        FontId::proportional(9.5),
+        FontId::proportional(crate::theme::MICRO),
         p.text3,
     );
 }

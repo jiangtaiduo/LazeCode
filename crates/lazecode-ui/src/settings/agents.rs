@@ -22,14 +22,14 @@ pub(super) fn agents(ui: &mut Ui, model: &mut AppModel, theme: &Theme, rect: Rec
         Pos2::new(rect.left(), header_y),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Name", "名称"),
-        FontId::proportional(10.5),
+        FontId::proportional(crate::theme::TINY),
         p.text3,
     );
     ui.painter().text(
         Pos2::new(rect.left() + 186.0, header_y),
         Align2::LEFT_CENTER,
         crate::tr!(model, "Command / script", "命令 / 脚本"),
-        FontId::proportional(10.5),
+        FontId::proportional(crate::theme::TINY),
         p.text3,
     );
 

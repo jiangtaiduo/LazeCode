@@ -354,62 +354,72 @@ pub(super) fn source_control(
         ));
     }
     let tab_x = |index: usize| head.left() + 10.0 + index as f32 * 62.0;
+    let active_idx = tab_specs
+        .iter()
+        .position(|(_, k)| *k == tab)
+        .unwrap_or(0) as f32;
+    let slide_idx = crate::motion::anim_value(
+        ui.ctx(),
+        ui.scope_id().with("commit-tab-slide"),
+        active_idx,
+        crate::motion::INDICATOR_SECS,
+    );
+    let slide_rect = Rect::from_min_size(
+        Pos2::new(head.left() + 10.0 + slide_idx * 62.0, head.top()),
+        Vec2::new(56.0, head.height()),
+    );
+    if theme.style.pill_tabs {
+        ui.painter().rect_filled(
+            slide_rect.shrink2(Vec2::new(2.0, 5.0)),
+            egui::CornerRadius::same(theme.style.control_radius),
+            p.accent_soft,
+        );
+    } else {
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                Pos2::new(slide_rect.left() + 4.0, head.bottom() - 2.0),
+                Pos2::new(slide_rect.right() - 4.0, head.bottom()),
+            ),
+            egui::CornerRadius::same(1),
+            p.accent,
+        );
+    }
     for (index, (label, kind)) in tab_specs.into_iter().enumerate() {
         let active = tab == kind;
         let tab_rect = Rect::from_min_size(
             Pos2::new(tab_x(index), head.top()),
             Vec2::new(56.0, head.height()),
         );
-        let response = ui.interact(
-            tab_rect,
-            ui.scope_id().with((
-                "commit-tab",
-                match kind {
-                    CommitTab::Commit => 0u8,
-                    CommitTab::Shelf => 1u8,
-                    CommitTab::Stash => 2u8,
-                },
-            )),
-            Sense::click(),
-        );
-        if active {
-            if theme.style.pill_tabs {
-                ui.painter().rect_filled(
-                    tab_rect.shrink2(Vec2::new(2.0, 5.0)),
-                    egui::CornerRadius::same(theme.style.control_radius),
-                    p.accent_soft,
-                );
-            } else {
-                ui.painter().rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(tab_rect.left() + 4.0, head.bottom() - 2.0),
-                        Pos2::new(tab_rect.right() - 4.0, head.bottom()),
-                    ),
-                    egui::CornerRadius::same(1),
-                    p.accent,
-                );
-            }
-        } else if response.hovered() {
+        let tid = ui.scope_id().with((
+            "commit-tab",
+            match kind {
+                CommitTab::Commit => 0u8,
+                CommitTab::Shelf => 1u8,
+                CommitTab::Stash => 2u8,
+            },
+        ));
+        let response = ui.interact(tab_rect, tid, Sense::click());
+        let ht = crate::widgets::hover_t(ui, tid.with("hov"), !active && response.hovered());
+        if ht > 0.01 {
             ui.painter().rect_filled(
                 tab_rect.shrink2(Vec2::new(2.0, 5.0)),
                 egui::CornerRadius::same(theme.style.control_radius),
-                p.hover,
+                p.hover.gamma_multiply(ht),
             );
         }
+        let active_blend = (1.0 - (slide_idx - index as f32).abs()).clamp(0.0, 1.0);
+        let active_fg = if theme.style.pill_tabs {
+            p.accent
+        } else {
+            p.text_bright
+        };
+        let rest_fg = crate::widgets::mix_color(p.text3, p.text, ht);
         ui.painter().text(
             Pos2::new(tab_rect.center().x, tab_rect.center().y - 1.0),
             Align2::CENTER_CENTER,
             label.as_str(),
             FontId::proportional(13.0),
-            if active {
-                if theme.style.pill_tabs {
-                    p.accent
-                } else {
-                    p.text_bright
-                }
-            } else {
-                p.text3
-            },
+            crate::widgets::mix_color(rest_fg, active_fg, active_blend),
         );
         if response.clicked() && !active {
             rt.commit_tab = kind;

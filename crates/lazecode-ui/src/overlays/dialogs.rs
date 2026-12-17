@@ -119,11 +119,12 @@ pub(super) fn draw_dialog(
         mut worktree,
     } = dialog
     {
-        crate::overlays::dialog_scrim(ui.painter(), screen, theme);
+        let open_t = crate::overlays::modal_open_t(ui, "conflict-dialog");
+        crate::overlays::dialog_scrim_t(ui.painter(), screen, theme, open_t);
         let width = (screen.width() - 40.0).min(1140.0);
         let height = (screen.height() - 40.0).min(760.0);
         let rect = Rect::from_center_size(screen.center(), Vec2::new(width, height));
-        frame(ui, rect, theme);
+        crate::overlays::frame_t(ui, rect, theme, open_t);
         let mut close = false;
         draw_conflict_tool(
             ui,

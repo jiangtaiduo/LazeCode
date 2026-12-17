@@ -27,7 +27,7 @@ pub use model::{
     CompareDetail, CompareSession, DatePreset, DiffSource, DiffTab, DiffViewMode, DiskState,
     FileTab, GitSubtab, ImageTab, LogQuery, MarkdownViewMode, PaneSplit, PanelTab, ProjectState,
     SidebarView, Tab, TabKind, TerminalPane, TerminalPlacement, TerminalTab, Toast, ToastKind,
-    UiState, WorktreeState, MAX_PANES_PER_TAB,
+    UiState, WorktreeState, MAX_PANES_PER_TAB, TOAST_LIFETIME,
 };
 pub use op_history::{
     ClosedTabRecord, CopiedSnapshot, DeletedEntrySnapshot, DeletedSnapshot, MultiFileEditSnapshot,

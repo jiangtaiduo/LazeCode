@@ -13,6 +13,7 @@ pub mod keybindings;
 mod list_nav;
 pub mod log_refs;
 pub mod lsp_ui;
+pub mod motion;
 pub mod overlays;
 pub mod palette;
 pub mod panel;

@@ -70,7 +70,9 @@ pub(super) fn draw_markdown_view(
     text: &str,
     tab_id: u64,
 ) {
-    ui.painter().rect_filled(rect, 0.0, p.editor);
+    if theme.style.island_radius == 0 {
+        ui.painter().rect_filled(rect, 0.0, p.editor);
+    }
     crate::app_ui::region(ui, rect, "md-view", |ui| {
         let stored = rt.md_scroll.get(&tab_id).copied().unwrap_or(0.0);
         let output = egui::ScrollArea::vertical()
@@ -136,12 +138,14 @@ pub(super) fn draw_image_tab(
     model: &AppModel,
     rt: &mut UiRuntime,
     p: crate::theme::Palette,
-    _theme: &Theme,
+    theme: &Theme,
     rect: Rect,
     img: &lazecode_core::ImageTab,
     tab_id: u64,
 ) {
-    ui.painter().rect_filled(rect, 0.0, p.editor);
+    if theme.style.island_radius == 0 {
+        ui.painter().rect_filled(rect, 0.0, p.editor);
+    }
 
     let (cached_size_str, cached_dims_str) = match rt.image_meta_cache.get(&img.path) {
         Some(cached) => (cached.0.clone(), cached.1.clone()),

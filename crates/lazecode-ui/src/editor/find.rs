@@ -2,6 +2,7 @@
 
 use super::prelude::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_find(
     ui: &mut Ui,
     theme: &Theme,
@@ -10,6 +11,7 @@ pub(super) fn draw_find(
     tab_id: u64,
     rt: &mut UiRuntime,
     lang: lazecode_core::Language,
+    open_t: f32,
 ) {
     let p = theme.palette;
     let Some(tab) = project.tab_mut_by_id(tab_id) else {
@@ -20,11 +22,23 @@ pub(super) fn draw_find(
     };
     let doc = &mut file_tab.doc;
     let replace_open = rt.find.replace_expanded;
-    let panel_h = if replace_open { 106.0 } else { 74.0 };
+    let replace_t = crate::motion::ease_out_cubic(crate::motion::anim_bool(
+        ui.ctx(),
+        ui.scope_id().with(("find-replace-anim", tab_id)),
+        replace_open,
+        crate::motion::MICRO_SECS,
+    ));
+    let panel_h = crate::motion::lerp(74.0, 106.0, replace_t);
+    let slide_y = crate::motion::lerp(-14.0, 0.0, open_t);
     let panel = Rect::from_min_size(
-        Pos2::new(rect.right() - 446.0, rect.top() + 8.0),
+        Pos2::new(rect.right() - 446.0, rect.top() + 8.0 + slide_y),
         Vec2::new(434.0, panel_h),
     );
+    let vis_panel = Rect::from_min_size(
+        Pos2::new(panel.left(), rect.top() + 8.0),
+        Vec2::new(panel.width(), (panel_h * open_t).max(2.0)),
+    );
+    ui.set_clip_rect(vis_panel.expand(18.0).intersect(ui.clip_rect()));
     // The find bar floats above the code column, whose I-beam cursor was set
     // before this function. Reset the chrome to the native arrow here; the
     // query/replace TextEdits below set Text again where appropriate.
@@ -57,14 +71,15 @@ pub(super) fn draw_find(
         Pos2::new(panel.left() + 14.0, panel.top() + 20.0),
         Vec2::splat(16.0),
     );
-    let chev_resp = ui.interact(
-        chev_rect,
-        ui.scope_id().with("find-replace-toggle"),
-        Sense::click(),
-    );
-    if chev_resp.hovered() {
-        ui.painter()
-            .rect_filled(chev_rect, egui::CornerRadius::same(4), p.hover);
+    let chev_id = ui.scope_id().with("find-replace-toggle");
+    let chev_resp = ui.interact(chev_rect, chev_id, Sense::click());
+    let chev_ht = crate::widgets::hover_t(ui, chev_id.with("hov"), chev_resp.hovered());
+    if chev_ht > 0.01 {
+        ui.painter().rect_filled(
+            chev_rect,
+            egui::CornerRadius::same(4),
+            p.hover.gamma_multiply(chev_ht),
+        );
     }
     paint_icon(
         ui.painter(),
@@ -74,7 +89,7 @@ pub(super) fn draw_find(
         } else {
             Icon::ChevronRight
         },
-        p.text3,
+        crate::widgets::mix_color(p.text3, p.text, chev_ht),
     );
     if chev_resp.clicked() {
         rt.find.replace_expanded = !replace_open;
@@ -85,7 +100,14 @@ pub(super) fn draw_find(
         Pos2::new(panel.left() + 26.0, panel.top() + 8.0),
         Vec2::new(panel.width() - 60.0, 24.0),
     );
-    crate::widgets::input_frame(ui.painter(), input_rect, false, theme);
+    let query_id = ui.scope_id().with("find-query-input");
+    let query_focus_t = crate::motion::anim_bool(
+        ui.ctx(),
+        query_id.with("foc"),
+        ui.ctx().memory(|m| m.has_focus(query_id)),
+        crate::motion::MICRO_SECS,
+    );
+    crate::widgets::input_frame_t(ui.painter(), input_rect, query_focus_t, theme);
     let query_rect = Rect::from_min_max(
         Pos2::new(input_rect.left() + 8.0, input_rect.top() + 2.0),
         Pos2::new(input_rect.right() - 70.0, input_rect.bottom() - 2.0),
@@ -93,6 +115,7 @@ pub(super) fn draw_find(
     let response = ui.put(
         query_rect,
         TextEdit::singleline(&mut rt.find.query)
+            .id(query_id)
             .frame(egui::Frame::NONE)
             .align(egui::Align2::LEFT_CENTER)
             .hint_text(crate::i18n::t(lang, "Find", "查找"))
@@ -158,50 +181,107 @@ pub(super) fn draw_find(
         Pos2::new(panel.right() - 18.0, panel.top() + 20.0),
         Vec2::splat(18.0),
     );
-    let close_response = ui.interact(close, ui.scope_id().with("find-close"), Sense::click());
-    paint_icon(ui.painter(), close.shrink(3.0), Icon::X, p.text3);
+    let close_id = ui.scope_id().with("find-close");
+    let close_response = ui.interact(close, close_id, Sense::click());
+    let close_ht = crate::widgets::hover_t(ui, close_id.with("hov"), close_response.hovered());
+    if close_ht > 0.01 {
+        ui.painter().rect_filled(
+            close,
+            egui::CornerRadius::same(4),
+            p.hover.gamma_multiply(close_ht),
+        );
+    }
+    paint_icon(
+        ui.painter(),
+        close.shrink(3.0),
+        Icon::X,
+        crate::widgets::mix_color(p.text3, p.text, close_ht),
+    );
     if close_response.clicked() {
         rt.find.open = false;
     }
 
     // Row 2: Replace input + [Replace] + [Replace All] (collapsible via ⌘R / chevron)
-    if replace_open {
-        let replace_rect = Rect::from_min_size(
-            Pos2::new(panel.left() + 26.0, panel.top() + 38.0),
-            Vec2::new(panel.width() - 192.0, 24.0),
+    if replace_t > 0.04 {
+        let replace_band = Rect::from_min_size(
+            Pos2::new(panel.left(), panel.top() + 34.0),
+            Vec2::new(panel.width(), (34.0 * replace_t).max(1.0)),
         );
-        crate::widgets::input_frame(ui.painter(), replace_rect, false, theme);
-        let field = Rect::from_min_max(
-            Pos2::new(replace_rect.left() + 8.0, replace_rect.top() + 2.0),
-            Pos2::new(replace_rect.right() - 8.0, replace_rect.bottom() - 2.0),
-        );
-        ui.put(
-            field,
-            TextEdit::singleline(&mut rt.find.replacement)
-                .frame(egui::Frame::NONE)
-                .align(egui::Align2::LEFT_CENTER)
-                .hint_text(crate::i18n::t(lang, "Replace", "替换为"))
-                .font(FontId::proportional(12.5)),
-        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |sub| {
+            sub.set_clip_rect(replace_band.intersect(sub.clip_rect()));
+            if !replace_open {
+                sub.disable();
+            }
+            let replace_rect = Rect::from_min_size(
+                Pos2::new(panel.left() + 26.0, panel.top() + 38.0),
+                Vec2::new(panel.width() - 192.0, 24.0),
+            );
+            let rep_id = sub.scope_id().with("find-replace-input");
+            let rep_focus_t = crate::motion::anim_bool(
+                sub.ctx(),
+                rep_id.with("foc"),
+                sub.ctx().memory(|m| m.has_focus(rep_id)),
+                crate::motion::MICRO_SECS,
+            );
+            crate::widgets::input_frame_t(sub.painter(), replace_rect, rep_focus_t, theme);
+            let field = Rect::from_min_max(
+                Pos2::new(replace_rect.left() + 8.0, replace_rect.top() + 2.0),
+                Pos2::new(replace_rect.right() - 8.0, replace_rect.bottom() - 2.0),
+            );
+            sub.put(
+                field,
+                TextEdit::singleline(&mut rt.find.replacement)
+                    .id(rep_id)
+                    .frame(egui::Frame::NONE)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .hint_text(crate::i18n::t(lang, "Replace", "替换为"))
+                    .font(FontId::proportional(12.5)),
+            );
 
-        let replace_btn_rect = Rect::from_min_size(
-            Pos2::new(replace_rect.right() + 6.0, panel.top() + 38.0),
-            Vec2::new(72.0, 24.0),
-        );
-        if secondary_button(
-            ui,
-            replace_btn_rect,
-            crate::i18n::t(lang, "Replace", "替换"),
-            None,
-            theme,
-        )
-        .clicked()
-            && count > 0
-        {
-            if let Some((start, end)) = rt.find.matches.get(rt.find.index).copied() {
-                doc.replace_match_with_options(
-                    start,
-                    end,
+            let replace_btn_rect = Rect::from_min_size(
+                Pos2::new(replace_rect.right() + 6.0, panel.top() + 38.0),
+                Vec2::new(72.0, 24.0),
+            );
+            if secondary_button(
+                sub,
+                replace_btn_rect,
+                crate::i18n::t(lang, "Replace", "替换"),
+                None,
+                theme,
+            )
+            .clicked()
+                && count > 0
+            {
+                if let Some((start, end)) = rt.find.matches.get(rt.find.index).copied() {
+                    doc.replace_match_with_options(
+                        start,
+                        end,
+                        &rt.find.query,
+                        &rt.find.replacement,
+                        MatchOptions {
+                            case_sensitive: rt.find.case_sensitive,
+                            regex: rt.find.regex,
+                            whole_word: rt.find.whole_word,
+                        },
+                    );
+                    rt.find.last_signature.clear();
+                }
+            }
+
+            let replace_all_rect = Rect::from_min_size(
+                Pos2::new(replace_btn_rect.right() + 6.0, panel.top() + 38.0),
+                Vec2::new(82.0, 24.0),
+            );
+            if secondary_button(
+                sub,
+                replace_all_rect,
+                crate::i18n::t(lang, "Replace all", "全部替换"),
+                None,
+                theme,
+            )
+            .clicked()
+            {
+                doc.replace_all(
                     &rt.find.query,
                     &rt.find.replacement,
                     MatchOptions {
@@ -212,40 +292,11 @@ pub(super) fn draw_find(
                 );
                 rt.find.last_signature.clear();
             }
-        }
-
-        let replace_all_rect = Rect::from_min_size(
-            Pos2::new(replace_btn_rect.right() + 6.0, panel.top() + 38.0),
-            Vec2::new(82.0, 24.0),
-        );
-        if secondary_button(
-            ui,
-            replace_all_rect,
-            crate::i18n::t(lang, "Replace all", "全部替换"),
-            None,
-            theme,
-        )
-        .clicked()
-        {
-            doc.replace_all(
-                &rt.find.query,
-                &rt.find.replacement,
-                MatchOptions {
-                    case_sensitive: rt.find.case_sensitive,
-                    regex: rt.find.regex,
-                    whole_word: rt.find.whole_word,
-                },
-            );
-            rt.find.last_signature.clear();
-        }
+        });
     }
 
     // Row 3: Toggles (Aa, ab, .*) + Prev (↑) / Next (↓)
-    let controls_y = if replace_open {
-        panel.top() + 72.0
-    } else {
-        panel.top() + 40.0
-    };
+    let controls_y = panel.top() + crate::motion::lerp(40.0, 72.0, replace_t);
     let mut x = input_rect.left();
     for (label, active, id) in [
         ("Aa", rt.find.case_sensitive, "case"),
@@ -254,26 +305,29 @@ pub(super) fn draw_find(
     ] {
         let toggle = Rect::from_min_size(Pos2::new(x, controls_y), Vec2::new(28.0, 22.0));
         x += 32.0;
-        let response = ui.interact(
-            toggle,
-            ui.scope_id().with(("find-toggle", id)),
-            Sense::click(),
-        );
-        ui.painter().rect_filled(
-            toggle,
-            egui::CornerRadius::same(4),
-            if active {
-                p.accent_soft
-            } else {
-                Color32::TRANSPARENT
-            },
-        );
+        let tid = ui.scope_id().with(("find-toggle", id));
+        let response = ui.interact(toggle, tid, Sense::click());
+        let ht = crate::widgets::hover_t(ui, tid.with("hov"), !active && response.hovered());
+        let act_t = crate::widgets::hover_t(ui, tid.with("act"), active);
+        if act_t > 0.01 {
+            ui.painter().rect_filled(
+                toggle,
+                egui::CornerRadius::same(4),
+                p.accent_soft.gamma_multiply(act_t),
+            );
+        } else if ht > 0.01 {
+            ui.painter().rect_filled(
+                toggle,
+                egui::CornerRadius::same(4),
+                p.hover.gamma_multiply(ht),
+            );
+        }
         ui.painter().text(
             toggle.center(),
             Align2::CENTER_CENTER,
             label,
             FontId::monospace(11.5),
-            if active { p.accent } else { p.text3 },
+            crate::widgets::mix_color(crate::widgets::mix_color(p.text3, p.text, ht), p.accent, act_t),
         );
         if response.clicked() {
             match id {

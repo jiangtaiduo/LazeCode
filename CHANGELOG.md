@@ -6,6 +6,36 @@ All notable changes to LazeCode are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.6] - 2026-12-17
+
+### Added
+
+- Shared motion system: sidebar, bottom panel, terminal dock and Zen mode
+  drawers animate open/closed, active indicators and selection bars glide,
+  and hovers, menus, popovers and modals transition with consistent timings
+  and easing curves.
+
+### Changed
+
+- Toasts anchor at the bottom-right above the status bar, stack upward,
+  slide in, and show an auto-dismiss hairline timer; refreshed duplicate
+  messages keep their place without replaying the entrance.
+- Light frosted chrome surfaces are brighter over the shell background, and
+  typography uses shared heading, title, caption, tiny and micro tokens.
+
+### Fixed
+
+- Editor: reconcile deleted or externally changed files without toast
+  spam, preserve buffers and recreate files on explicit save, fix IME
+  composition leaks, measure CJK caret/selection geometry from real glyph
+  advances, and insert Tab at the caret when there is no selection.
+- Files/Git: safer trash/discard and symlink-aware workspace edits,
+  local-history capture/undo rollback and capacity limits, lazy worktree
+  switching/removal with dirty-tab protection, and git log pagination with
+  compare/sync fixes.
+- Terminal/UI: expanded cold scrollback and color/search handling, and fixed
+  Kitty sync and panel/overlay interaction regressions.
+
 ## [0.5.5] - 2026-12-14
 
 ### Added
